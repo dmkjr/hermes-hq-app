@@ -199,9 +199,19 @@ final class ComposerTextView: UITextView {
         switch rule {
         case .send: onHardwareReturn?(command); return true
         case .swallow: onHardwareReturnEmpty?(); return true
-        case .newline: insertText("\n"); return true
+        case .newline: insertNewline(); return true
         case .pass: return false
         }
+    }
+
+    /// Shift- or Option-Return's new line. Inside a list it starts the next item ("- ", "4. ", "- [ ] "), and on an
+    /// empty item it ends the list (`ListContinuation`). Goes through `replace` so Undo and the field's own updates follow.
+    private func insertNewline() {
+        guard let edit = ListContinuation.newline(text: text ?? "", selection: selectedRange),
+              let from = position(from: beginningOfDocument, offset: edit.range.location),
+              let to = position(from: from, offset: edit.range.length),
+              let range = textRange(from: from, to: to) else { insertText("\n"); return }
+        replace(range, withText: edit.text)
     }
 
     /// Next / Previous Chat win over the caret's ⌘↑ / ⌘↓ only while the field is empty (D11).
