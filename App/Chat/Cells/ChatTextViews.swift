@@ -1030,7 +1030,7 @@ final class BlockView: UIView, UIScrollViewDelegate {
     }
 
     @objc private func copyCode() {
-        UIPasteboard.general.string = copyText
+        ChatTapCopy.writePlainText(copyText)
         Haptics.play(.success)
         setCopyGlyph(done: true)
         copyResetWork?.cancel()

@@ -3,9 +3,19 @@
 import Foundation
 import Testing
 import UIKit
+import UniformTypeIdentifiers
 @testable import HermesHQNative
 
 @Suite struct TranscriptWiringTests {
+    @Test func copySubjectLineAsTextWithoutAURLRepresentation() {
+        let board = UIPasteboard.withUniqueName()
+        defer { UIPasteboard.remove(withName: board.name) }
+        let draft = "Subject: Sample update\n\nProgress — 50% complete. Keep %20 literal.\n"
+        ChatTapCopy.writePlainText(draft, to: board)
+        #expect(board.string == draft)
+        #expect(!board.types.contains(UTType.url.identifier))
+    }
+
     static let ivy = DeliveryMessages.Seat(profile: "ivy", name: "Ivy", head: nil)
     static let own = DeliveryMessages.Seat(profile: "default", name: "Hermes", head: nil)
 

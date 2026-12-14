@@ -1,5 +1,6 @@
 import AVFoundation
 import UIKit
+import UniformTypeIdentifiers
 
 // Table cells for the chat. Every frame comes from the precomputed `RowLayout` (no Auto Layout inside cells), and each
 // cell's contentView is flipped back upright inside the inverted table.
@@ -3274,7 +3275,7 @@ final class ChatActionsCell: ChatBaseCell {
     @objc private func released(_ sender: UIButton) { UIView.animate(withDuration: HQMotion.quick) { sender.backgroundColor = .clear } }   // motion-ok: colour only
 
     @objc private func copyTapped() {
-        UIPasteboard.general.string = copyText
+        ChatTapCopy.writePlainText(copyText)
         Haptics.play(.success)
         ChatTapCopy.acknowledge(over: self, localCheck: true)
         copyButton.hqBlurMorph { [weak self] in self?.setGlyph("checkmark") }
@@ -3291,8 +3292,14 @@ final class ChatActionsCell: ChatBaseCell {
 
 /// One tap on code copies it: the pasteboard, a success tap, the "Copied" toast and, on a card, its check.
 enum ChatTapCopy {
+    /// On Mac Catalyst, assigning .string can also publish a URL for text starting with "Subject:".
+    /// Mail editors may prefer that percent-encoded URL over the original text.
+    static func writePlainText(_ text: String, to pasteboard: UIPasteboard = .general) {
+        pasteboard.setData(Data(text.utf8), forPasteboardType: UTType.utf8PlainText.identifier)
+    }
+
     static func copy(_ text: String, from block: BlockView) {
-        UIPasteboard.general.string = text
+        writePlainText(text)
         Haptics.play(.success)
         acknowledge(over: block, localCheck: block.showCopied())
     }
