@@ -262,3 +262,28 @@ test('Cancel connection names the setup request that is running', async () => {
   assert.ok(id)
   assert.equal(calls.find(([method]) => method === 'roster')?.[1].setupId, id)
 })
+
+test('Hermes reauthentication reconnects behind Gateways and preserves the draft', async () => {
+  reset()
+  const key = await draft('Keep this draft')
+  const requests: unknown[] = []
+  useHQ.setState({ status: 'offline', error: 'Sign in again', modal: 'agent', gatewayOpen: true })
+  call = async (method, params) => {
+    if (method === 'roster') {
+      requests.push(params)
+      return state().bots
+    }
+  }
+  try {
+    receive({ kind: 'navigate', action: 'reauthenticated' })
+    await settle()
+    assert.deepEqual(requests, [{ restart: true, start: false, setupId: undefined }])
+    assert.equal(state().status, 'online')
+    assert.equal(state().modal, 'agent')
+    assert.equal(state().gatewayOpen, true)
+    assert.equal(state().key, key)
+    assert.equal(thread().draft, 'Keep this draft')
+  } finally {
+    useHQ.setState({ modal: undefined, gatewayOpen: false })
+  }
+})

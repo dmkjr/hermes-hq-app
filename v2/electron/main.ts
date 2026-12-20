@@ -2193,7 +2193,7 @@ function desktop(id: string) {
       clawTools?.clear()
       claw?.close()
       hermes.close()
-      emit({ kind: 'navigate', action: claw ? 'reauthenticated' : 'refresh' })
+      emit({ kind: 'navigate', action: 'reauthenticated' })
     },
     shutdown: () => {
       continuity.endRestore()

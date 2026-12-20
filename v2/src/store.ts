@@ -1128,7 +1128,7 @@ async function previews(bots: Bot[], version: number) {
     }),
   )
 }
-export async function loadRoster(mode: 'boot' | 'refresh' | 'retry' | 'recover' | 'start' | 'poll' = 'refresh') {
+export async function loadRoster(mode: 'boot' | 'refresh' | 'retry' | 'reauth' | 'recover' | 'start' | 'poll' = 'refresh') {
   if (changingHandle) return
   const version = ++rosterVersion
   verifiedPreviews.clear()
@@ -1138,7 +1138,7 @@ export async function loadRoster(mode: 'boot' | 'refresh' | 'retry' | 'recover' 
   if (mode !== 'poll') set({ error: undefined, status: get().bots.length && get().status==='online' ? 'online' : 'connecting' })
   try {
     const roster = await window.hq.call('roster', {
-      restart: mode === 'retry' || mode === 'start',
+      restart: mode === 'retry' || mode === 'reauth' || mode === 'start',
       start: mode === 'start',
       setupId: setupRequest,
     })
@@ -1185,7 +1185,7 @@ export async function loadRoster(mode: 'boot' | 'refresh' | 'retry' | 'recover' 
     set({ bots:rosterNow, localBots: [], localGuide: false, installation: undefined, status: 'online', error: undefined })
     if (
       !current() || warm ||
-      mode === 'retry' || mode === 'recover' ||
+      mode === 'retry' || mode === 'reauth' || mode === 'recover' ||
       mode === 'start' ||
       mode === 'refresh' ||
       get().active !== destination.id
@@ -1193,7 +1193,7 @@ export async function loadRoster(mode: 'boot' | 'refresh' | 'retry' | 'recover' 
       // A roster refresh behind a workspace must not leave a branch or drop an open reply.
       if (get().key.startsWith(keyFor(destination.id,'draft-')) && current()) {
         // Local new-chat drafts have no session to resume yet.
-      } else if ((mode === 'recover' || get().workspace || get().noChat || isOpenClaw(get().host)) && current() && get().active === destination.id) {
+      } else if ((mode === 'recover' || mode === 'reauth' || get().workspace || get().noChat || isOpenClaw(get().host)) && current() && get().active === destination.id) {
         if (!current().submitting && !get().key.includes('::draft-')) void loadChat(get().key, true)
       } else
         void selectBot(
@@ -2928,10 +2928,10 @@ export function receive(ev: DesktopEvent) {
     )
   }
   if (ev.kind === 'navigate') {
-    // A new device grant can arrive while Gateways is still open. Reconnect
+    // A successful sign-in can arrive while Gateways is still open. Reconnect
     // without dismissing settings, changing the selection or clearing a draft.
-    if (ev.action === 'reauthenticated' && isOpenClaw(get().host)) {
-      void loadRoster('retry')
+    if (ev.action === 'reauthenticated') {
+      void loadRoster('reauth')
       return
     }
     if(ev.action.startsWith('desk.'))return
