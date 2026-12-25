@@ -87,7 +87,7 @@ nonisolated struct SessionSearchScope: Equatable, Sendable {
             if CodingPipeline.bucket(for: session, isDone: done) != pipelineBucket { return false }
         }
         if !projects.isEmpty || !archivedProjects.isEmpty || !keptProjects.isEmpty {
-            let project = SessionProjects.key(cwd: session.cwd, profile: session.profile, projectsByProfile: projectsByProfile)
+            let project = SessionProjects.key(for: session, projectsByProfile: projectsByProfile)
             if !projects.isEmpty { return projects.contains(project) }
             if archivedProjects.contains(project) { return false }
             if keptProjects.contains(project), (chip != nil && chip != .needsYou) || session.status != .needsInput { return false }

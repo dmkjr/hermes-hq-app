@@ -430,6 +430,41 @@ test('side chat badges follow the account and clear only when the right conversa
   assert.deepEqual([...state().sideUnread.get('default')!], ['proof'])
 })
 
+test('gateway read receipts retire matching persisted dots without writing back or clearing later replies', async () => {
+  reset()
+  const { setSideUnread } = await import('../src/store')
+  const { reconcileSideReads } = await import('../src/sessionActions')
+  const { gatewayScope } = await import('../src/sessionReads')
+  const host = { ...state().host!, gatewayId: 'garden' }
+  const base = thread(await draft())
+  const side = { ...base, profile: 'ivy', requested: 'old', sid: 'old', running: false, unread: true, rows: [] }
+  useHQ.setState({ host, threads: { 'ivy::old': side } })
+  const scope = gatewayScope(host, state().gatewayTabs?.id)
+  for (const id of ['old', 'missing', 'new']) setSideUnread('ivy', id, true)
+  setSideUnread('otto', 'old', true)
+  const sent: string[] = []
+  call = async method => {
+    if (method === "memoTakes") return []
+    sent.push(method)
+    return { sessions: [], readReceipts: [{ sid: 'old', at: 200 }, { sid: 'new', at: 0 }] }
+  }
+  await reconcileSideReads('ivy', scope, { sessions: [] }, state())
+  assert.deepEqual(sent, ['sessions'])
+  assert.equal(thread('ivy::old').unread, false)
+  assert.deepEqual([...state().sideUnread.get('ivy')!], ['missing', 'new'])
+  assert.equal(state().sideUnread.get('otto')?.has('old'), true)
+  setSideUnread('ivy', 'old', true)
+  const previous = state()
+  update('ivy::old', { unread: true })
+  await reconcileSideReads('ivy', scope, { sessions: [] }, previous)
+  assert.equal(state().sideUnread.get('ivy')?.has('old'), true)
+  await reconcileSideReads('ivy', 'different', { sessions: [] }, state())
+  assert.equal(state().sideUnread.get('ivy')?.has('old'), true)
+  useHQ.setState({ host: { ...host, gatewayId: 'elsewhere' } })
+  useHQ.setState({ host })
+  assert.deepEqual([...state().sideUnread.get('ivy')!], ['missing', 'new', 'old'])
+})
+
 test('live side replies mark a covered conversation, leave the main chat alone and ignore a silent run', async () => {
   reset()
   const { readVisibleChats } = await import('../src/store')

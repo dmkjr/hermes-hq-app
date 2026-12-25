@@ -27,6 +27,49 @@ async function workspace(page:Page) {
   return page.getByRole('main',{name:'Sessions'})
 }
 
+test('project rows omit only empty GUI placeholders and collapse known history aliases', async ({hq:{page,server,resize}}) => {
+  project(server)
+  const answer = server.answer.bind(server)
+  server.answer = (profile, method, params) => {
+    if (profile === 'jasper' && method === 'projects.project_sessions') {
+      const blank = {source:'gui',message_count:0,title:''}
+      return {project:{id:'book',label:'Bookmark designs',shelfSessions:[
+        {id:'proof',title:'Final print',_lineage_ids:['proof',sid]},
+        {id:'empty',...blank}, {id:'pinned',...blank,pinned:true}, {id:'new',...blank,unread:true},
+      ]}}
+    }
+    return answer(profile, method, params)
+  }
+  await jasper(page)
+  await resize(520,500)
+  const panel = await workspace(page)
+  await panel.getByRole('button',{name:'Projects',exact:true}).click()
+  await panel.getByRole('button',{name:/^Bookmark designs/}).click()
+  const rows = panel.locator('.project-conversation')
+  await expect(rows).toHaveCount(3)
+  await expect(rows.filter({hasText:'Final print'})).toHaveCount(1)
+  await expect(rows.filter({hasText:'Pinned'})).toHaveCount(1)
+  await expect(rows.filter({hasText:'Unread'})).toHaveCount(1)
+  await expect(rows.filter({hasText:'Poster print'})).toHaveCount(0)
+})
+
+test('Projects keeps unread visible while the same chat is working', async ({hq:{page,server,resize}}) => {
+  project(server)
+  server.liveSessions.add(sid)
+  server.active.set(sid, 'printing')
+  server.unreadSessions.add(sid)
+  await jasper(page)
+  await resize(520, 500)
+  const sessions = await workspace(page)
+  await sessions.getByRole('button', {name:'Projects', exact:true}).click()
+  const book = sessions.getByRole('button', {name:/^Bookmark designs/})
+  await expect(book).toHaveAccessibleName(/1 Unread.*Working/)
+  await book.click()
+  const row = sessions.locator('.project-conversation').filter({hasText:'Poster print'})
+  await expect(row).toHaveAccessibleName(/Working.*Unread/)
+  expect(server.unreadSessions.has(sid)).toBe(true)
+})
+
 test('Projects counts unread chats by folder and clears the count after a refresh', async ({
   hq: { page, server, resize },
 }) => {
@@ -455,6 +498,22 @@ test('a project distinguishes a failed read from an empty list and offers retry'
   await expect(sessions.getByRole('button', { name: 'New chat in Proofs' })).toBeEnabled()
 })
 
+test('a folderless project finds older chats beyond the recent profile window', async ({hq:{page,server,resize}}) => {
+  server.projectLists.set('jasper', [{id:'book',slug:'book',name:'Proofs',created_at:100}])
+  const answer = server.answer.bind(server)
+  server.answer = (profile, method, params) => {
+    if (profile !== 'jasper' || method !== 'projects.project_sessions') return answer(profile, method, params)
+    const sessions = params.session_limit == null ? [{id:'proof',title:'Older proof'}] : []
+    return {project:{id:'book',label:'Proofs',repos:[{groups:[{sessions}]}]}}
+  }
+  await jasper(page)
+  await resize(520,500)
+  const panel = await workspace(page)
+  await panel.getByRole('button',{name:'Projects',exact:true}).click()
+  await panel.getByRole('button',{name:/^Proofs/}).click()
+  await expect(panel.locator('.project-conversation')).toHaveText(/Older proof/)
+})
+
 test('a single project header keeps chats visible and loads older rows on scroll', async ({
   hq: { page, server, resize },
 }, info) => {
@@ -471,7 +530,7 @@ test('a single project header keeps chats visible and loads older rows on scroll
   server.answer = (profile, method, params) => {
     if (method === 'projects.tree' && profile === 'jasper') return {projects: [{id: 'book', sessionIds: ['jasper-proof']}]}
     if (method === 'projects.project_sessions' && profile === 'jasper' && params.project_id === 'book') {
-      const limit = Number(params.session_limit)
+      const limit = Number(params.limit)
       limits.push(limit)
       return { project: { id: 'book', label: name, shelfSessions: chats.slice(0, limit), hasMore: limit < chats.length } }
     }

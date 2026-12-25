@@ -683,6 +683,16 @@ extension AppModel: SessionsServices {}
         let holders = store.projectHolders(key: key)
         let label = holders.first?.project.label ?? store.projectEntries().first { $0.key == key }?.label
             ?? (key as NSString).lastPathComponent
+        // An ID-based key is not a filesystem path. Use the owning profile
+        // and explicitly bind a new chat even if the project has no folder.
+        if key.hasPrefix("id:") {
+            guard let held = holders.first, held.project.useProjectId == true,
+                  !store.archivedProjects.contains(key), !store.readOnlyGateway else { return }
+            var start = store.projectNewChat(key).createParams
+            start["project_id"] = .string(held.project.id)
+            newChat(profile: held.profile, folder: held.project.root.isEmpty ? nil : held.project.root, start: start)
+            return
+        }
         // Drawer membership includes bots that merely worked in this folder. Never add a project to
         // one of them implicitly. Offer a bot that actually has the folder, even for a stale default.
         if drawerOpen != nil {
@@ -1075,7 +1085,7 @@ extension AppModel: SessionsServices {}
     private func confirmMove(_ session: SessionSummary, folder: String, label: String, adding: Bool = false,
                              onMove: @escaping () -> Void) {
         guard let host = presenter, let store else { return }
-        let source = SessionProjects.key(cwd: session.cwd, profile: session.profile, projectsByProfile: store.displayProjectsByProfile)
+        let source = SessionProjects.key(for: session, projectsByProfile: store.displayProjectsByProfile)
         let localPin = store.projectPinKeys[source]?.contains(SessionListPipeline.key(session)) == true
         let bot = self.host?.ownerName(of: session) ?? store.ownerName(for: session)
         let from = session.cwd.flatMap { $0.isEmpty ? nil : $0 } ?? "Home"

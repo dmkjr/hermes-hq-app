@@ -1868,7 +1868,7 @@ export class Hermes {
       )
         continue
       if (r.hidden === true || r.archived === true) continue
-      const running = r.running === true || r.is_active === true
+      const running = typeof r.running === 'boolean' ? r.running : r.is_active === true
       if (scope === 'live' && !running) continue
       const tip = string(r.id) || string(r.session_id)
       if (!tip || tip.length > 200) continue
@@ -1887,7 +1887,9 @@ export class Hermes {
         started_at: Number(r.started_at) || null,
         last_active_at: Number.isFinite(active) ? active : null,
         pinned: !!r.pinned,
-        ...(r.unread !== undefined ? { unread: !!r.unread } : {}),
+        ...(typeof r.unread === 'boolean' ? { unread: r.unread } : {}),
+        ...(typeof r.last_read_at === 'number' ? { last_read_at: r.last_read_at } : {}),
+        ...(typeof r.project_id === 'string' ? { project_id: r.project_id } : {}),
         message_count: Number(r.message_count) || 0,
         running,
         ...(typeof r.cwd === 'string' ? { cwd: r.cwd } : {}),

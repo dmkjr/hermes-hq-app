@@ -1,7 +1,7 @@
 import { rememberFork } from './clawParents'
 import { forgetMetadata, cacheKey, sessionMarks, type Mark } from './sessionMetadata'
 export { sessionMarks, sessionListMarks } from './sessionMetadata'
-import { gatewayScope, invalidateSessionCache } from './sessionReads'
+import { currentReadEpoch, gatewayScope, invalidateSessionCache, isCacheEpochValid } from './sessionReads'
 import { uiText } from './shared/localization'
 import type {ClawSessionRequest} from './shared/clawSession'
 import {isTaskRow} from './shared/taskChatIndex'
@@ -11,7 +11,7 @@ import { persistFiles } from './continuity'
 import {threadLinks} from './shared/threads'
 import {allowedWhileWorking,reviewStamp} from './shared/sessionReview'
 import type { CanonicalSessionListRow } from '../vendor/hermes/gateway-contract.generated'
-import { keyFor, storedId } from './shared/identity'
+import { keyFor, millis, storedId } from './shared/identity'
 import { emptyThread } from './shared/messages'
 import type { Thread } from './shared/types'
 import {
@@ -33,7 +33,7 @@ import { hasQueued } from './outbox'
 import { memoRecovery, memoScope } from './memoRecovery'
 
 // `archived` is set on a row that was opened from an archived chat.
-export type SessionRow = CanonicalSessionListRow & { unread?: boolean; archived?: boolean }
+export type SessionRow = CanonicalSessionListRow & { unread?: boolean; last_read_at?: number; project_id?: string | null; archived?: boolean }
 type ClawRowChange =
   | { action: 'snooze'; until: number | null }
   | { action: 'group'; group: string | null }
@@ -119,6 +119,55 @@ function remember(profile: string, sid: string, action: SideAction, row?: Sessio
 export function rememberRead(profile: string, sid: string, row: SessionRow, scope: string) {
   remember(profile, sid, 'read', row, scope)
 }
+// A picker page can omit read state. Only retire a local dot on a positive
+// gateway read timestamp for that exact chat, never by absence from a page.
+export async function reconcileSideReads(profile: string, scope: string, page: { sessions: SessionRow[] },
+  snapshot: ReturnType<typeof get>, signal?: AbortSignal) {
+  const epoch = currentReadEpoch()
+  const dots = snapshot.sideUnread.get(profile)
+  if (!dots?.size || snapshot.host?.engine === 'openclaw') return
+  const receipts = new Map<string, number>()
+  const pending = new Set(dots)
+  const unread = new Set<string>()
+  for (const row of page.sessions) {
+    const sid = storedId(row)
+    if (!sid || !dots.has(sid)) continue
+    const at = millis(row.last_read_at)
+    if (row.unread === true) unread.add(sid)
+    if (row.unread === false && at > 0) receipts.set(sid, at)
+    if (unread.has(sid) || receipts.has(sid)) pending.delete(sid)
+  }
+  // The canonical picker lacks read markers. The filtered index can supply
+  // explicit receipts even for older chats outside the first picker page.
+  const valid = () => !signal?.aborted && isCacheEpochValid(scope, epoch, profile, 'sessions') &&
+    get().sideUnread.get(profile) === dots &&
+    gatewayScope(get().host, get().gatewayTabs?.id) === scope
+  const seen = new Set<string>()
+  let cursor: string | undefined
+  while (pending.size && valid() && seen.size < 10) {
+    const index = await window.hq.call('sessions', {profile, scope: 'unread', cursor}).catch(() => undefined)
+    if (!index) break
+    for (const row of index.sessions) {
+      const sid = storedId(row)
+      if (sid) { unread.add(sid); pending.delete(sid) }
+    }
+    for (const {sid, at} of index.readReceipts ?? []) {
+      if (pending.delete(sid) && millis(at) > 0) receipts.set(sid, millis(at))
+    }
+    cursor = index.next_cursor || undefined
+    if (!cursor || seen.has(cursor)) break
+    seen.add(cursor)
+  }
+  if (!valid()) return
+  for (const [sid, at] of receipts) {
+    if (unread.has(sid) || lockedSession(profile, sid)) continue
+    const key = keyFor(profile, sid)
+    const thread = get().threads[key]
+    if (thread !== snapshot.threads[key] || thread?.running || millis(thread?.rows.at(-1)?.time) > at) continue
+    remember(profile, sid, 'read', undefined, scope)
+  }
+}
+
 function saveMarks(profile: string, map: Record<string, Mark>) {
   try {
     localStorage.setItem(cacheKey(profile), JSON.stringify(map))

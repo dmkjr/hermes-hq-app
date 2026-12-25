@@ -40,7 +40,7 @@ nonisolated struct BotChatProject: Equatable {
         var newest: [String: Double] = [:]
         var states: [String: Set<SessionProjectState>] = [:]
         for chat in sessions where SessionStripRules.isPhoneChat(chat, hidden: hidden) {
-            let key = store.projectKeyFor(cwd: chat.cwd, profile: normalized(chat.profile))
+            let key = store.projectKeyFor(chat)
             guard key != SessionProjects.homeKey else { continue }
             members[key, default: []].insert(normalized(chat.profile))
             byProject[key, default: []].append(chat)

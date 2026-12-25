@@ -40,6 +40,14 @@ test('remote pin, unread and archive scopes page by raw offset, suppress foreign
   offsets.push(offset)
   return {sessions:all.slice(offset,offset+100),offset,total:all.length}
  },{profile:'studio',scope,cursor,query})
+ const receipts=await scopedHistory(async()=>({sessions:[
+  {id:'old',profile:'ivy',unread:false,last_read_at:123},
+  {id:'manual',profile:'ivy',unread:false,last_read_at:0},
+  {id:'foreign',profile:'otto',unread:false,last_read_at:123},
+  {id:'hidden',profile:'ivy',hidden:true,unread:false,last_read_at:123}
+ ]}),{profile:'ivy',scope:'unread'})
+ assert.deepEqual(receipts.readReceipts,[{sid:'old',at:123}])
+ assert.deepEqual(receipts.sessions,[])
  const a=await read('pinned')
  assert.equal(a.sessions.length,50)
  const b=await read('pinned',a.next_cursor!)

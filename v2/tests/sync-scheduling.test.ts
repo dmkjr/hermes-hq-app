@@ -4,7 +4,7 @@ import test, { type TestContext } from 'node:test'
 import type { DesktopEvent, Ops } from '../src/shared/types'
 import type { State, Preferences } from '../src/store'
 import { startSync, syncNow } from '../src/sync'
-import { startReadSync } from '../src/readSync'
+import { localMark, startReadSync } from '../src/readSync'
 import { gatewayReadMark } from '../electron/readMark'
 import { readChoice } from '../src/shared/readMark'
 import { keyFor } from '../src/shared/identity'
@@ -267,4 +267,29 @@ test('newer work on the gateway marks a covered Bot unread, never the chat in fr
   f.save({ readMarks: owed('bot1', 'session1') })
   await f.tick(450)
   assert.ok(f.get().prefs.unread.includes('bot1'))
+})
+
+test('remote Bot receipts are read without enabling writes or replaying old sync intents', async t => {
+  let watermark = 1000
+  const requests: Ops['readMark'][0][] = []
+  const f = fixture(t, async (_, q) => {
+    requests.push(q)
+    return { activity: 5000, watermark }
+  })
+  f.set({host: {...f.get().host!, gatewayName: 'Example'}, threads: {}, bots: f.get().bots.slice(0, 1)})
+  f.save({synced: [], seen: {default: 5000}, readMarks: {default: {sid: 'session0', owed: {through: 5000, unread: false}}}})
+  f.readSync()
+  await f.tick(450)
+  assert.deepEqual(f.get().prefs.unread, ['default'])
+  f.save({...localMark(f.get(), 'default', false, true), unread: []})
+  await f.tick(60000)
+  assert.deepEqual(f.get().prefs.unread, [])
+  watermark = 0
+  await f.tick(60000)
+  assert.deepEqual(f.get().prefs.unread, ['default'])
+  watermark = 5000
+  await f.tick(60000)
+  assert.deepEqual(f.get().prefs.unread, [])
+  assert.equal(requests.length, 4)
+  assert.ok(requests.every(q => q.intent === undefined))
 })

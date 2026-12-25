@@ -435,3 +435,35 @@ test('Find keeps the selected accented words across incoming messages, hides pri
   await field.press('Escape')
   expect(await page.evaluate(()=>CSS.highlights.has('hq-current'))).toBe(false)
 })
+
+test('a read on another device clears the persisted side badge without a write', async ({hq:{page,server}}) => {
+  seed(server)
+  const answer = server.answer.bind(server)
+  let readAt = 0
+  server.answer = (profile, method, params) => {
+    const result = answer(profile, method, params)
+    if (method === 'session.list' && readAt) {
+      for (const row of (result as {sessions:{id:string}[]}).sessions)
+        if (row.id === side) Object.assign(row, {unread:false, last_read_at:readAt})
+    }
+    return result
+  }
+  await jasper(page)
+  await page.locator('.chat-tabs-all').click()
+  const drawer = otherChats(page)
+  const row = drawer.locator('.session-pair').filter({hasText:'Weekend notes'})
+  await action(page, 'Mark as unread', row)
+  await expect(row).toContainText('Unread')
+  const before = mutations(server).length
+  server.unreadSessions.delete(side)
+  readAt = Date.now() / 1000
+  await drawer.getByRole('button', {name:'Refresh sessions'}).click()
+  await expect(row).not.toContainText('Unread')
+  await expect(row).toBeVisible()
+  await page.reload()
+  await jasper(page)
+  await page.locator('.chat-tabs-all').click()
+  await expect(row).toBeVisible()
+  await expect(row).not.toContainText('Unread')
+  expect(mutations(server)).toHaveLength(before)
+})

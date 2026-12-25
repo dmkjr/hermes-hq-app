@@ -43,20 +43,20 @@ import { ChatColor, ProjectLook } from './SessionMarks'
 import { clawGrouping, clawSections, listedSource, waitsInSnoozed } from '../shared/clawSessionList'
 import { clawFrom, ClawSections, useClawLine, useClawSections, useWake } from './ClawSessionSections'
 import { forkParents } from '../clawParents'
-import {archivedPage,sessionIndex,sessionPage} from '../sessionPage'
+import {archivedPage,projectDetailUnreads,projectPage as loadProjectPage,sessionIndex,sessionPage} from '../sessionPage'
 import { useFreshWaiting } from '../liveWaiting'
 import {canReorder,useChatDrag} from './chatDrag'
 import {useFilteredStart} from '../filteredStart'
 import {manualGroup} from '../shared/chatOrder'
 import {searchRank,sessionMatchesText} from '../shared/sessionSearch'
-import {primaryChat,mergeSession,ordinaryChat,sessionOrderKey} from '../shared/sessionVisibility'
+import {emptyGuiSession,primaryChat,mergeSession,ordinaryChat,sessionOrderKey} from '../shared/sessionVisibility'
 import {Fragment,memo,useCallback,useEffect,useLayoutEffect,useMemo,useRef,useState} from 'react'
 import {House,GitMerge,History,Wrench,LoaderCircle,Archive,ArrowUpDown,CircleX,RotateCcw,BellOff,Ellipsis,Pin,PinOff,Check,Undo2,ChevronLeft,ChevronDown,MessageSquare,Plus,RefreshCw,Search,Star} from 'lucide-react'
 import type {ProjectInfo} from '../../vendor/hermes/gateway-contract.generated'
 import {record,string,keyFor,storedId,millis} from '../shared/identity'
 import {cleanPreviewText} from '../hq/bot-preview'
 import {short} from '../shared/messages'
-import {projectAutoDone,projectConversations,projectInRecent,projectKey,projectListRow,savedDone,treeChats,withoutSavedDone} from '../shared/projectChats'
+import {projectWorking,projectAutoDone,projectConversations,projectInRecent,projectKey,projectListRow,savedDone,treeChats,withoutSavedDone} from '../shared/projectChats'
 import {searchText} from '../shared/searchText'
 import {stringList, type AdvancedPreferences} from '../shared/sync'
 import type {Bot, HostInfo} from '../shared/types'
@@ -565,6 +565,7 @@ export function AllChats({workspace = false, visible = true, wide, enter = 0, on
     const busy=row.running||!!t?.running||chatWorking(cards,t,sid,row.id,row.session_id)
     const lost=lostWords(profile,sid,t)
     const draft=lost!==undefined||draftInList(key,t)
+    if(!claw&&!main&&!archived&&emptyGuiSession(row,!!(busy||waiting||draft||unread||pinned||t?.prompts.length||t?.rows.length)))return []
     if((waiting||unread)&&!archived&&(pinned||!inOtherApps(row))&&ordinaryChat(origin)&&(waiting||!waitsInSnoozed(row,'unread','')))counted.add(key)
     // Asking for projects means their chats, even when Recent leaves them out.
     if(!search&&!byProject&&!main&&!waiting&&!draft&&!busy&&['all','week','older'].includes(filter)&&
@@ -865,6 +866,7 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
  const active=useHQ(s=>workspace&&!s.noChat?threadMeta(s)[s.key]:undefined)
  const faces = useHQ(s => workspace && s.prefs.sessionFaces !== false)
  const threads = useHQ(threadMeta)
+ const sideUnread = useHQ(s=>s.sideUnread)
  const cards=useHQ(s=>s.chatCards)
  const claw = useHQ(s=>s.host?.engine==='openclaw')
  const {version,pending,localRevision,projects:projectRevision} = useSessionChanges()
@@ -986,8 +988,8 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
    const profileHolders=(group??[]).filter(h=>h.profile===profile)
    const treeTask=Promise.all(profileHolders.map(async({item})=>{
      try {
-       const {project}=await window.hq.rpc(profile,'projects.project_sessions',{project_id:item.id,session_limit:limit})
-       return {chats:treeChats(project),more:!!project?.hasMore,failed:false}
+       const {chats,more}=await loadProjectPage(profile,item.id,limit,signal)
+       return {chats,more,failed:false}
      } catch {
        return {chats:[] as ReturnType<typeof treeChats>,more:false,failed:true}
      }
@@ -1054,10 +1056,11 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
    }
    const marks=sessionListMarks(profile)
    const known=get().prefs.projectMembership
-   const rows=home?homeConversations(listed,archive.rows,marks,row=>findProject.current(profile,row)):projectConversations(profile,key,projectRootsList,listed,tree,marks,projectFolders,
-     {rows:archive.rows,member:id=>projectFolders.has(known?.[JSON.stringify([profile,id])]??'')})
+   const members=home?homeConversations(listed,archive.rows,marks,row=>findProject.current(profile,row)):projectConversations(profile,key,projectRootsList,listed,tree,marks,projectFolders,
+     {rows:archive.rows,member:id=>projectFolders.has(known?.[JSON.stringify([profile,id])]??'')},profileHolders.map(h=>h.item.id))
+   const rows=claw?members:await projectDetailUnreads(profile,members,signal)
    return {rows,more:hasMore||archive.more,partial,donePartial:archive.failed,owner:key,limit,marks}
- },[group,key,home,limit,owner,projectRootsList,projectFolders])
+ },[group,key,home,limit,owner,projectRootsList,projectFolders,claw])
  const chats=useProfileResults(
    chatProfiles,
    loadProjectChats,
@@ -1152,7 +1155,7 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
      const botRow=botMap.get(profile)
      const mainSid=threads[keyFor(profile)]?.sid
      const profileMerged=merged.value?.results.get(profile)
-     return rows.filter(row=>!workspace||claw||!primaryChat(row,botRow?.session,mainSid)).map(row=>{
+     return rows.filter(row=>!workspace||claw||!primaryChat(row,botRow?.session,mainSid)).flatMap(row=>{
        const id=JSON.stringify([key,profile,row.id])
        const pinKey=sessionOrderKey(profile,row.id)
        const mark=markMap[row.id]
@@ -1162,15 +1165,17 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
        const chat=keyFor(profile,main?undefined:row.id)
        const thread=threads[chat]
        const cardActive=chatWorking(cards,thread,row.id)
+       const unread=!!((!main&&sideUnread.get(profile)?.has(row.id))||thread?.unread||(row.unread??mark?.unread))
+       const waiting=needs.has(chat)
+       const busy=thread?.running||projectWorking(row)||cardActive
+       if(!claw&&emptyGuiSession(row,!!(busy||waiting||unread||pinned||mark?.pinned||row.pinned||
+         row.status==='needs_input'||thread?.prompts.length||thread?.rows.length||draftInList(chat,thread))))return []
        const pull=pulls[pairKey(profile,row.id)]
        const automatic=projectAutoDone(row,{
          days, pinned,
          merged:!!(onMerge&&(coding?pull?.state==='merged':profileMerged?.has(row.id))),
-         attention:!!(needs.has(chat)||thread?.unread||thread?.running||cardActive||mark?.unread||held.has(id)),
+         attention:!!(needs.has(chat)||unread||thread?.running||cardActive||held.has(id)),
        })
-       const waiting=needs.has(chat)
-       const busy=thread?.running||row.is_active||row.running||row.status==='working'||cardActive
-       const unread=thread?.unread||row.unread||mark?.unread
        const match=found?.get(row.id)
        const archived=!!(row.archived||match?.archived||mark?.archived||savedDone(done,key,profile,row.id))
        // An archived chat with work or an unread reply is back among the active ones until it is quiet.
@@ -1180,7 +1185,7 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
          completed:archived?!waiting&&!busy&&!unread:automatic}
      })
    })
- },[listed,matches,key,botMap,threads,merged.value,pinSet,cards,days,onMerge,needs,done,localRevision,workspace,claw,coding,pulls,held,scope])
+ },[listed,matches,key,botMap,threads,sideUnread,merged.value,pinSet,cards,days,onMerge,needs,done,localRevision,workspace,claw,coding,pulls,held,scope])
  useEffect(()=>{
    const fresh=entries.filter(e=>(e.waiting||e.unread)&&!held.has(e.id)).map(e=>e.id)
    if(visible&&fresh.length)hold(old=>new Set([...old,...fresh]))
@@ -1271,7 +1276,7 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
    const word=findText.split(/\s+/).find(part=>searchText(excerpt||title).includes(searchText(part)))??''
    const preview=snippet!==title&&snippet
    const working=busy&&!waiting
-   const summary=[waiting?'Needs you':!working&&unread?'Unread':'',!!findText&&archived&&uiText('Archived'),pinned&&'Pinned',!singleBot&&'@'+profile,branch&&r.git_branch,coding&&!waiting&&!working&&pullLine(pull,failing)].filter(Boolean).join(' · ')
+   const summary=[waiting&&'Needs you',unread&&'Unread',!!findText&&archived&&uiText('Archived'),pinned&&'Pinned',!singleBot&&'@'+profile,branch&&r.git_branch,coding&&!waiting&&!working&&pullLine(pull,failing)].filter(Boolean).join(' · ')
    const time=millis(r.last_active??r.started_at)
    const stamp=show.includes('updated')&&time&&Number.isFinite(new Date(time).getTime())
      ? (dates.day.format(time)===today?dates.clock:dates.date).format(time):''

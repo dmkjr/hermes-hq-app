@@ -771,9 +771,8 @@ import Testing
         other.stop()
     }
 
-    /// [unread-working] A chat still at work is not New for You for what its own turn stored (steps, helpers' results,
-    /// notes): the dot comes with the reply, when the turn ends. A tester's chats sat under New and Working at once.
-    @Test func aWorkingChatIsUnreadOnlyOnceItsTurnEnds() async throws {
+    /// While working, only an explicit unread signal counts. A growing count alone waits for turn end.
+    @Test func aWorkingChatHonorsGatewayUnreadButDefersCountInference() async throws {
         let rows = BotsTestBox([Self.srow("busy", count: 2), Self.srow("flagged", count: 3), Self.srow("marked", count: 4)])
         let client = BotsFakeGatewayClient()
         client.onREST { method, _, _, _ in
@@ -786,9 +785,10 @@ import Testing
         rows.value = [Self.srow("busy", count: 9), Self.srow("flagged", count: 7, unread: true), Self.srow("marked", count: 4)]
         await store.refresh()
         #expect(store.sessions.count == 3)
-        #expect(store.sessions.allSatisfy { !$0.unread && $0.isRunning })
-        #expect(store.unreadCount == 0)
-        #expect(!store.anyUnread)
+        #expect(store.sessions.allSatisfy { $0.isRunning })
+        #expect(store.sessions.filter { $0.unread }.map { $0.id } == ["flagged"])
+        #expect(store.unreadCount == 1)
+        #expect(store.anyUnread)
 
         // Mark as Unread is the person's own word: it shows on a working chat too.
         store.setUnread(store.sessions.first { $0.id == "marked" }!, true)
@@ -818,7 +818,7 @@ import Testing
             store.setRunning([id])
             store.setSteps([id: "Reading files"])
             let row = try #require(store.sessions.first { $0.id == "tip" })
-            #expect(row.isRunning && row.status == .working && !row.unread)
+            #expect(row.isRunning && row.status == .working && row.unread)
             #expect(row.step == "Reading files")
             store.setNeedsInput([id])
             #expect(store.sessions.first { $0.id == "tip" }?.status == .needsInput)

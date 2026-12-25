@@ -5,7 +5,10 @@ import {syncConnectionChanged} from './sync'
 import {keyFor} from './shared/identity'
 import {isForeground} from './shared/notifications'
 import {readChoice,type LocalRead} from './shared/readMark'
-const enabled=(s:State)=>s.prefs.synced.includes('sessions')&&!!s.host&&s.host.engine!=='openclaw'&&!s.host.readOnly
+import {isRemote} from './shared/availability'
+// Reading a remote Bot's existing receipt is independent of permission to publish local changes.
+const sharing=(s:State)=>s.prefs.synced.includes('sessions')&&!!s.host&&s.host.engine!=='openclaw'&&!s.host.readOnly
+const enabled=(s:State)=>sharing(s)||(isRemote(s.host)&&s.host?.engine!=='openclaw')
 export function localMark(state:State,profile:string,unread:boolean,force=false):Partial<Preferences>{
  if(!enabled(state))return {}
  const bot=state.bots.find(b=>b.id===profile)
@@ -14,6 +17,10 @@ export function localMark(state:State,profile:string,unread:boolean,force=false)
  const previous=old?.sid===bot.session?old:undefined
  const top=state.threads[keyFor(profile)]
  const through=Math.max(bot.lastActive,top?.sid===bot.session?top.rows.at(-1)?.time??0:0)
+ if(!sharing(state)){
+   // A local choice wins over repeat polls of the same gateway receipt.
+   return {readMarks:{...state.prefs.readMarks,[profile]:{sid:bot.session,watermark:previous?.watermark,local:{through,unread}}}}
+ }
  if(!unread&&(!through||!force&&(previous?.watermark??0)>=through&&!previous?.owed))return {}
  if(previous?.owed?.through===through&&previous.owed.unread===unread)return {}
  return {readMarks:{...state.prefs.readMarks,[profile]:{...previous,sid:bot.session,owed:{through,unread}}}}
@@ -51,19 +58,20 @@ export function startReadSync(get:()=>State,save:(p:Partial<Preferences>)=>void,
     if(offline.has(profile))continue
     const before=get().prefs.readMarks[profile]
     const old=before?.sid===sid?before:undefined
-    if(!old?.owed&&windowHidden())continue
+    const intent=sharing(get())?old?.owed:undefined
+    if(!intent&&windowHidden())continue
     const previous=last.get(profile)
     const at=Date.now()
-    if(previous?.sid===sid&&(!old?.owed||previous.owed===old.owed)&&previous.due>at){
+    if(previous?.sid===sid&&(!intent||previous.owed===intent)&&previous.due>at){
      next=Math.min(next,previous.due)
      continue
     }
     const latest=get().bots.find(b=>b.id===profile)
     if(latest?.session!==sid||latest.hidden||latest.members)continue
-    const probe:Probe={sid,at,due:round+60000,owed:old?.owed,pending:true}
+    const probe:Probe={sid,at,due:round+60000,owed:intent,pending:true}
     last.set(profile,probe)
     try{
-     const result=await window.hq.call('readMark',{profile,sid,intent:old?.owed})
+     const result=await window.hq.call('readMark',{profile,sid,intent})
      const s=get()
      const fresh=s.bots.find(b=>b.id===profile)
      if(!ok()||last.get(profile)!==probe||fresh?.session!==sid||fresh.hidden||fresh.members)continue
@@ -77,8 +85,11 @@ export function startReadSync(get:()=>State,save:(p:Partial<Preferences>)=>void,
      }
      // Only a chat the person can actually see overrides an older remote read mark.
      const inFront = isForeground(keyFor(profile), s, !windowHidden() && document.hasFocus())
-     const action=readChoice(result,fresh.lastActive,inFront,old?.watermark,fresh.unreadAt)
-     const item:LocalRead={sid,watermark:result.watermark}
+     const local=!sharing(s)&&old?.local
+     const preserve=local && (old?.watermark===undefined||old.watermark===result.watermark)
+       && Math.max(fresh.lastActive,result.activity)<=local.through
+     const action=preserve?undefined:readChoice(result,fresh.lastActive,inFront,old?.watermark,fresh.unreadAt)
+     const item:LocalRead={sid,watermark:result.watermark,...(preserve&&local?{local}:{})}
      const change:Partial<Preferences>={}
      if(action==='read'){
        if(s.prefs.unread.includes(profile))change.unread=s.prefs.unread.filter(v=>v!==profile)
@@ -89,7 +100,7 @@ export function startReadSync(get:()=>State,save:(p:Partial<Preferences>)=>void,
      // there, and tool or helper work often moves the gateway's time alone.
      // The gateway keeps its own mark, so nothing unseen is reported as read.
      if((result.moved&&!inFront||action==='unread')&&!s.prefs.unread.includes(profile))change.unread=[...s.prefs.unread,profile]
-     if(!old||old.owed||item.watermark!==old.watermark)change.readMarks={...s.prefs.readMarks,[profile]:item}
+     if(!old||old.owed||old.local!==item.local||item.watermark!==old.watermark)change.readMarks={...s.prefs.readMarks,[profile]:item}
      if(Object.keys(change).length)save(change)
     }catch{ /* Keep this account's pending mark for reconnect. */ }
     finally{
@@ -110,7 +121,7 @@ export function startReadSync(get:()=>State,save:(p:Partial<Preferences>)=>void,
      events?.()
      events=enabled(s)?window.hq.listen(onEvent):undefined
    }
-   if(syncConnectionChanged(s,prev)||enabled(s)!==enabled(prev)){
+   if(syncConnectionChanged(s,prev)||enabled(s)!==enabled(prev)||sharing(s)!==sharing(prev)){
      generation++
      last.clear()
      offline.clear()

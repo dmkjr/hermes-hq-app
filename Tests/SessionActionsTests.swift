@@ -164,13 +164,55 @@ import Testing
             ["id": "empty", "label": "No folder", "path": .null, "repos": []],
         ]]
         let projects = SessionProject.decodeTree(tree)
-        #expect(projects.map(\.id) == ["p_site", "auto"])
+        #expect(projects.map(\.id) == ["p_site", "auto", "empty"])
+        #expect(SessionProjects.key(projects[2], profile: "ivy") == "id:ivy/empty")
         #expect(projects[1].root == "/h/repo")
         #expect(projects[0].repos == nil && projects[1].repos == ["/h/repo"])     // [repo-pickers] repo roots, not lanes
         #expect(SessionProject.owner(of: "/h/site/src", in: projects) == "p_site")
         #expect(SessionProject.owner(of: "/h/repo-retry", in: projects) == "auto")
         #expect(SessionProject.owner(of: "/h/sites", in: projects) == nil)
         #expect(SessionProject.owner(of: nil, in: projects) == nil)
+    }
+
+    @Test func folderlessProjectDoesNotClaimItsMembersWorkingDirectory() {
+        let projects = SessionProject.decodeTree(["projects": [
+            ["id": "book", "folders": [], "repos": [["path": "/shared", "groups": [["path": "/shared/work"]]]],
+             "sessionIds": ["proof"]]
+        ]])
+        #expect(projects.first?.root == "")
+        #expect(SessionProject.owner(of: "/shared/work", in: projects) == nil)
+        var chat = SessionSummary(id: "other", profile: "ivy", title: "", preview: nil, lastActive: nil,
+                                  source: nil, unread: false, isRunning: false, cwd: "/shared")
+        #expect(SessionProjects.owner(chat, in: projects) == nil)
+        chat.projectId = "book"
+        #expect(SessionProjects.owner(chat, in: projects)?.id == "book")
+    }
+
+    @Test func discoveredMembershipOutranksFolderInference() {
+        let projects = SessionProject.decodeTree(["projects": [
+            ["id": "book", "path": "/shared", "sessionIds": ["assigned"]],
+            ["id": "repo", "path": "/checkout", "isAuto": true, "sessionIds": ["proof", "assigned"]]
+        ]])
+        var chat = SessionSummary(id: "proof", profile: "ivy", title: "", preview: nil, lastActive: nil,
+                                  source: nil, unread: false, isRunning: false, cwd: "/shared")
+        #expect(SessionProjects.owner(chat, in: projects)?.id == "repo")
+        chat.projectId = "book"
+        #expect(SessionProjects.owner(chat, in: projects)?.id == "book")
+        #expect(SessionProject.owner(of: "/shared", in: projects) == "book")
+    }
+
+    @Test func sharedRepoUsesGatewayMembership() {
+        let projects = SessionProject.decodeTree(["projects": [
+            ["id": "a", "repos": [["path": "/shared"]]],
+            ["id": "b", "repos": [["path": "/shared"]], "sessionIds": ["chat"]]
+        ]])
+        let byBot = ["ivy": projects]
+        #expect(SessionProjects.entries(byBot, order: ["ivy"]).count == 2)
+        var chat = SessionSummary(id: "chat", profile: "ivy", title: "", preview: nil, lastActive: nil,
+                                  source: nil, unread: false, isRunning: false, cwd: "/shared")
+        #expect(SessionProjects.key(for: chat, projectsByProfile: byBot) == "id:ivy/b")
+        chat.projectId = "a"
+        #expect(SessionProjects.key(for: chat, projectsByProfile: byBot) == "id:ivy/a")
     }
 
     @Test func hitDecodes() throws {

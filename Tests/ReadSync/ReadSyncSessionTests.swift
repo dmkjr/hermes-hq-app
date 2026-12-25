@@ -131,10 +131,9 @@ import Testing
         mac.stop(); phone.stop()
     }
 
-    /// Once a chat has a watermark, every row a turn stores makes the gateway call it unread: the open chat's too, and
-    /// while its turn still runs. Neither device shows a dot for that, and the device showing the chat writes one read
-    /// when the turn ends, not one per page.
-    @Test func theChatOnScreenAndARunningTurnAreNotUnread() async throws {
+    /// The device viewing the turn keeps it read. The other device shows the
+    /// gateway's unread flag alongside activity without writing a read receipt.
+    @Test func backgroundTurnKeepsGatewayUnreadWhileOpenChatStaysRead() async throws {
         let hermes = gateway("plan", readAt: Self.t0 + 1)
         let (mac, _) = store(hermes), (phone, _) = store(hermes)
         #expect(await BotsTest.waitUntil { mac.loadState == .ready && phone.loadState == .ready })
@@ -149,7 +148,7 @@ import Testing
         hermes.activity("plan", rows: 3)
         await mac.refresh(); await phone.refresh()
         #expect(mac.row(for: "plan")?.unread == true && phone.row(for: "plan")?.unread == true, "the gateway's flag is up")
-        #expect(!row(mac, "plan").unread && !row(phone, "plan").unread, "[unread-working] no dot while it works")
+        #expect(!row(mac, "plan").unread && row(phone, "plan").unread && row(phone, "plan").isRunning)
         hermes.activity("plan", rows: 2)
         await mac.refresh()
         try await Task.sleep(for: .milliseconds(40))

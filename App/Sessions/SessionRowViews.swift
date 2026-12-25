@@ -329,7 +329,7 @@ struct SessionRowView: View {
     private func freshBody(_ fresh: Fresh) -> some View {
         let line: CGFloat = desk ? HQFont.scaled(DesktopRows.roomy ? 24 : 22) : Density.ios(24, 20)
         let isNeedsInput = session.status == .needsInput
-        let isWorkingNow = !isNeedsInput && !(onProjectPage && session.unread) && (session.isRunning || session.status == .working)
+        let isWorkingNow = !isNeedsInput && (session.isRunning || session.status == .working)
         let isUnread = !isNeedsInput && session.unread
         // Keep Pinned .working single-line for baseline stability; always show amber prompt on Needs You.
         let status = (fresh == .recent || isNeedsInput) ? cardStatus : nil
@@ -358,6 +358,9 @@ struct SessionRowView: View {
                     StatusDiamond(size: dp(6.5), color: Color.hqOrange)
                 } else if isWorkingNow {
                     StatusWorkingRing(size: dp(10.5), lineWidth: dp(1.5), neutral: true)
+                        .overlay {
+                            if isUnread { Circle().fill(Color.hqTint).frame(width: dp(4), height: dp(4)) }
+                        }
                 } else if isUnread {
                     Circle().fill(Color.hqTint).frame(width: dp(7), height: dp(7))
                 } else {

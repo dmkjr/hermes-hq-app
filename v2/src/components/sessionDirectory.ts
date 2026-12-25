@@ -16,7 +16,7 @@ import {
   type CacheDomain,
   type ProfileResults,
 } from '../sessionReads'
-import type { SessionRow } from '../sessionActions'
+import { reconcileSideReads, type SessionRow } from '../sessionActions'
 import { addProjectUnreads, sessionPage } from '../sessionPage'
 import { sessionListMarks } from '../sessionMetadata'
 import { useSessionChanges } from '../sessionChanges'
@@ -104,6 +104,8 @@ export function fetchSessionsPage(
   kind: 'stored' | 'live',
   options?: { includeRuns?: boolean; force?: boolean; signal?: AbortSignal },
 ): Promise<Ops['sessions'][1]> {
+  const snapshot = get()
+  const epoch = currentReadEpoch()
   const includeRuns = !!options?.includeRuns
   const key = kind === 'live' ? 'sessions.live:' + profile : 'sessions.stored:' + profile + ':' + Number(includeRuns)
   const shared = fetchShared(
@@ -118,9 +120,11 @@ export function fetchSessionsPage(
     { ttlMs: 0, profile, domain: 'sessions', force: options?.force },
   )
   const signal = options?.signal
-  if (!signal) return shared
-  return shared.then((value) => {
-    signal.throwIfAborted()
+  return shared.then(async (value) => {
+    signal?.throwIfAborted()
+    if (kind === 'stored' && isCacheEpochValid(scope, epoch, profile, 'sessions'))
+      await reconcileSideReads(profile, scope, value, snapshot, signal)
+    signal?.throwIfAborted()
     return value
   })
 }
@@ -571,7 +575,7 @@ export function useProjectStatus(
       // A quiet chat is placed by its folder alone. Only news is worth a read.
       if (!working && !unread && !waiting) return
       // A Bot without a project can still match a shared folder by path.
-      if (thread?.projectId || !projectIndex.registered.has(profile)) return
+      if (row?.project_id || thread?.projectId || !projectIndex.registered.has(profile)) return
       const ids = unresolved.get(profile) ?? []
       ids.push(sid)
       if (row && row.id !== sid) ids.push(row.id)
@@ -628,7 +632,7 @@ export function useProjectStatus(
     for (const { profile, sid, key, row, working, unread, waiting, listed } of candidates) {
       const thread = threads[key]
       const ids = owners.value?.results.get(profile)
-      const projectId = thread?.projectId || ids?.get(sid) || (row && ids?.get(row.id))
+      const projectId = row?.project_id || ids?.get(sid) || (row && ids?.get(row.id)) || thread?.projectId
       const cwd = thread?.cwd || row?.cwd || row?.workspace
       const known = membership?.[JSON.stringify([profile, sid])]
       const root = (projectId && byId.get(pairKey(profile, projectId))) || (cwd && byFolder(cwd)) ||

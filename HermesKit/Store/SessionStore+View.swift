@@ -157,7 +157,7 @@ extension SessionStore {
         var newest: [String: Double] = [:]
         let mine = sessions.filter { botFilter == nil || $0.profile == botFilter }
         for session in mine {
-            let key = SessionProjects.key(cwd: session.cwd, profile: session.profile, projectsByProfile: displayProjectsByProfile)
+            let key = SessionProjects.key(for: session, projectsByProfile: displayProjectsByProfile)
             newest[key] = max(newest[key] ?? -.infinity, SessionListPipeline.recency(session))
         }
         let defaults = SessionProjects.pillEntries(projectEntries(order: order, bot: botFilter), newest: newest,
@@ -286,7 +286,7 @@ extension SessionStore {
         // The newest first, so the cap (`ProjectMutes.limit`) drops the chats least likely to speak again.
         let newestFirst = (sessions + archivedSessions).sorted { SessionListPipeline.recency($0) > SessionListPipeline.recency($1) }
         for session in newestFirst where out.count < ProjectMutes.limit {
-            let key = SessionProjects.key(cwd: session.cwd, profile: session.profile, projectsByProfile: displayProjectsByProfile)
+            let key = SessionProjects.key(for: session, projectsByProfile: displayProjectsByProfile)
             if let level = quiet[key] { out[session.id] = level }
         }
         return out

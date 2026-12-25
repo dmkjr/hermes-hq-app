@@ -27,7 +27,8 @@ import { matchWords } from '../../shared/agent'
 import {alertsOn} from '../../shared/notifications'
 import { isRemote } from '../../shared/availability'
 import { millis } from '../../shared/identity'
-import { projectKey, treeChats } from '../../shared/projectChats'
+import { projectPage } from '../../sessionPage'
+import { projectKey } from '../../shared/projectChats'
 import { automaticFolder } from '../../shared/projectFolder'
 import { projectHolders, type SavedProject } from '../../shared/sessionProjects'
 import { stringList } from '../../shared/sync'
@@ -165,11 +166,11 @@ function ProjectDetails({ bot, item, open }: { bot: FeatureProps['bot']; item: P
   const faces = useHQ(s => s.prefs.sessionFaces !== false)
   const [limit, more] = useState(24)
   const result = useResource(
-    () => window.hq.rpc(profile, 'projects.project_sessions', { project_id: id, session_limit: limit }),
+    () => projectPage(profile, id, limit),
     [id, profile, limit],
   )
   const p = result.value?.project
-  const sessions = useMemo(() => treeChats(p).filter(ordinaryChat), [p])
+  const sessions = useMemo(() => result.value?.chats.filter(ordinaryChat) ?? [], [result.value])
   return (
     <>
       {!item.archived && <ProjectOptions item={item} profile={profile} folders={p?.repos?.flatMap(repo => repo.path ? [repo.path] : []) ?? []} />}
@@ -187,7 +188,7 @@ function ProjectDetails({ bot, item, open }: { bot: FeatureProps['bot']; item: P
             {s.title || uiText("Untitled chat")}
           </Row>
         ))}
-        {p?.hasMore && limit < 500 && <Row action={() => more((n) => n + 50)}>{uiText("Show more")}</Row>}
+        {result.value?.more && limit < 500 && <Row action={() => more((n) => n + 50)}>{uiText("Show more")}</Row>}
       </Section>
     </>
   )

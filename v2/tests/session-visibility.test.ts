@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { hasUnreadSideChat, ordinaryChat, runKind, sessionOrderKey } from '../src/shared/sessionVisibility'
+import { emptyGuiSession, hasUnreadSideChat, ordinaryChat, runKind, sessionOrderKey } from '../src/shared/sessionVisibility'
 import { allowsProjectAlert, owningFolder } from '../src/shared/projectChats'
 
 test('scheduled lineage IDs and internal sources are hidden regardless of title or state', () => {
@@ -153,4 +153,89 @@ test('QA04 only quiet, unpinned work moves to Done on a confirmed merge or after
     assert.equal(projectAutoDone({id:'side',last_active:boundary-1},quiet,now),true)
   }
   assert.equal(projectAutoDone(row,{...rule,days:2,merged:false},now),false)
+})
+
+test('explicit project assignment and execution state outrank folder and attachment hints', async () => {
+  const {projectWorking, projectConversations} = await import('../src/shared/projectChats')
+  const row = {id:'chat',session_id:'chat',project_id:'second',cwd:'/first',title:'Note',source:'gui',
+    started_at:1,message_count:1,running:false,is_active:true}
+  assert.equal(projectWorking(row), false)
+  assert.equal(projectWorking({...row,status:'working'}), true)
+  assert.deepEqual(projectConversations('ivy','/first',['/first'],[row],[],{},undefined,undefined,['first']), [])
+  assert.equal(projectConversations('ivy','/second',['/first'],[row],[],{},undefined,undefined,['second']).length,1)
+})
+
+test('omit only confirmed empty GUI placeholders and retain work and incomplete summaries', () => {
+  const row = {source: 'gui', message_count: 0, title: ' ', preview: ''}
+  assert.equal(emptyGuiSession(row, false), true)
+  assert.equal(emptyGuiSession(row, true), false)
+  for (const change of [{source: 'local'}, {title: 'Notes'}, {preview: 'Reply'}, {message_count: 1}, {message_count: undefined}])
+    assert.equal(emptyGuiSession({...row, ...change}, false), false)
+})
+
+test('project detail shows the overview unread marker even when the tree and picker omit it', async () => {
+  const { projectDetailUnreads } = await import('../src/sessionPage')
+  const root = globalThis as unknown as {window?: unknown}
+  const old = root.window
+  let unread = true
+  const calls: string[] = []
+  root.window = {hq:{call:async (method:string,q:{profile:string;scope:string})=>{
+    calls.push([method,q.profile,q.scope].join('/'))
+    return {sessions:unread?[{id:'other'},{id:'proof',title:'Index title'}]:[]}
+  }}}
+  try {
+    const rows = [{id:'proof', title:'Proof', running:true}, {id:'known', unread:true}]
+    const signal = new AbortController().signal
+    const result = await projectDetailUnreads('jasper',rows,signal)
+    assert.deepEqual(result,[{...rows[0],unread:true},rows[1]])
+    unread = false
+    assert.deepEqual(await projectDetailUnreads('jasper',rows,signal),rows)
+    assert.deepEqual(calls,['sessions/jasper/unread','sessions/jasper/unread'])
+  } finally {
+    if (old === undefined) delete root.window
+    else root.window = old
+  }
+})
+
+test('project pages follow the project cursor past the gateway cap and reject loops', async () => {
+  const { projectPage } = await import('../src/sessionPage')
+  const root = globalThis as unknown as {window?: unknown}
+  const old = root.window
+  const calls: unknown[] = []
+  root.window = {hq:{rpc:async (profile:string,method:string,q:{limit:number;cursor?:string})=>{
+    calls.push([profile,method,q])
+    const start = q.cursor ? 200 : 0
+    const sessions = Array.from({length:Math.min(200,q.limit)},(_,i)=>({id:String(i+start)}))
+    return {project:{id:'book',repos:[{groups:[{sessions}]}],hasMore:true,nextCursor:'next'}}
+  }}}
+  try {
+    const result = await projectPage('jasper','book',232)
+    assert.equal(result.chats.length,232)
+    assert.equal(result.more,true)
+    assert.deepEqual(calls,[
+      ['jasper','projects.project_sessions',{project_id:'book',limit:200}],
+      ['jasper','projects.project_sessions',{project_id:'book',limit:32,cursor:'next'}],
+    ])
+    await assert.rejects(projectPage('jasper','book',450),/changed/)
+  } finally {
+    if (old === undefined) delete root.window
+    else root.window = old
+  }
+})
+
+test('project membership trusts profile-scoped lineage, never titles or branch parents', async () => {
+  const { projectConversations } = await import('../src/shared/projectChats')
+  const listed = ['previous','tip','branch','other'].map(id => ({
+    id, session_id:id, source:'local', title:id==='tip'?'Final':'Proof', message_count:2, started_at:1,
+    running:id==='previous', cwd:'/book',
+  }))
+  const current = {id:'tip',title:'Final',_lineage_ids:['previous','tip'],parent_session_id:'branch'}
+  const result = projectConversations('ivy','/book',['/book'],listed,[
+    current, {id:'foreign',profile:'otto',_lineage_ids:['other']},
+  ],{})
+  assert.deepEqual(result.map(r=>r.id),['tip','branch','other'])
+  assert.equal(result[0].title,'Final')
+  assert.equal(result[0].running,true)
+  assert.deepEqual(projectConversations('ivy','/book',['/book'],listed.slice(0,1),
+    [{...current,archived:true}],{}),[])
 })

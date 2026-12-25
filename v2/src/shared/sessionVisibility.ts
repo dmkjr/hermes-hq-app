@@ -19,6 +19,15 @@ export function runKind(row: SessionOrigin) {
 }
 export const ordinaryChat = (row: SessionOrigin) => !runKind(row)
 
+// The native sidebar requires one message. Keep incomplete summaries and
+// conversations with local work even before their first persisted message.
+export function emptyGuiSession(
+  row: SessionOrigin & {message_count?: number; title?: string | null; preview?: string | null},
+  hasWork: boolean,
+) {
+  return !hasWork && row.source === 'gui' && row.message_count === 0 && !row.title?.trim() && !row.preview?.trim()
+}
+
 // Prefer the profile's known session and its continuation over a display
 // title. Imported conversations can share the reserved main chat title.
 export function primaryChat(

@@ -222,7 +222,7 @@ nonisolated enum SessionListPipeline {
         // [project-keep] Owner 2026-11-23 ("chats hidden outside that project … are still showing"): a chat pinned
         // everywhere is kept on its project's page too; only one waiting on the owner comes out.
         guard !kept.isEmpty, session.status != .needsInput else { return false }
-        return kept.contains(SessionProjects.key(cwd: session.cwd, profile: session.profile, projectsByProfile: projectsByProfile))
+        return kept.contains(SessionProjects.key(for: session, projectsByProfile: projectsByProfile))
     }
 
     /// Project pages, triage filters, and scoped search strictly separate Needs You, Working, New, and Done.
@@ -260,7 +260,7 @@ nonisolated enum SessionListPipeline {
             for row in input.live + withArchivedOutside(input).archived {
                 guard input.botFilter == nil || input.botFilter == row.profile,
                       input.prefs.statusFilter.isEmpty || input.prefs.statusFilter.contains(row.status),
-                      SessionProjects.key(cwd: row.cwd, profile: row.profile, projectsByProfile: input.projectsByProfile) == project,
+                      SessionProjects.key(for: row, projectsByProfile: input.projectsByProfile) == project,
                       seen.insert(key(row)).inserted else { continue }
                 switch projectState(row) {
                 case .needsYou: counts[.needsYou, default: 0] += 1
@@ -285,7 +285,7 @@ nonisolated enum SessionListPipeline {
             if !session.isMainChat, session.isSnoozed(at: input.now) { continue }
             var away = false
             if !picked.isEmpty || !hidden.isEmpty || !kept.isEmpty {
-                let found = SessionProjects.key(cwd: session.cwd, profile: session.profile, projectsByProfile: input.projectsByProfile)
+                let found = SessionProjects.key(for: session, projectsByProfile: input.projectsByProfile)
                 if !picked.isEmpty, !picked.contains(found) { continue }
                 if picked.isEmpty, hidden.contains(found) { continue }
                 away = kept.contains(found)
@@ -299,7 +299,7 @@ nonisolated enum SessionListPipeline {
             var archivedCount = 0
             for session in input.archived where input.botFilter == nil || session.profile == input.botFilter {
                 if !picked.isEmpty || !hidden.isEmpty || !kept.isEmpty {
-                    let found = SessionProjects.key(cwd: session.cwd, profile: session.profile, projectsByProfile: input.projectsByProfile)
+                    let found = SessionProjects.key(for: session, projectsByProfile: input.projectsByProfile)
                     if !picked.isEmpty, !picked.contains(found) { continue }
                     if picked.isEmpty, hidden.contains(found) || kept.contains(found) { continue }
                 }
@@ -324,7 +324,7 @@ nonisolated enum SessionListPipeline {
             if input.openClaw, !session.isMainChat, session.isSnoozed(at: input.now) { continue }
             guard seen.insert(key(session)).inserted else { continue }
             if !input.openClaw, (!picked.isEmpty || !hidden.isEmpty || !kept.isEmpty) {
-                let found = SessionProjects.key(cwd: session.cwd, profile: session.profile, projectsByProfile: input.projectsByProfile)
+                let found = SessionProjects.key(for: session, projectsByProfile: input.projectsByProfile)
                 if !picked.isEmpty, !picked.contains(found) { continue }
                 if picked.isEmpty, hidden.contains(found) { continue }
                 if kept.contains(found), session.status != .needsInput { continue }
@@ -420,7 +420,7 @@ nonisolated enum SessionListPipeline {
         var wholeSeen = Set<String>()
         for session in pool {
             if countsWhole, prefs.statusFilter.isEmpty || prefs.statusFilter.contains(session.status) {
-                let found = SessionProjects.key(cwd: session.cwd, profile: session.profile, projectsByProfile: input.projectsByProfile)
+                let found = SessionProjects.key(for: session, projectsByProfile: input.projectsByProfile)
                 // [pinned-in-project] A pinned chat counts in its project (Home's pinned chats are Pinned's alone).
                 if !session.pinned || found != SessionProjects.homeKey, wholeSeen.insert(key(session)).inserted,
                    picked.isEmpty || picked.contains(found) { wholeByProject[found, default: 0] += 1 }
@@ -429,7 +429,7 @@ nonisolated enum SessionListPipeline {
             if !prefs.statusFilter.isEmpty, !prefs.statusFilter.contains(session.status) { continue }
             let id = key(session)
             if needsProject {
-                let found = SessionProjects.key(cwd: session.cwd, profile: session.profile, projectsByProfile: input.projectsByProfile)
+                let found = SessionProjects.key(for: session, projectsByProfile: input.projectsByProfile)
                 if !picked.isEmpty, !picked.contains(found) { continue }
                 if hidden.contains(found) { continue }               // [project-pills] an archived project
                 projectOf[id] = found

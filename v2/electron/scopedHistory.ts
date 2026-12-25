@@ -1,5 +1,5 @@
 import type {Ops} from '../src/shared/types'
-import type {CanonicalListResult,CanonicalSessionListRow} from '../vendor/hermes/gateway-contract.generated'
+import type {CanonicalSessionListRow} from '../vendor/hermes/gateway-contract.generated'
 import {hermesSessionId,record,string} from '../src/shared/identity'
 import {cleanPreviewText} from '../src/hq/bot-preview'
 import type {GatewayHttp} from './gatewayHttp'
@@ -14,12 +14,14 @@ function flightFor(service:GatewayHttp){
 
 // HTTP session summaries include lineage, pin and read state. Map only visible
 // fields. A cached action or a response for another profile is never authority.
-export async function scopedHistory(service:GatewayHttp,{profile,query,scope,cursor}:Ops['sessions'][0]):Promise<CanonicalListResult>{
+export async function scopedHistory(service:GatewayHttp,{profile,query,scope,cursor}:Ops['sessions'][0]):Promise<Ops['sessions'][1]>{
  if(!scope||!['archived','pinned','unread'].includes(scope)||!/^\d{1,10}$/.test(cursor??'0')||
    (query!=null&&(typeof query!=='string'||query.length>200)))throw Error('Refresh the list and try again.')
  const key=JSON.stringify([scope,cursor??'0',query??''])
  return flightFor(service).get('scoped',profile,key,0,async()=>{
   const text=query?.trim().toLowerCase(),seen=new Set<string>()
+  const readReceipts: {sid:string;at:number}[]=[]
+  const receipts=()=>readReceipts.length?{readReceipts}:{}
   const sessions:(CanonicalSessionListRow&{unread?:boolean; last_read_at?:number})[]=[]
   let offset=Number(cursor??0)
   for(let page=0;page<6;page++){
@@ -36,6 +38,8 @@ export async function scopedHistory(service:GatewayHttp,{profile,query,scope,cur
      if(!tip||tip.length>200||r.hidden||r.profile&&r.profile!==profile||r.profile_name&&r.profile_name!==profile||
        !!r.archived!==(scope==='archived')||seen.has(id))continue
      if(scope==='unread'&&r.unread===undefined)throw Error('This gateway does not include unread state.')
+     if(scope==='unread'&&!text&&r.unread===false&&typeof r.last_read_at==='number'&&r.last_read_at>0)
+       readReceipts.push({sid:id,at:r.last_read_at})
      if(scope!=='archived'&&!r[scope])continue
      const title=string(r.title),preview=cleanPreviewText(string(r.preview)).slice(0,180)
      if(text&&![title,tip,root,preview].some(v=>v.toLowerCase().includes(text)))continue
@@ -48,11 +52,11 @@ export async function scopedHistory(service:GatewayHttp,{profile,query,scope,cur
        ...(string(r.cwd)?{cwd:string(r.cwd)}:{}),...(string(r.git_branch)?{git_branch:string(r.git_branch)}:{}),
        ...(string(r.handoff_platform)?{handoff_platform:string(r.handoff_platform),handoff_state:string(r.handoff_state)}:{}),
        pinned:!!r.pinned,unread:!!r.unread,message_count:Number(r.message_count)||0,running:r.running===true})
-     if(sessions.length===50)return {scope:'stored',sessions,next_cursor:offset<total?String(offset):null}
+     if(sessions.length===50)return {scope:'stored',sessions,...receipts(),next_cursor:offset<total?String(offset):null}
    }
    if(!rows.length||offset>=total||(!Number.isFinite(total)&&rows.length<100))
-      return {scope:'stored',sessions,next_cursor:null}
+      return {scope:'stored',sessions,...receipts(),next_cursor:null}
   }
-  return {scope:'stored',sessions,next_cursor:String(offset)}
+  return {scope:'stored',sessions,...receipts(),next_cursor:String(offset)}
  })
 }

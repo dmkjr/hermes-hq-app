@@ -74,7 +74,7 @@ nonisolated enum SessionProjects {
     static func key(_ project: SessionProject, profile: String) -> String {
         var root = project.root.trimmingCharacters(in: .whitespacesAndNewlines)
         while root.count > 1, root.hasSuffix("/") { root.removeLast() }
-        return root.isEmpty ? "id:\(profile)/\(project.id)" : root
+        return root.isEmpty || project.useProjectId == true ? "id:\(profile)/\(project.id)" : root
     }
 
     /// Every bot's projects as one list: one entry per key, named by the first bot in `order` that has it, sorted by
@@ -118,6 +118,24 @@ nonisolated enum SessionProjects {
         return confirmed.subtracting(unknownOrOccupied)
     }
 
+    static func owner(_ session: SessionSummary, in projects: [SessionProject]) -> SessionProject? {
+        if let id = session.projectId, let match = projects.first(where: { $0.id == id }) { return match }
+        if let match = projects.first(where: { $0.isAuto != true && $0.sessionIds?.contains(session.id) == true }) {
+            return match
+        }
+        // Discovered repository membership also outranks a shared working directory.
+        if let match = projects.first(where: { $0.isAuto == true && $0.sessionIds?.contains(session.id) == true }) {
+            return match
+        }
+        guard let id = SessionProject.owner(of: session.cwd, in: projects) else { return nil }
+        return projects.first { $0.id == id }
+    }
+
+    static func key(for session: SessionSummary, projectsByProfile: [String: [SessionProject]]) -> String {
+        guard let projects = projectsByProfile[session.profile], let project = owner(session, in: projects) else { return homeKey }
+        return key(project, profile: session.profile)
+    }
+
     /// The key of the project that holds a chat's folder (the longest folder match); Home when none does.
     static func key(cwd: String?, profile: String, projectsByProfile: [String: [SessionProject]]) -> String {
         guard let projects = projectsByProfile[profile], !projects.isEmpty,
@@ -158,7 +176,7 @@ nonisolated enum SessionProjects {
         for session in sessions where !session.archived {
             let found = SessionProjectState.of(session)
             guard !found.isEmpty else { continue }
-            let key = key(cwd: session.cwd, profile: session.profile, projectsByProfile: projectsByProfile)
+            let key = key(for: session, projectsByProfile: projectsByProfile)
             out[key, default: []].formUnion(found)
         }
         return out

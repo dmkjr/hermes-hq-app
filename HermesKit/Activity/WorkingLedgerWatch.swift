@@ -165,6 +165,8 @@ import Foundation
     /// next read, and a read already in the air doesn't bring it back.
     func turnEnded(_ storedId: String) {
         endedAt[storedId] = now()
+        // A failed poll must not resurrect a turn from either route's fallback.
+        for path in [Self.ledgerPath, Self.servePath] { lastBy[path]?.remove(storedId) }
         if storedIds.remove(storedId) != nil { onChange?() }
     }
 
@@ -176,6 +178,7 @@ import Foundation
         pokeTimer = nil
         rosterTask?.cancel(); rosterTask = nil
         backgroundBy = [:]
+        lastBy = [:]
         if !storedIds.isEmpty || !backgroundIds.isEmpty || !rosterWork.isEmpty {
             storedIds = []; backgroundIds = []; rosterWork = [:]; onChange?()
         }
@@ -250,7 +253,9 @@ import Foundation
                 if case .number(let n)? = row[key], n.isFinite, n > 0 { return Int(n.rounded(.down)) }
                 return 0
             }
-            let tasks = (row["tasks"]?.array ?? []).compactMap(SubagentRosterTask.read)
+            let tasks = (row["tasks"]?.array ?? []).compactMap(SubagentRosterTask.read).filter {
+                !["completed", "finished", "failed", "cancelled", "canceled", "interrupted", "done"].contains($0.status.lowercased())
+            }
             let subagents = max(count("subagents"), tasks.count)
             let background = count("background")
             if subagents > 0 || background > 0 || !tasks.isEmpty {
@@ -279,12 +284,12 @@ import Foundation
         let (fromLedger, fromServe, _) = await (ledger, serve, roster)
         guard !Task.isCancelled else { return }
         if fromLedger == nil && fromServe == nil { return }
-        var next = (fromLedger ?? lastBy[Self.ledgerPath] ?? []).union(fromServe ?? lastBy[Self.servePath] ?? [])
-        if let fromLedger { lastBy[Self.ledgerPath] = fromLedger }
-        if let fromServe { lastBy[Self.servePath] = fromServe }
-        // An end this app heard after the read went out outranks the read.
+        // Filter before caching so a superseded answer cannot return on a later failed poll.
         endedAt = endedAt.filter { now().timeIntervalSince($0.value) < 60 }
-        next = next.filter { id in endedAt[id].map { $0 < started } ?? true }
+        for (path, answer) in [(Self.ledgerPath, fromLedger), (Self.servePath, fromServe)] {
+            if let answer { lastBy[path] = answer.filter { id in endedAt[id].map { $0 < started } ?? true } }
+        }
+        let next = (lastBy[Self.ledgerPath] ?? []).union(lastBy[Self.servePath] ?? [])
         guard next != storedIds else { return }
         AppLog.trace("sessions", "working ledger: \(next.count) chat(s) running")
         storedIds = next
@@ -311,8 +316,13 @@ import Foundation
         }
     }
 
-    /// The stored ids a `{"sessions": [{"id": …}]}` answer names.
+    /// Queued admissions reserve a chat but do not prove execution. Keep the
+    /// send guard in ExternalTurn independent from the list's Working badge.
     nonisolated static func ids(_ json: JSONValue) -> Set<String> {
-        Set((json["sessions"]?.array ?? []).compactMap { row in row["id"]?.string.flatMap { $0.isEmpty ? nil : $0 } })
+        Set((json["sessions"]?.array ?? []).compactMap { row -> String? in
+            if row["kind"]?.string == "admission", row["status"]?.string == "queued" { return nil }
+            guard let id = row["id"]?.string, !id.isEmpty else { return nil }
+            return id
+        })
     }
 }

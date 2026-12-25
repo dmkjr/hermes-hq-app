@@ -30,6 +30,7 @@ with contextlib.redirect_stdout(sys.stderr):
         archived_only=scope == "archived", exclude_sources=(*INTERNAL_LISTING_SOURCES, "api_server"),
         order=SessionOrder.LAST_ACTIVE, search_text=search)
     rows = []
+    receipts = []
     index = int(index)
     more = False
     with open_persistence_reader(home) as reader:
@@ -40,6 +41,8 @@ with contextlib.redirect_stdout(sys.stderr):
                 s = entry.session
                 if s.profile_name not in (None, "", profile) or s.hidden:
                     continue
+                if scope == "unread" and not search and entry.unread is False and (getattr(s, "last_read_at", None) or 0) > 0:
+                    receipts.append(dict(sid=str(s.session_id), at=s.last_read_at))
                 if scope == "pinned" and not s.pinned or scope == "unread" and not entry.unread:
                     continue
                 sid = str(s.session_id)
@@ -54,7 +57,7 @@ with contextlib.redirect_stdout(sys.stderr):
             more = len(rows) == 50 or len(page) == 100
             if len(rows) == 50 or not more:
                 break
-print(json.dumps(dict(sessions=rows, scope="stored", next_cursor=str(index) if more else None)))
+print(json.dumps(dict(sessions=rows, readReceipts=receipts, scope="stored", next_cursor=str(index) if more else None)))
 `
 
 export async function filteredSessions(

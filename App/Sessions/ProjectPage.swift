@@ -130,7 +130,7 @@ struct ProjectPageHeader: View {
         var seen = Set<String>()
         var counts: [SessionPRStatus.State: Int] = [:]
         for row in rows {
-            guard SessionProjects.key(cwd: row.cwd, profile: row.profile, projectsByProfile: projects) == project,
+            guard SessionProjects.key(for: row, projectsByProfile: projects) == project,
                   let states = row.pullRequest?.countedStates, !states.isEmpty,
                   seen.insert(SessionListPipeline.key(row)).inserted else { continue }
             for state in states { counts[state, default: 0] += 1 }
@@ -984,7 +984,7 @@ extension SessionsViewController {
         for row in pool {
             if let bot = store.botFilter, row.profile != bot { continue }
             if !store.view.statusFilter.isEmpty, !store.view.statusFilter.contains(row.status) { continue }
-            guard SessionProjects.key(cwd: row.cwd, profile: row.profile, projectsByProfile: projects) == key,
+            guard SessionProjects.key(for: row, projectsByProfile: projects) == key,
                   seen.insert(SessionListPipeline.key(row)).inserted else { continue }
             var copy = row
             copy.pullRequest = store.pullRequest(profile: row.profile, id: row.id) ?? row.pullRequest

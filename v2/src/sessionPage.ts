@@ -3,6 +3,29 @@ import { storedId } from './shared/identity'
 import { collect } from './sessionReads'
 import type { SessionRow } from './sessionActions'
 import { ordinaryChat } from './shared/sessionVisibility'
+import { treeChats } from './shared/projectChats'
+
+// session_limit truncates the entire profile before project grouping. Use
+// the per-project limit and follow cursors beyond the gateway's page cap.
+export async function projectPage(profile: string, id: string, limit: number, signal?: AbortSignal) {
+  const chats = new Map<string, ReturnType<typeof treeChats>[number]>()
+  const seen = new Set<string>()
+  let cursor: string | undefined
+  for (;;) {
+    signal?.throwIfAborted()
+    const {project} = await window.hq.rpc(profile, 'projects.project_sessions', {
+      project_id: id, limit: Math.min(200, limit - chats.size), ...(cursor ? {cursor} : {}),
+    })
+    signal?.throwIfAborted()
+    if (!project || project.id !== id) throw Error('Could not load the selected project.')
+    for (const row of treeChats(project)) chats.set(row.id, row)
+    if (!project.hasMore || chats.size >= limit || !project.nextCursor)
+      return {project, chats: [...chats.values()], more: !!project.hasMore}
+    cursor = project.nextCursor
+    if (seen.has(cursor) || seen.size >= 10) throw Error('The project list changed. Refresh to try again.')
+    seen.add(cursor)
+  }
+}
 
 // A gateway page may consist entirely of scheduled work. Stop on a repeated
 // cursor and bound automatic reads even against a continually growing history.
@@ -46,6 +69,17 @@ export async function addProjectUnreads(profile: string, rows: Map<string, Sessi
     if (!cursor || seen.has(cursor)) return
     seen.add(cursor)
   } while (seen.size < 10)
+}
+
+// The project tree and picker can both omit read state. Only decorate
+// existing members, never import another project's rows or replace metadata.
+export async function projectDetailUnreads<T extends {id:string; unread?:boolean|null}>(
+  profile: string, rows: T[], signal: AbortSignal,
+): Promise<T[]> {
+  if (!rows.some(row => row.unread == null)) return rows
+  const marks = new Map<string, SessionRow>()
+  await addProjectUnreads(profile, marks, signal)
+  return rows.map(row => marks.has(row.id) ? {...row, unread:true} : row)
 }
 
 // Older gateways may expose the history picker but no filtered index. A

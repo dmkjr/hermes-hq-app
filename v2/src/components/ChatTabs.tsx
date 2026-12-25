@@ -94,8 +94,8 @@ export const ChatTabs=memo(function ChatTabs({bot,sid}:{bot:Bot;sid?:string}){
  for(const [id,row] of listed){
    const local=threads[keyFor(profile,id)]
    if(blocked.has(id)||local?.archived||!ordinaryChat({id,source:local?.source||marks[id]?.source}))continue
-   all.set(id,{id,title:isTaskRow(row)?row.title:local?.title||row.title||'Untitled chat',working:(local?.running??row.running)||chatWorking(cards,local,id,row.id,row.session_id),
-    needs:!!local?.prompts.length,unread:current!==id&&!!(sideUnread?.has(id)||(local?.unread??row.unread??marks[id]?.unread)),
+   all.set(id,{id,title:isTaskRow(row)?row.title:local?.title||row.title||'Untitled chat',working:(!!local?.running||row.running)||chatWorking(cards,local,id,row.id,row.session_id),
+    needs:!!local?.prompts.length,unread:current!==id&&!!(sideUnread?.has(id)||local?.unread||(row.unread??marks[id]?.unread)),
     pinned:!!(row.pinned??marks[id]?.pinned),at:(isTaskRow(row)&&local?.rows.at(-1)?.time)||sortTime(row),
     detail:local?.rows.length?tabPreview(local.rows):preview(row.last_reply??row.preview??undefined)})
  }

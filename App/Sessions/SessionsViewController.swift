@@ -763,7 +763,7 @@ final class SessionsViewController: UIViewController, UICollectionViewDelegate, 
             let showOwnerInline = self.store?.botFilter == nil && (!isOpenClaw || self.chipBots.count > 1)
             let projectLabel: String? = {
                 guard !self.isProjectPage, !nested, let store = self.store else { return nil }
-                let key = SessionProjects.key(cwd: session.cwd, profile: session.profile, projectsByProfile: store.displayProjectsByProfile)
+                let key = SessionProjects.key(for: session, projectsByProfile: store.displayProjectsByProfile)
                 guard key != SessionProjects.homeKey else { return nil }
                 return self.projectLabelsByKey[key]
             }()
@@ -2314,7 +2314,7 @@ final class SessionsViewController: UIViewController, UICollectionViewDelegate, 
             hasher.combine(showOwnerInline)
             hasher.combine(isProjectPage)
             if !isProjectPage, let store {
-                let pKey = SessionProjects.key(cwd: session.cwd, profile: session.profile, projectsByProfile: store.displayProjectsByProfile)
+                let pKey = SessionProjects.key(for: session, projectsByProfile: store.displayProjectsByProfile)
                 hasher.combine(projectLabelsByKey[pKey])
             }
             next[id] = hasher.finalize()

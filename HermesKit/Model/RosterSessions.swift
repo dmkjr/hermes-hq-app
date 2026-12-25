@@ -420,10 +420,8 @@ nonisolated struct SessionUnreadState: Codable, Sendable, Hashable {
     /// Unread when the server says so (not overridden), an explicit marker exists, or (non-messaging rows) the
     /// stored count passed the seen watermark. The selected chat skips the local half (markers and watermark) like
     /// the web's `recomputeUnread`; the server's flag still counts (`session-dot-state.ts`).
-    /// [unread-working] `running`: a turn still at work has stored its steps, its helpers' results and its notes, not
-    /// a reply to read, so neither the stored count nor the server's flag (both move with every stored row) makes
-    /// the chat unread until the turn ends; the count is still past the watermark then, and the dot comes with the
-    /// reply. A marker the person set themselves shows either way.
+    /// An explicit gateway unread flag can coexist with work. While running,
+    /// never infer unread from a growing message count alone.
     /// [read-sync] `onScreen`: the chat in front of the person right now (app in front) has nothing unread, whatever
     /// the gateway's flag says: once a watermark exists every stored row sets that flag, the open chat's too. Mark as
     /// Unread (the watermark at 0) still shows, there too.
@@ -431,11 +429,11 @@ nonisolated struct SessionUnreadState: Codable, Sendable, Hashable {
                   running: Bool = false, onScreen: Bool = false) -> Bool {
         if onScreen, row.lastReadAt != 0, markers[row.profile]?.contains(row.id) != true { return false }
         if !selected, markers[row.profile]?.contains(row.id) == true { return true }
-        if messaging || running { return false }
+        if messaging { return false }
         var server = serverOverride ?? row.unread ?? false
         if server, let cleared = localReads[row.id], (row.lastActive ?? 0) <= cleared { server = false }
         if server { return true }
-        if selected { return false }
+        if running || selected { return false }
         if let count = row.messageCount, let watermark = seen[row.profile]?[row.id], count > watermark { return true }
         return false
     }

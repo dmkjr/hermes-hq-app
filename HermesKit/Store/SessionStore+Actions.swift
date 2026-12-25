@@ -39,7 +39,11 @@ nonisolated struct SessionProject: Sendable, Hashable, Identifiable, Codable {  
     var shelfSessionIds: [String]? = nil
     var sessionCount: Int? = nil
 
-    /// The tree's projects a chat can move to: every project with a folder (not the folder-less "Home" bucket).
+    // A fallback repo is a working directory, not the identity of a saved project.
+    var useProjectId: Bool? = nil
+    var sessionIds: Set<String>? = nil
+
+    /// Keep saved projects even before their first folder or chat exists.
     static func decodeTree(_ json: JSONValue) -> [SessionProject] {
         (json["projects"]?.array ?? []).compactMap { node in
             guard let id = RosterText.trimmed(node["id"]) else { return nil }
@@ -49,17 +53,26 @@ nonisolated struct SessionProject: Sendable, Hashable, Identifiable, Codable {  
             let own = RosterText.trimmed(node["path"]) ?? RosterText.trimmed(node["primary_path"])
             let repoPaths = repos.compactMap { RosterText.trimmed($0["path"]) }
             let lanes = repos.flatMap { ($0["groups"]?.array ?? []).compactMap { RosterText.trimmed($0["path"]) } }
-            guard let root = own ?? repoPaths.first else { return nil }
+            let automatic = node["isAuto"]?.bool == true || node["is_auto"]?.bool == true
+            // A member's working directory is not a registered folder. Older
+            // trees without folder or membership data still need path inference.
+            let folders = node["folders"]?.array?.compactMap { RosterText.trimmed($0) }
+            let members = (node["sessionIds"] ?? node["session_ids"])?.array?.compactMap { RosterText.trimmed($0) }
+            let byId = own == nil && !automatic && (folders != nil || members != nil)
+            let root = own ?? (byId ? folders?.first : repoPaths.first) ?? ""
+            if automatic && root.isEmpty { return nil }
             let shelfIds: [String]? = node["shelfSessions"]?.array.map { arr in
                 arr.compactMap { RosterText.trimmed($0["id"]) ?? RosterText.trimmed($0) }
             }
-            return SessionProject(id: id, label: label, root: root, paths: [own].compactMap { $0 } + repoPaths + lanes,
-                                  isAuto: node["isAuto"]?.bool == true || node["is_auto"]?.bool == true ? true : nil,
+            return SessionProject(id: id, label: label, root: root, paths: byId ? (folders ?? []) : [own].compactMap { $0 } + repoPaths + lanes,
+                                  isAuto: automatic ? true : nil,
                                   repos: repoPaths.isEmpty ? nil : repoPaths,
                                   hasMore: node["hasMore"]?.bool ?? node["has_more"]?.bool,
                                   nextCursor: RosterText.trimmed(node["nextCursor"]) ?? RosterText.trimmed(node["next_cursor"]),
                                   shelfSessionIds: shelfIds,
-                                  sessionCount: node["sessionCount"]?.int ?? node["session_count"]?.int)
+                                  sessionCount: node["sessionCount"]?.int ?? node["session_count"]?.int,
+                                  useProjectId: own == nil && !automatic ? true : nil,
+                                  sessionIds: members.map { Set($0) })
         }
     }
 
@@ -578,15 +591,19 @@ extension SessionStore {
     /// Where the menu may move a chat: every project but the one that holds it now.
     func moveTargets(for session: SessionSummary) -> [SessionProject]? {
         guard let projects = projectsByProfile[session.profile] else { return nil }
-        let current = SessionProject.owner(of: storedRow(session)?.cwd ?? session.cwd, in: projects)
+        let current = project(of: session)?.id
         return projects.filter { $0.id != current }
     }
 
     /// The project that holds a chat now: nil for Home, or before its bot's projects are read.
     func project(of session: SessionSummary) -> SessionProject? {
-        guard let projects = projectsByProfile[session.profile],
-              let id = SessionProject.owner(of: storedRow(session)?.cwd ?? session.cwd, in: projects) else { return nil }
-        return projects.first { $0.id == id }
+        guard let projects = projectsByProfile[session.profile] else { return nil }
+        var current = session
+        if let row = storedRow(session) {
+            current.projectId = row.projectId
+            current.cwd = row.cwd ?? current.cwd
+        }
+        return SessionProjects.owner(current, in: projects)
     }
 
     /// A project's New Chat: each bot with a project under `key` (`SessionProjects.key`), with that bot's project.
@@ -664,7 +681,11 @@ extension SessionStore {
     /// Move to Project: `session.workspace.move {cwd, session_key, profile}`; the row takes the new folder.
     func move(_ session: SessionSummary, to project: SessionProject) async throws {
         try refuseWhenReadOnly()
-        let source = SessionProjects.key(cwd: session.cwd, profile: session.profile, projectsByProfile: displayProjectsByProfile)
+        if project.useProjectId == true {
+            try await setProjectMembership(session, projectMembership: project.id)
+            return
+        }
+        let source = SessionProjects.key(for: session, projectsByProfile: displayProjectsByProfile)
         let tag = AppLog.tag(session.id)
         let started = ContinuousClock.now
         AppLog.trace("sessions", "move \(tag) to project \(AppLog.tag(project.id)): started")

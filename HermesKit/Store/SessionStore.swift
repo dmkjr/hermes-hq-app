@@ -1959,6 +1959,14 @@ final class SessionStore {
 
     /// Resolve a chat's project key against its profile first, falling back across other profiles' projects and linked
     /// repos so a second bot working in the same repository still joins the coding project.
+    func projectKeyFor(_ session: SessionSummary) -> String {
+        let profile = session.profile.isEmpty ? "default" : session.profile
+        if let projects = projectsByProfile[profile], let owner = SessionProjects.owner(session, in: projects) {
+            return SessionProjects.key(owner, profile: profile)
+        }
+        return projectKeyFor(cwd: session.cwd, profile: profile)
+    }
+
     func projectKeyFor(cwd: String?, profile: String) -> String {
         guard let cwd else { return SessionProjects.homeKey }
         if let key = projectKeyCache[profile]?[cwd] { return key }
@@ -2509,6 +2517,7 @@ final class SessionStore {
         summary.tokens = row.totalTokens
         summary.cost = row.costUsd
         summary.cwd = row.cwd
+        summary.projectId = row.projectId
         summary.owner = row.userId
         // Only the message read for this exact list revision can describe its latest outcome.
         // A live `message.complete` reply bridges the short gap while `refreshLatest` catches up to the new `recency`.

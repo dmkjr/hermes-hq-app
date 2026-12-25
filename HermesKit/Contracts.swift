@@ -562,6 +562,7 @@ nonisolated struct SessionSummary: Identifiable, Hashable, Sendable {
     var status: SessionStatus = .idle
     var pending: SessionPending? = nil
     var cwd: String? = nil
+    var projectId: String? = nil
     // [/sessions-m9]
     /// [toolnow] The running turn's step in a few words (LiveSteps): the row says it instead of "Working…".
     var step: String? = nil

@@ -28,13 +28,14 @@ export function projectConversations(
   profile: string,
   key: string,
   roots: string[],
-  listed: CanonicalSessionListRow[],
+  listed: (CanonicalSessionListRow & {project_id?: string | null})[],
   tree: ProjectTreeSession[],
   marks: Record<string, { archived?: boolean; source?: string | null }>,
   // Every folder of this project, including its other checkouts.
   own: ReadonlySet<string> = new Set([key]),
   /** Archived chats of this Bot. A project lists its own as Done, like the iPhone. */
   archive: { rows: CanonicalSessionListRow[]; member(id: string): boolean } = { rows: [], member: () => false },
+  projectIds?: string[],
 ) {
   const rows = new Map<string, ProjectTreeSession>()
   const excluded = new Set<string>()
@@ -47,12 +48,37 @@ export function projectConversations(
     }
     if (inProject || rows.has(id)) rows.set(id, mergeSession(rows.get(id), row))
   }
-  for (const row of tree) add(row, true)
+  // The project tree identifies one conversation, while the picker can also
+  // return a compression ancestor. Never match by title or branch parent.
+  const aliases = new Map<string, string>()
+  for (const row of tree) {
+    add(row, true)
+    if (!row.id || (row.profile && row.profile !== profile)) continue
+    for (const alias of row._lineage_ids ?? []) if (alias) aliases.set(alias, row.id)
+    if (row._lineage_root_id) aliases.set(row._lineage_root_id, row.id)
+  }
+  const activeAliases = new Set<string>()
   for (const row of listed) {
     const id = storedId(row)
     if (!id) continue
+    const owner = aliases.get(id)
+    if (owner && owner !== id && !rows.has(id) && !excluded.has(id)) {
+      // A historical picker row cannot overwrite the current title, marks
+      // or assignment. Carry forward only a live execution signal.
+      if (row.running && ordinaryChat(row) && !marks[id]?.archived)
+        activeAliases.add(owner)
+      continue
+    }
+    if (row.project_id && projectIds && !projectIds.includes(row.project_id)) {
+      excluded.add(id)
+      continue
+    }
     const folder = owningFolder(row.cwd || row.workspace || undefined, roots)
-    add({ ...row, id, is_active: row.running, last_active: row.last_active_at ?? row.started_at }, !!folder && own.has(folder))
+    add({ ...row, id, is_active: row.running, last_active: row.last_active_at ?? row.started_at }, !!folder && own.has(folder) || !!(row.project_id && projectIds?.includes(row.project_id)))
+  }
+  for (const owner of activeAliases) {
+    const current = rows.get(owner)
+    if (current) rows.set(owner, { ...current, running: true, is_active: true })
   }
   const live = [...rows.values()].filter((row) => !excluded.has(row.id))
   const listedIds = new Set(live.map((row) => row.id))
@@ -89,6 +115,13 @@ export function withoutSavedDone(saved: Record<string, boolean> | undefined, ids
   return Object.keys(next).length ? next : undefined
 }
 
+// An attached session may be idle. Prefer explicit execution state.
+export function projectWorking(row: ProjectTreeSession) {
+  if (row.status === 'working' || row.status === 'starting' || row.status === 'running') return true
+  if (row.status === 'idle' || row.status === 'terminal' || row.status === 'interrupted') return false
+  return row.running ?? !!row.is_active
+}
+
 // Done is a project view. Neither a quiet-day rule nor a merged PR may
 // hide work that is pinned, still running, unread or waiting for an answer.
 export function projectAutoDone(
@@ -96,8 +129,8 @@ export function projectAutoDone(
   rule: { days: number; merged: boolean; pinned: boolean; attention: boolean },
   now = Date.now(),
 ) {
-  if (rule.pinned || rule.attention || row.pinned || row.unread || row.is_active || row.running ||
-      row.status === 'needs_input' || row.status === 'working') return false
+  if (rule.pinned || rule.attention || row.pinned || row.unread || projectWorking(row) ||
+      row.status === 'needs_input') return false
   if (rule.merged) return true
   const last = millis(row.last_active || row.started_at)
   return [3, 7, 14].includes(rule.days) && last > 0 && now - last > rule.days * 86_400_000

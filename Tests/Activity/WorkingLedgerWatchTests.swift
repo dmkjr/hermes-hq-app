@@ -35,6 +35,18 @@ struct WorkingLedgerWatchTests {
         return client
     }
 
+    @Test func queuedAdmissionReservesTheChatWithoutReportingAnExecutingTurn() {
+        let response: JSONValue = ["sessions": [
+            ["id": "waiting", "kind": "admission", "status": "queued"],
+            ["id": "started", "kind": "admission", "status": "started"],
+            ["id": "worker", "kind": "admission", "status": "queued"],
+            ["id": "worker", "kind": "tool", "status": "running"],
+            ["id": "legacy"]
+        ]]
+        #expect(WorkingLedgerWatch.ids(response) == ["started", "worker", "legacy"])
+        #expect(ExternalTurn.ledgerNames(response, ids: ["waiting"], profile: "default"))
+    }
+
     @Test func readsIds() {
         let json: JSONValue = ["sessions": [["id": "a", "profile": "herald"], ["id": ""], ["runtime": "r"], ["id": "b"]]]
         #expect(WorkingLedgerWatch.ids(json) == ["a", "b"])
@@ -65,6 +77,19 @@ struct WorkingLedgerWatchTests {
         await watch.readOnce()
         #expect(fake.restLog.filter { $0.path == WorkingLedgerWatch.servePath }.count == 1, "asked once, then left alone")
         #expect(fake.restLog.filter { $0.path == WorkingLedgerWatch.ledgerPath }.count == 2)
+    }
+
+    @Test func failedPollDoesNotResurrectEndedWork() async {
+        let answers = Box(Answers(ledger: ["ended", "other"]))
+        let watch = WorkingLedgerWatch(client: client(answers))
+        await watch.readOnce()
+        watch.turnEnded("ended")
+        answers.withLock { $0.ledgerStatus = 500 }
+        await watch.readOnce()
+        #expect(watch.storedIds == ["other"])
+        #expect(WorkingLedgerWatch.rosterIds(["sessions": [
+            ["session_id": "ended", "tasks": [["subagent_id": "task", "status": "completed"]]]
+        ]]).isEmpty)
     }
 
     /// A read that fails for another reason (no network) keeps what was read last: no flicker of Working….

@@ -1,5 +1,5 @@
 export type ReadIntent={unread:boolean;through:number}
-export type LocalRead={sid:string;owed?:ReadIntent;watermark?:number}
+export type LocalRead={sid:string;local?:ReadIntent;owed?:ReadIntent;watermark?:number}
 export type ReadResult={watermark?:number;activity:number;moved?:boolean;unsupported?:boolean}
 export function readChoice(result:ReadResult,lastActive:number,inFront:boolean,previous?:number,unreadAt?:number){
  const {watermark,activity}=result
