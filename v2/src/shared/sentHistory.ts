@@ -10,6 +10,35 @@ export function sentHistory(chat: Pick<Thread, 'sid' | 'storedId' | 'generation'
     generation: chat.generation, until: now + sentHistoryLimit }
 }
 
+// A compact page elides outputs. Keep only previously displayed, unambiguous
+// command/read results. Never revive cards, capabilities or redacted content.
+const ordinarySteps = new Set(['terminal', 'execute_code', 'read_file', 'tool_search', 'tool_call'])
+function restoreSteps(previous: Message[], rows: Message[]) {
+  if (!rows.some(row => row.role === 'tool' && !row.result)) return rows
+  function unique(items: Message[]) {
+    const calls = new Map<string, Message | undefined>()
+    for (const item of items)
+      if (item.role === 'tool' && item.callId)
+        calls.set(item.callId, calls.has(item.callId) ? undefined : item)
+    return calls
+  }
+  const prior = unique(previous), current = unique(rows)
+  return rows.map(row => {
+    if (row.role !== 'tool' || !row.callId || current.get(row.callId) !== row ||
+        !ordinarySteps.has(row.name ?? '') || row.protectedTurn || row.partialOutput ||
+        row.outcomeUnknown || row.result || row.stopped || row.pending || row.outputToken) return row
+    const old = prior.get(row.callId)
+    if (!old || old.name !== row.name || !old.args || old.args !== row.args ||
+        old.pending || old.stopped || old.outcomeUnknown || old.outcomeUnavailable ||
+        old.protectedTurn || old.partialOutput || !old.result ||
+        (!row.outcomeUnavailable && !!old.toolFailed !== !!row.toolFailed) ||
+        (row.run && old.run !== row.run) || (row.id.startsWith('row:') && old.id.startsWith('row:') && row.id !== old.id))
+      return row
+    return { ...row, result: old.result, exit: row.exit ?? old.exit, durationSeconds: old.durationSeconds,
+      toolFailed: old.toolFailed, outcomeUnavailable: undefined }
+  })
+}
+
 /** Retain only local accepted user rows still present in this exact thread.
  * There is intentionally no second send cache: rewind, edit, queue cancellation
  * and removal revoke retention by removing the row itself. Server order wins.
@@ -18,6 +47,9 @@ export function mergeSentHistory(previous: Thread, page: Chat, owner: string, ro
   const same = previous.sid === page.sid && (previous.cachedAt || previous.generation === page.generation) &&
     (!previous.storedId || !page.storedId || previous.storedId === page.storedId) &&
     (!previous.groupSource || !page.groupSource || previous.groupSource === page.groupSource)
+  if (same && previous.sid && previous.storedId && previous.storedId === page.storedId &&
+      previous.epoch && previous.epoch === page.epoch && !previous.cachedAt && !page.reset && !page.reuseHistory)
+    rows = restoreSteps(previous.rows, rows)
   const valid = (row: Message) => same && row.sent?.owner === owner && row.sent.sid === page.sid &&
     row.sent.generation === page.generation &&
     (!row.sent.storedId || !page.storedId || row.sent.storedId === page.storedId) &&

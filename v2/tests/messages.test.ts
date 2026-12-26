@@ -433,3 +433,23 @@ test('canCancelQueuedMessage allows only live queued non-steering non-active adm
   assert.equal(canCancelQueuedMessage(base, 'active', false), false)
   assert.equal(canCancelQueuedMessage(base, 'missing', false), false)
 })
+
+test('a delayed tool receipt cannot restart a finished reply', () => {
+  const call = { tool_id:'k', name:'terminal' }
+  let t = eventIn(fresh(),event('tool.start',call))
+  t = eventIn(t,event('message.complete',{text:'Answered'},2))
+  t = eventIn(t,event('tool.complete',{...call,result_text:'done'},3))
+  assert.equal(t.running,false)
+  assert.equal(t.activity,undefined)
+  assert.equal(t.rows.find(m => m.role === 'tool')?.result,'done')
+  assert.equal(t.rows.at(-1)?.text,'Answered')
+})
+
+test('compact exit codes survive reload without restoring private command output', () => {
+  const saved = {role:'tool', name:'terminal', tool_call_id:'cmd', compact_exit_code:7, is_error:true}
+  const [step] = toMessages([saved])
+  assert.equal(step.exit?.code,7)
+  assert.equal(step.toolFailed,true)
+  assert.equal(step.outcomeUnavailable,undefined)
+  assert.equal(toMessages([{...saved,display_content:''}])[0]?.exit,undefined)
+})

@@ -371,6 +371,11 @@ export function toMessages(
       const args = inner ? toolInput(inner.args, '') : input
       const meta = resultMetadata(row)
       const clipped = incomplete(row, result)
+      const code = record(row).compact_exit_code
+      const compactExit = (name === 'terminal' || name === 'execute_code') && !result && !clipped &&
+        !Object.hasOwn(row, 'display_content') && !row.display_payload_ref &&
+        typeof code === 'number' && Number.isSafeInteger(code) && row.is_error === (code !== 0)
+        ? code : undefined
       const unknown = connectorOutcomeUnknown({ name, args }, row, result, row.result ?? row.content)
       const unverifiedOrder =
         name === 'order_card' &&
@@ -392,7 +397,7 @@ export function toMessages(
         ...(capture ? { screenCapture: capture(row) } : {}),
         ...(output ? { outputToken: output(row, plain(text || rawResult)) } : {}),
         ...(clipped ? { partialOutput: true } : {}),
-        ...exitOf(name, row, rawResult),
+        ...(compactExit === undefined ? exitOf(name, row, rawResult) : { exit: { code: compactExit } }),
         ...(string(row.admission_id) ? { run: string(row.admission_id) } : {}),
         ...(questionSource && (name === 'clarify' || name === 'ask_to_act') ? { questionSource } : {}),
         callId: string(row.tool_call_id) || undefined,
@@ -1117,6 +1122,9 @@ export function eventIn(
           meta.is_error === true,
         pending: active,
       })
+      // Late receipts may fill a stopped step after the final answer. They
+      // do not start a second turn or displace its streaming bubble.
+      if (!active && old && !chat.running && !chat.turn) break
       // A parallel call can finish after text has begun. Preserve the
       // streaming bubble and leave the typing row off in that case.
       if (next.segmentBuffer && !active && old) break

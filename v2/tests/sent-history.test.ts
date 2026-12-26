@@ -74,3 +74,36 @@ test('the live-retention deadline is bounded and does not change on repeated ref
   const twice = merge([once])[0]
   assert.equal(twice.sent?.until, local.sent.until)
 })
+
+test('compact refresh retains only matching live step results in the same session', () => {
+  const live: Message = { role:'tool', id:'tool:r:k', run:'r', callId:'k', name:'terminal',
+    text:'Command', args:'sample', result:'done', time:100, pending:false, durationSeconds:1 }
+  const compact: Message = {role:'tool', id:'entry:k', callId:'k', name:'terminal',
+    text:'Command', args:'sample', time:101, outcomeUnavailable:true}
+  const page = { rows:[compact], epoch:'a', running:true }
+  const previous = {epoch:'a'}
+  const [step] = merge([live], page, previous)
+  assert.equal(step.id, compact.id)
+  assert.equal(step.result, 'done')
+  assert.equal(step.outcomeUnavailable, undefined)
+  assert.equal(step.durationSeconds, 1)
+  for (const patch of [{pending:true},{protectedTurn:true},{args:'other'},{name:'read_file'}])
+    assert.deepEqual(merge([{...live,...patch}],page,previous),[compact])
+  assert.deepEqual(merge([live,live],page,previous),[compact])
+  assert.deepEqual(merge([live],page,{epoch:'b'}),[compact])
+  assert.deepEqual(merge([live],{...page,storedId:'other'},previous),[compact])
+  assert.deepEqual(merge([live],{...page,rows:[compact,compact]},previous),[compact,compact])
+})
+
+test('a long compact refresh keeps distinct outputs and the authoritative final answer', () => {
+  const live: Message[] = Array.from({length:55}, (_,i) => ({
+    id:'tool:run:'+i, callId:String(i), role:'tool', name:'terminal', text:'Command',
+    args:'same input', time:i, result:'output '+i, pending:false, toolFailed:i===7,
+  }))
+  const steps = live.map((step,i) => ({...step, id:'entry:'+i, result:'', exit:{code:i===7 ? 1 : 0}}))
+  const answer = reply('row:100','run')
+  const rows = merge(live, {epoch:'a', rows:[...steps,answer]}, {epoch:'a'})
+  assert.deepEqual(rows.slice(0,-1).map(step=>step.result),live.map(step=>step.result))
+  assert.equal(rows[7].toolFailed,true)
+  assert.equal(rows.at(-1),answer)
+})
