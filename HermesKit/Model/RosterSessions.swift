@@ -422,12 +422,11 @@ nonisolated struct SessionUnreadState: Codable, Sendable, Hashable {
     /// the web's `recomputeUnread`; the server's flag still counts (`session-dot-state.ts`).
     /// An explicit gateway unread flag can coexist with work. While running,
     /// never infer unread from a growing message count alone.
-    /// [read-sync] `onScreen`: the chat in front of the person right now (app in front) has nothing unread, whatever
-    /// the gateway's flag says: once a watermark exists every stored row sets that flag, the open chat's too. Mark as
-    /// Unread (the watermark at 0) still shows, there too.
+    /// Foreground reads are shared at turn end. Until then, keep the gateway flag
+    /// visible alongside activity. Idle foreground chats still honor Mark as Unread.
     func isUnread(_ row: SidebarSessionRow, messaging: Bool = false, serverOverride: Bool? = nil, selected: Bool = false,
                   running: Bool = false, onScreen: Bool = false) -> Bool {
-        if onScreen, row.lastReadAt != 0, markers[row.profile]?.contains(row.id) != true { return false }
+        if onScreen, !running, row.lastReadAt != 0, markers[row.profile]?.contains(row.id) != true { return false }
         if !selected, markers[row.profile]?.contains(row.id) == true { return true }
         if messaging { return false }
         var server = serverOverride ?? row.unread ?? false

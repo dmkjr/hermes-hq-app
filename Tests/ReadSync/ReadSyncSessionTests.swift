@@ -131,9 +131,23 @@ import Testing
         mac.stop(); phone.stop()
     }
 
-    /// The device viewing the turn keeps it read. The other device shows the
-    /// gateway's unread flag alongside activity without writing a read receipt.
-    @Test func backgroundTurnKeepsGatewayUnreadWhileOpenChatStaysRead() async throws {
+    @Test func foregroundWorkRequiresAnExplicitUnreadFlag() throws {
+        var state = SessionUnreadState()
+        state.seen["ivy"] = ["plan": 1]
+        let row = try #require(SidebarSessionRow(json: [
+            "id": "plan", "profile": "ivy", "last_active": 100, "last_read_at": 99,
+            "message_count": 3, "unread": true
+        ]))
+        #expect(state.isUnread(row, selected: true, running: true, onScreen: true))
+        #expect(!state.isUnread(row, serverOverride: false, selected: true, running: true, onScreen: true))
+        #expect(!state.isUnread(row, selected: true, onScreen: true))
+        state.localReads["plan"] = 100
+        #expect(!state.isUnread(row, selected: true, running: true, onScreen: true))
+    }
+
+    /// Both devices show the gateway dot during work. The foreground device
+    /// shares one read when the turn ends.
+    @Test func foregroundTurnKeepsGatewayUnreadUntilTheTurnEnds() async throws {
         let hermes = gateway("plan", readAt: Self.t0 + 1)
         let (mac, _) = store(hermes), (phone, _) = store(hermes)
         #expect(await BotsTest.waitUntil { mac.loadState == .ready && phone.loadState == .ready })
@@ -148,7 +162,9 @@ import Testing
         hermes.activity("plan", rows: 3)
         await mac.refresh(); await phone.refresh()
         #expect(mac.row(for: "plan")?.unread == true && phone.row(for: "plan")?.unread == true, "the gateway's flag is up")
-        #expect(!row(mac, "plan").unread && row(phone, "plan").unread && row(phone, "plan").isRunning)
+        #expect(row(mac, "plan").isRunning && row(mac, "plan").unread)
+        #expect(mac.unreadCount == 1 && mac.anyUnread)
+        #expect(row(phone, "plan").unread && row(phone, "plan").isRunning)
         hermes.activity("plan", rows: 2)
         await mac.refresh()
         try await Task.sleep(for: .milliseconds(40))
@@ -359,7 +375,7 @@ import Testing
         let saved = try JSONDecoder().decode(SidebarSessionRow.self, from: Data(#"{"id":"a","profile":"ivy","unread":true}"#.utf8))
         #expect(saved.lastReadAt == nil && saved.unread == true)
 
-        // The chat in front of the person is not unread for the gateway's flag; Mark as Unread still shows there.
+        // An idle chat in front of the person is not unread for the gateway's flag; Mark as Unread still shows there.
         let state = SessionUnreadState()
         #expect(state.isUnread(behind) && !state.isUnread(behind, onScreen: true))
         #expect(state.isUnread(marked, onScreen: true))
