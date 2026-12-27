@@ -1,0 +1,363 @@
+--- a/App/Pages/Kanban/KanbanBoardView.swift
++++ b/App/Pages/Kanban/KanbanBoardView.swift
+@@ -26,6 +26,18 @@ struct KanbanBoardColumn: Equatable {
+     /// The status a task is in now (a drop on its own column is refused).
+     var statusOf: (String) -> String? = { _ in nil }
+ 
++    /// Off in the Factory view: its stages follow the work, so nothing is dropped on them.
++    var rearranges = true
++    /// The Factory view's numbers, over the columns.
++    var summary: String? {
++        didSet {
++            guard summary != oldValue else { return }
++            summaryLabel.text = summary
++            summaryLabel.isHidden = summary == nil
++            setNeedsLayout()
++        }
++    }
++
+     /// The card of the task the panel beside the board shows.
+     var selected: String? {
+         didSet {
+@@ -35,6 +47,7 @@ struct KanbanBoardColumn: Equatable {
+     }
+ 
+     private let scroll = UIScrollView()
++    private let summaryLabel = UILabel()
+     private var columns: [KanbanBoardColumnView] = []
+     var inputTop: CGFloat = .greatestFiniteMagnitude {
+         didSet { if inputTop != oldValue { setNeedsLayout() } }
+@@ -58,6 +71,13 @@ struct KanbanBoardColumn: Equatable {
+         scroll.horizontalScrollIndicatorInsets = UIEdgeInsets(top: 0, left: Self.margin, bottom: 0, right: Self.margin)
+         scroll.accessibilityIdentifier = "kanban.board.columns"
+         addSubview(scroll)
++        summaryLabel.font = HQFont.preferred(.footnote)
++        summaryLabel.textColor = HQPalette.label2
++        summaryLabel.adjustsFontForContentSizeCategory = true
++        summaryLabel.numberOfLines = 0
++        summaryLabel.isHidden = true
++        summaryLabel.accessibilityIdentifier = "kanban.factory.pace"
++        addSubview(summaryLabel)
+     }
+ 
+     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+@@ -75,20 +95,27 @@ struct KanbanBoardColumn: Equatable {
+ 
+     override func layoutSubviews() {
+         super.layoutSubviews()
+-        scroll.frame = bounds
++        var top: CGFloat = 0
++        if summary != nil {
++            let width = bounds.width - Self.margin * 2
++            let height = summaryLabel.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height.rounded(.up)
++            summaryLabel.frame = CGRect(x: Self.margin, y: Self.topGap, width: width, height: height)
++            top = Self.topGap + height
++        }
++        scroll.frame = CGRect(x: 0, y: top, width: bounds.width, height: max(0, bounds.height - top))
+         guard !columns.isEmpty else { return }
+         let count = CGFloat(columns.count)
+         let room = bounds.width - Self.margin * 2 - Self.gap * (count - 1)
+         let width = max(Self.narrowest, (room / count).rounded(.down))
+-        let height = max(0, bounds.height - Self.topGap - Self.margin)
++        let height = max(0, scroll.bounds.height - Self.topGap - Self.margin)
+         let rightToLeft = effectiveUserInterfaceLayoutDirection == .rightToLeft
+         let total = Self.margin * 2 + width * count + Self.gap * (count - 1)
+         for (index, column) in columns.enumerated() {
+             let x = Self.margin + CGFloat(index) * (width + Self.gap)
+             column.frame = CGRect(x: rightToLeft ? total - x - width : x, y: Self.topGap, width: width, height: height)
+-            column.reserveBottom(max(0, column.frame.maxY - inputTop))
++            column.reserveBottom(max(0, top + column.frame.maxY - inputTop))
+         }
+-        let size = CGSize(width: max(total, bounds.width), height: bounds.height)
++        let size = CGSize(width: max(total, bounds.width), height: scroll.bounds.height)
+         if scroll.contentSize != size { scroll.contentSize = size }
+     }
+ 
+@@ -139,7 +166,7 @@ struct KanbanBoardColumn: Equatable {
+         addSubview(panel)
+ 
+         dot.layer.cornerRadius = dp(4)
+-        name.text = KanbanModel.label(status)
++        name.text = hqText(KanbanModel.label(status))
+         name.adjustsFontForContentSizeCategory = true
+         name.accessibilityTraits = .header
+         name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+@@ -304,8 +331,8 @@ struct KanbanBoardColumn: Equatable {
+     private func paint() {
+         let desktop = Theme.isDesktop
+         let isEmpty = ids.isEmpty
+-        let isBlockedActive = status == "blocked" && !isEmpty
+-        let isRunningActive = status == "running" && !isEmpty
++        let isBlockedActive = ["blocked", "needs_you"].contains(status) && !isEmpty
++        let isRunningActive = ["running", "build"].contains(status) && !isEmpty
+ 
+         panel.layer.cornerRadius = DeviceWord.isMac ? (desktop ? HQShape.desktopRadius(.card) : MacRadius.card) : EditorialCard.Tier.card.radius
+         headerDivider.isHidden = !DeviceWord.isMac
+@@ -401,7 +428,7 @@ struct KanbanBoardColumn: Equatable {
+     // MARK: Drag a card to another column
+ 
+     func collectionView(_ collectionView: UICollectionView, itemsForBeginning session: UIDragSession, at indexPath: IndexPath) -> [UIDragItem] {
+-        guard let id = data.itemIdentifier(for: indexPath) else { return [] }
++        guard board?.rearranges == true, let id = data.itemIdentifier(for: indexPath) else { return [] }
+         let item = UIDragItem(itemProvider: NSItemProvider(object: (board?.row(id)?.title ?? id) as NSString))
+         item.localObject = KanbanCardDrag(id: id)
+         return [item]
+@@ -521,6 +548,13 @@ struct KanbanCardView: View {
+                 }
+             }
+ 
++            ForEach(row.notes, id: \.self) { note in
++                Text(note)
++                    .font(Font.hq(.caption, weight: .medium))
++                    .foregroundStyle(Color.hqLabel2)
++                    .fixedSize(horizontal: false, vertical: true)
++            }
++
+             footer
+         }
+         .padding(.horizontal, dp(DeviceWord.isMac ? 12 : 16))
+--- a/App/Pages/Kanban/KanbanRowView.swift
++++ b/App/Pages/Kanban/KanbanRowView.swift
+@@ -8,13 +8,13 @@ import UIKit
+ enum KanbanTone {
+     static func color(_ status: String) -> Color {
+         switch status {
+-        case "blocked": return .hqRed   // the theme's red, as the blocked alert beside it
++        case "blocked", "needs_you": return .hqRed   // the theme's red, as the blocked alert beside it
+         case "triage": return .hqLabel3
+         case "todo": return .hqLabel2
+         case "scheduled": return Color(red: 0xAF / 255, green: 0x52 / 255, blue: 0xDE / 255)
+         case "ready": return .hqTintText
+-        case "running": return .hqGreen
+-        case "review": return .hqOrange
++        case "running", "build": return .hqGreen
++        case "review", "check": return .hqOrange
+         case "done": return .hqLabel3
+         default: return .hqLabel3
+         }
+@@ -29,6 +29,8 @@ struct KanbanRowModel: Hashable {
+     var bits: [Bit]
+     var status: String = ""
+     var priority: Int = 0
++    /// What the Factory view adds under the card's own line.
++    var notes: [String] = []
+ 
+     /// [kanban-edge] Owner 2026-11-10 (design pick 5): the age stands at the trailing edge of the title's line, where
+     /// Bots and Sessions have their times, and the comments are a bubble with a count at the trailing edge of the
+@@ -55,7 +57,7 @@ struct KanbanRowModel: Hashable {
+         return nil
+     }
+     var spokenLabel: String {
+-        var parts = bits.map(\.text)
++        var parts = bits.map(\.text) + notes
+         if priority > 0 { parts.append("priority \(priority)") }
+         return "\(title). \(parts.joined(separator: ", "))"
+     }
+--- a/App/Pages/Kanban/KanbanViewController.swift
++++ b/App/Pages/Kanban/KanbanViewController.swift
+@@ -49,6 +49,8 @@ final class KanbanViewController: UIViewController, UICollectionViewDelegate, UI
+     private var assigneeFilter: String?
+     private let owners = UIButton(type: .system)
+     private var compactList = false
++    private var factory = false
++    private weak var layoutButton: UIButton?
+     private var capture: PhonePageInput?
+     private var draft = KanbanCardDraft()
+     private var drafts: [String: KanbanCardDraft] = [:]
+@@ -89,15 +91,12 @@ final class KanbanViewController: UIViewController, UICollectionViewDelegate, UI
+         let layout = UIButton(type: .system)
+         layout.tintColor = HQPalette.label
+         layout.accessibilityIdentifier = "kanban.layout"
+-        layout.accessibilityLabel = "Show list"
+-        layout.setImage(UIImage(systemName: "list.bullet"), for: .normal)
+-        layout.addAction(UIAction { [weak self, weak layout] _ in
++        layoutButton = layout
++        layout.addAction(UIAction { [weak self] _ in
+             guard let self else { return }
+-            compactList.toggle()
+-            layout?.accessibilityLabel = compactList ? "Show board" : "Show list"
+-            layout?.setImage(UIImage(systemName: compactList ? "rectangle.split.3x1" : "list.bullet"), for: .normal)
+-            reload(animated: false)
++            arrange(list: !factory && !compactList, factory: false)
+         }, for: .touchUpInside)
++        paintLayoutButton()
+         let bar = UIStackView(arrangedSubviews: [picker, UIView(), owners, layout])
+         bar.spacing = 8
+         view.addSubview(bar)
+@@ -119,6 +118,27 @@ final class KanbanViewController: UIViewController, UICollectionViewDelegate, UI
+             collectionView.bottomAnchor.constraint(equalTo: safe.bottomAnchor)
+         ])
+     }
++    private func arrange(list: Bool, factory: Bool) {
++        compactList = list
++        self.factory = factory
++        paintLayoutButton()
++        reload(animated: false)
++    }
++    /// It always leads to the other ordinary layout: the board, or the list from the board.
++    private func paintLayoutButton() {
++        let toBoard = compactList || factory
++        layoutButton?.accessibilityLabel = toBoard ? "Show board" : "Show list"
++        layoutButton?.setImage(UIImage(systemName: toBoard ? "rectangle.split.3x1" : "list.bullet"), for: .normal)
++    }
++    /// The board menu's switch for the same cards by where they stand in the work.
++    private func factoryChoice() -> UIAction {
++        let choice = UIAction(title: hqText("Factory"), image: UIImage(systemName: "hammer"), state: factory ? .on : .off) { [weak self] _ in
++            guard let self else { return }
++            arrange(list: false, factory: !factory)
++        }
++        choice.accessibilityIdentifier = "kanban.factory"
++        return choice
++    }
+     private func filteredBoard(_ board: KanbanBoard) -> KanbanBoard {
+         var filtered = KanbanModel.filter(board, query)
+         guard !DeviceWord.isMac else { return filtered }
+@@ -672,16 +692,22 @@ final class KanbanViewController: UIViewController, UICollectionViewDelegate, UI
+         var nextTasks: [String: KanbanTask] = [:], nextRows: [String: KanbanRowModel] = [:]
+         var columns: [KanbanBoardColumn] = []
+         let now = Date()
+-        for status in order {
+-            let list = shown?.columns.first { $0.name == status }?.tasks ?? []
++        let plan = factory ? shown.map { KanbanFactory($0.allTasks, fallback: store.fallback, now: now) } : nil
++        boardView.rearranges = plan == nil
++        boardView.summary = plan?.summary(now: now)
++        for status in plan?.columns.map(\.name) ?? order {
++            let list = (plan?.columns ?? shown?.columns)?.first { $0.name == status }?.tasks ?? []
+             for task in list {
+                 nextTasks[task.id] = task
+                 let who = task.assignee ?? (task.status == "ready" && !store.fallback.isEmpty ? store.fallback : nil)
++                let extra = plan == nil ? [] : KanbanFactory.lines(task, now: now)
+                 nextRows[task.id] = KanbanRowModel(id: task.id, title: task.title, assignee: who,
+                                                    head: who.flatMap { PagesNames.head($0, bots: services?.bots ?? []) },
+-                                                   bits: KanbanRowModel.bits(task, fallback: store.fallback, botName: botName, now: now),
++                                                   bits: KanbanRowModel.bits(task, fallback: store.fallback, botName: botName, now: now)
++                                                       + extra.filter(\.alert).map { .init(text: $0.text, alert: true) },
+                                                    status: task.status,
+-                                                   priority: task.priority ?? 0)
++                                                   priority: task.priority ?? 0,
++                                                   notes: extra.filter { !$0.alert }.map(\.text))
+             }
+             columns.append(KanbanBoardColumn(status: status, ids: list.map(\.id)))
+         }
+@@ -711,7 +737,7 @@ final class KanbanViewController: UIViewController, UICollectionViewDelegate, UI
+         boardView.isHidden = !showsBoard
+         boardView.apply(showsBoard ? columns : [], changed: changed, animated: animated)
+         boardView.selected = firstBoardMatch ?? onShowTask
+-        let signature = "\(store.boards != nil)|\(Theme.shared.generation)|\(store.boardTitle)|\(store.boardKey)|\(store.boards?.boards.map { "\($0.slug):\($0.total ?? -1)" } ?? [])"
++        let signature = "\(factory)|\(store.boards != nil)|\(Theme.shared.generation)|\(store.boardTitle)|\(store.boardKey)|\(store.boards?.boards.map { "\($0.slug):\($0.total ?? -1)" } ?? [])"
+         if signature != boardSignature, let barBoardButton {
+             boardSignature = signature
+             configureBoardButton(barBoardButton, inBar: true)
+@@ -812,14 +838,14 @@ final class KanbanViewController: UIViewController, UICollectionViewDelegate, UI
+             let help = boardHelp()
+             button.showsMenuAsPrimaryAction = true
+             if store.boards == nil {
+-                button.menu = UIMenu(children: [help])
++                button.menu = UIMenu(children: [factoryChoice(), help])
+                 return
+             }
+             if boards.count > 8 {
+                 let switchBoard = UIAction(title: "Switch Board…", image: UIImage(systemName: "list.bullet")) { [weak self] _ in
+                     self?.showBoardList()
+                 }
+-                button.menu = UIMenu(children: [switchBoard, help])
++                button.menu = UIMenu(children: [factoryChoice(), switchBoard, help])
+                 return
+             }
+         }
+@@ -841,7 +867,7 @@ final class KanbanViewController: UIViewController, UICollectionViewDelegate, UI
+             // [kanban-boards] Owner 2026-11-22 ("There are some on there that I’d like to delete or rename and I can’t"):
+             // the open board's Rename and Delete under the list, and Manage Boards for any other.
+             let picks = UIMenu(options: [.displayInline, .singleSelection], children: items)
+-            button.menu = UIMenu(title: "Boards", children: [picks, boardActionsMenu(includeManage: true)] + (DeviceWord.isMac ? [] : [boardHelp()]))
++            button.menu = UIMenu(title: "Boards", children: [picks, boardActionsMenu(includeManage: true)] + (DeviceWord.isMac ? [] : [factoryChoice(), boardHelp()]))
+         }
+     }
+ 
+--- a/HermesKit/Pages/PagesWire.swift
++++ b/HermesKit/Pages/PagesWire.swift
+@@ -439,6 +439,9 @@ nonisolated struct KanbanTask: Codable, Sendable, Hashable, Identifiable {
+     var reasoningEffort: String?
+     var lastFailureError: String?
+     var consecutiveFailures: Int?
++    var lastHeartbeatAt: Double?
++    /// What the card must deliver: a repository, or its pull request once there is one.
++    var completionContract: String?
+     var diagnostics: [KanbanDiagnostic]?
+     /// Set by an optimistic edit on the phone (never by the gateway): R21's "still exactly what this write left".
+     var editToken: Int = 0
+@@ -470,6 +473,8 @@ nonisolated struct KanbanTask: Codable, Sendable, Hashable, Identifiable {
+         reasoningEffort = json["reasoning_effort"]?.string
+         lastFailureError = json["last_failure_error"]?.string
+         consecutiveFailures = json["consecutive_failures"]?.int
++        lastHeartbeatAt = json["last_heartbeat_at"]?.pgSeconds
++        completionContract = json["completion_contract"]?.string
+         diagnostics = json["diagnostics"]?.array?.compactMap(KanbanDiagnostic.init(json:))
+     }
+ }
+--- /dev/null
++++ b/Tests/Pages/KanbanFactoryTests.swift
+@@ -0,0 +1,63 @@
++import Foundation
++import Testing
++@testable import HermesHQNative
++
++private let now = Date(timeIntervalSince1970: 1_800_000_000)
++private func ago(_ seconds: Double) -> Double { now.timeIntervalSince1970 - seconds }
++private let day: Double = 86_400
++private func card(_ id: String, _ status: String, _ edit: (inout KanbanTask) -> Void = { _ in }) -> KanbanTask {
++    var task = KanbanTask(id: id, title: id, status: status)
++    task.assignee = "ivy"
++    edit(&task)
++    return task
++}
++
++struct KanbanFactoryTests {
++    private func ids(_ factory: KanbanFactory) -> [String: [String]] {
++        Dictionary(uniqueKeysWithValues: factory.columns.map { ($0.name, $0.tasks.map(\.id)) })
++    }
++
++    @Test func everyCardHasOnePlaceAndOnlyPeoplesCardsNeedYou() {
++        let cards = [
++            card("idea", "triage"), card("later", "todo"), card("timed", "scheduled"), card("next", "ready"),
++            card("active", "running"), card("proof", "review"), card("ask", "blocked") { $0.blockKind = "needs_input" },
++            card("unsaid", "blocked"), card("waits", "blocked") { $0.blockKind = "dependency" },
++            card("retry", "blocked") { $0.blockKind = "transient" }, card("nobody", "ready") { $0.assignee = nil },
++            card("new", "some_new_stage"), card("gone", "archived"),
++        ]
++        let factory = KanbanFactory(cards, fallback: "", now: now)
++        #expect(ids(factory) == ["needs_you": ["ask", "unsaid", "nobody", "new"], "find": ["idea", "later", "timed", "waits"],
++                                 "build": ["active", "next", "retry"], "check": ["proof"]])
++        #expect(factory.working == 1)
++        #expect(KanbanFactory.stage(cards[10], fallback: "otto") == "build")
++        #expect(KanbanModel.label("needs_you") == "Needs you")
++    }
++
++    @Test func finishedWorkCoversSevenDaysAndNeverGuessesATime() {
++        let factory = KanbanFactory([
++            card("old", "done") { $0.createdAt = ago(9 * day); $0.completedAt = ago(8 * day) },
++            card("slow", "done") { $0.createdAt = ago(3 * day); $0.completedAt = ago(day) },
++            card("quick", "done") { $0.createdAt = ago(4 * 3600); $0.completedAt = ago(2 * 3600) },
++            card("unknown", "done"),
++        ], fallback: "", now: now)
++        #expect(ids(factory) == ["ship": ["quick", "slow"]])
++        #expect((factory.finished, factory.before, factory.earlier) == (2, 1, 2))
++        #expect(factory.pace == Double(25 * 3600))
++        #expect(factory.summary(now: now).hasPrefix("Working now 0 · Finished in 7 days 2 · The 7 days before 1"))
++        #expect(KanbanFactory([card("unknown", "done")], fallback: "", now: now).pace == nil)
++    }
++
++    @Test func aCardShowsAQuietWorkerFailuresAndItsPullRequestWithoutClaimingAMerge() {
++        func said(_ status: String, _ edit: @escaping (inout KanbanTask) -> Void) -> [String] {
++            KanbanFactory.lines(card("a", status, edit), now: now).map(\.text)
++        }
++        let pull = "https://github.com/sample/print/pull/42"
++        #expect(said("running") { $0.lastHeartbeatAt = ago(60) }.isEmpty)
++        #expect(said("running") { $0.lastHeartbeatAt = ago(1200); $0.consecutiveFailures = 2 } == ["No activity for 20 min", "Last 2 runs failed"])
++        #expect(said("review") { $0.completionContract = pull } == ["Pull request #42"])
++        #expect(said("done") { $0.completionContract = pull; $0.lastHeartbeatAt = ago(day) } == ["Pull request #42 · Checks passed"])
++        for other in ["local-only", "sample/print", "https://example.com/sample/print/pull/42", pull + "/files", pull + "\n"] {
++            #expect(KanbanFactory.pull(other) == nil)
++        }
++    }
++}

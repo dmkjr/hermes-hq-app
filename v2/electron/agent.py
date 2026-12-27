@@ -709,13 +709,25 @@ def card_care(row, starts):
             **({"startedAt": started} if isinstance(started, (int, float)) and started > 0 else {})}
 
 
-def card_facts(row):
-    # When, who, how it went, where it works and which model. Only what the board recorded.
+def card_progress(row):
+    # How far along a card is. Older boards leave some of it out.
     facts = {}
-    for name, key in (("createdAt", "created_at"), ("completedAt", "completed_at"), ("failures", "consecutive_failures")):
+    for name, key in (("createdAt", "created_at"), ("completedAt", "completed_at"),
+                      ("failures", "consecutive_failures"), ("heartbeatAt", "last_heartbeat_at")):
         value = card_field(row, key)
         if type(value) in (int, float) and value > 0:
             facts[name] = value
+    contract = card_field(row, "completion_contract")
+    pull = isinstance(contract, str) and re.fullmatch(
+        r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/([1-9][0-9]{0,9})", contract)
+    if pull:
+        facts["pull"] = {"url": contract, "number": int(pull[1])}
+    return facts
+
+
+def card_facts(row):
+    # Its progress, who added it, where it works and which model. Only what the board recorded.
+    facts = card_progress(row)
     for name, key, limit in (("createdBy", "created_by", 80), ("model", "model_override", 120),
                              ("effort", "reasoning_effort", 40), ("workspace", "workspace_path", 1000)):
         value = card_field(row, key)
@@ -875,7 +887,7 @@ def board(request):
                 items.append({"id": task.id, "title": safe_text(task.title)[:512], "assignee": task.assignee,
                               "priority": task.priority, "status": task.status,
                               "body": safe_text(task.body)[:2200], "result": safe_text(task.result)[:1000],
-                              **card_care(row, starts)})
+                              **card_care(row, starts), **card_progress(row)})
     fallback = default_card_bot()
     return {**({"fallback": fallback} if fallback is not None else {}),
             "board": choice, "instance": instance, "boards": boards, "tasks": items, "writable": writable,

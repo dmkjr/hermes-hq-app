@@ -44,7 +44,7 @@ import { KanbanHelp } from './KanbanMenu'
 import { AgentSearch } from './Config'
 import { BoardManager, KanbanRouting, useBoardUpdates } from './KanbanTools'
 import { cardDraft, type CardRequest } from '../../shared/workCapture'
-import { KanbanColumns } from './KanbanColumns'
+import { KanbanColumns, type BoardLayout } from './KanbanColumns'
 
 export function useAction() {
   const [error, fail] = useState('')
@@ -339,7 +339,7 @@ export function TaskBoard({ bot, go, protect, workspace = false }: FeatureProps 
   const restoreCard = useRef('')
   const detail = useRef<HTMLDivElement>(null)
   const [task, edit] = useState<BoardCreate>()
-  const [list, showList] = useState(false)
+  const [layout, arrange] = useState<BoardLayout>('board')
   const [drop, reviewDrop] = useState<CardRequest>()
   const [help, showHelp] = useState(false)
   const bots = useHQ(s => s.bots.length ? s.bots : s.localBots)
@@ -760,8 +760,9 @@ export function TaskBoard({ bot, go, protect, workspace = false }: FeatureProps 
             </form>}
             <KanbanColumns
               key={current.instance}
-              list={list}
-              toggle={() => showList(!list)}
+              layout={layout}
+              arrange={arrange}
+              partial={current.more || offset > 0}
               drop={!current.writable || archived || readOnly ? undefined : (card, lane) => {
                 reviewDrop({ status: card.status, lane })
                 view(card.id)

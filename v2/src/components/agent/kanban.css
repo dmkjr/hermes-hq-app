@@ -20,6 +20,9 @@
   padding: 0 12px;
   border-color: var(--line);
 }
+.kanban-filters .agent-pills {
+  margin-bottom: 0;
+}
 .kanban-filters small {
   display: flex;
   align-items: center;
@@ -139,6 +142,9 @@
 }
 .kanban-line.danger {
   color: var(--danger);
+}
+.kanban-line.quiet {
+  color: var(--muted);
 }
 .kanban-callout,
 .kanban-working {
@@ -324,4 +330,38 @@
   align-items: center;
   gap: var(--gap-compact);
   overflow-wrap: anywhere;
+}
+
+.kanban-factory {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+}
+.kanban-pace {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr));
+  gap: var(--gap-standard);
+  margin: 0;
+}
+.kanban-pace dt {
+  color: var(--muted);
+  font-size: var(--type-caption);
+}
+.kanban-pace dd {
+  margin: 0;
+  font-size: var(--type-panel-title);
+  font-weight: 550;
+  font-variant-numeric: tabular-nums;
+}
+.kanban-needs h3 svg {
+  color: var(--danger);
+}
+.kanban-needs > div {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(208px, 100%), 1fr));
+  gap: var(--gap-standard);
+}
+.kanban-column > small {
+  color: var(--muted);
+  text-align: center;
 }

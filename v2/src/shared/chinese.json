@@ -11699,5 +11699,22 @@
   "An administrator password is needed. Enter it in the system prompt to create this invitation.": ["需要管理员密码。请在系统提示中输入密码以创建此邀请。", "需要管理員密碼。請在系統提示中輸入密碼以建立此邀請。"],
   "Change access to saved passwords?": ["更改已保存密码的访问权限？", "更改已儲存密碼的存取權限？"],
   "An administrator password is needed. Enter it in the system prompt to continue.": ["需要管理员密码。请在系统提示中输入密码以继续。", "需要管理員密碼。請在系統提示中輸入密碼以繼續。"],
-  "Administrator approval was not granted. Check that polkit and an authentication agent are installed and running, and that the administrator password was accepted.": ["未获得管理员批准。请检查 polkit 和身份验证代理是否已安装并正在运行，以及管理员密码是否正确。", "未取得管理員核准。請檢查 polkit 和身分驗證代理程式是否已安裝並正在執行，以及管理員密碼是否正確。"]
+  "Administrator approval was not granted. Check that polkit and an authentication agent are installed and running, and that the administrator password was accepted.": ["未获得管理员批准。请检查 polkit 和身份验证代理是否已安装并正在运行，以及管理员密码是否正确。", "未取得管理員核准。請檢查 polkit 和身分驗證代理程式是否已安裝並正在執行，以及管理員密碼是否正確。"],
+  "Find": ["筹备", "籌備"],
+  "Build": ["构建", "建置"],
+  "Ship": ["交付", "交付"],
+  "Factory": ["工厂", "工廠"],
+  "Kanban layout": ["看板布局", "看板版面"],
+  "Nothing waiting": ["没有等待中的任务", "沒有等待中的任務"],
+  "No one is building": ["目前没有构建任务", "目前沒有建置任務"],
+  "Nothing to check": ["没有待检查的任务", "沒有待檢查的任務"],
+  "Nothing finished this week": ["本周没有完成的任务", "本週沒有完成的任務"],
+  "Working now": ["正在进行", "正在進行"],
+  "Finished in 7 days": ["近 7 天完成", "近 7 天完成"],
+  "The 7 days before": ["之前 7 天", "之前 7 天"],
+  "Typical time to finish": ["通常完成用时", "通常完成所需時間"],
+  "These numbers cover the cards on this page.": ["这些数字仅包含本页的卡片。", "這些數字僅包含本頁的卡片。"],
+  "%@ finished earlier": ["更早完成 %@ 个", "更早完成 %@ 個"],
+  "No activity for %@": ["已有 %@ 没有活动", "已有 %@ 沒有活動"],
+  "Last %@ runs failed": ["最近 %@ 次运行失败", "最近 %@ 次執行失敗"]
 }

@@ -15,7 +15,12 @@ internal val laneHelp = mapOf(
     "ready" to "A Bot can pick this up immediately.",
     "running" to "A Bot is working on this task.",
     "review" to "A Bot is checking the work.",
-    "done" to "Open a card to see its result."
+    "done" to "Open a card to see its result.",
+    "needs_you" to "These cards wait for your answer, a tool or an assignee.",
+    "find" to "Ideas and tasks that can’t start yet.",
+    "build" to "Bots are working on these or will pick them up next.",
+    "check" to "A Bot is checking the work.",
+    "ship" to "Finished in the last seven days."
 )
 
 internal fun boardPath(tail: String, board: String): String {
@@ -45,7 +50,9 @@ internal fun JSONObject.cardSummary(): String = when {
 
 internal class BoardSnapshot(
     val choices: List<JSONObject>, val slug: String, val raw: JSONObject,
-    val people: List<String>, val fallback: String, val canWrite: Boolean
+    val people: List<String>, val fallback: String, val canWrite: Boolean,
+    /** Hermes said no default Bot takes unassigned cards. */
+    val unattended: Boolean = false
 ) {
     val selected = choices.single { it.str("slug") == slug }
     val cards = raw.rows("columns").flatMap { lane -> lane.rows("tasks").map {
@@ -149,9 +156,11 @@ internal class BoardRepository(private val client: WorkClient) {
         val raw = client.request(boardPath("board", current))
         require(raw.optJSONArray("columns") != null) { "HQ didn’t return this board. Refresh Kanban." }
         val roster = people.await().orEmpty().filter { it.isNotBlank() }.ifEmpty { client.profiles }
-        val fallback = defaults.await()?.str("resolved_default_assignee").orEmpty().takeIf { it in roster }
+        val settings = defaults.await()
+        val fallback = settings?.str("resolved_default_assignee").orEmpty().takeIf { it in roster }
             ?: client.primary.takeIf { it in roster } ?: roster.firstOrNull().orEmpty()
-        BoardSnapshot(choices, current, raw, roster.distinct(), fallback, !client.readOnly && !catalog.readOnly() && !raw.readOnly())
+        BoardSnapshot(choices, current, raw, roster.distinct(), fallback, !client.readOnly && !catalog.readOnly() && !raw.readOnly(),
+            unattended = settings?.has("default_assignee") == true && settings.str("default_assignee").isBlank())
     }
 
     suspend fun detail(board: String, id: String): JSONObject {

@@ -29,10 +29,10 @@ import org.json.JSONObject
 private fun laneTint(lane: String): Color {
     val colors = MaterialTheme.colorScheme
     return when (lane) {
-        "blocked" -> colors.error
-        "running", "ready" -> colors.primary
-        "done" -> if (darkMode) Color(0xff74dcaf) else Color(0xff076c41)
-        "review", "scheduled" -> colors.tertiary
+        "blocked", "needs_you" -> colors.error
+        "running", "ready", "build" -> colors.primary
+        "done", "ship" -> if (darkMode) Color(0xff74dcaf) else Color(0xff076c41)
+        "review", "scheduled", "check" -> colors.tertiary
         else -> colors.onSurfaceVariant
     }
 }
@@ -71,7 +71,7 @@ internal fun JSONObject.boardAge(now: Instant = Instant.now()): String {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun KanbanOverviewCard(card: JSONObject, compact: Boolean, open: () -> Unit) {
+internal fun KanbanOverviewCard(card: JSONObject, compact: Boolean, lines: List<FactoryLine> = emptyList(), open: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val owner = card.str("assignee")
     val who = LocalBotPortraits.current[owner]?.name ?: masked(owner).ifBlank { "Unassigned" }
@@ -98,6 +98,10 @@ internal fun KanbanOverviewCard(card: JSONObject, compact: Boolean, open: () -> 
             } else if (summary.isNotBlank() && (compact || card.str("result").isNotBlank() ||
                 card.str("latest_summary").isNotBlank() || card.str("last_failure_error").isNotBlank())) {
                 Hint(summary, maxLines = 2)
+            }
+            lines.forEach { line ->
+                Text(line.text, style = MaterialTheme.typography.labelMedium,
+                    color = if (line.alert) colors.error else colors.onSurfaceVariant)
             }
             CompositionLocalProvider(LocalContentColor provides colors.onSurfaceVariant) {
                 ProvideTextStyle(MaterialTheme.typography.labelMedium) {

@@ -30,6 +30,7 @@ private class BoardView(val host: WorkHost, val scope: kotlinx.coroutines.Corout
     val finder = Finder()
     var assignee by mutableStateOf<String?>(null)
     var compact by mutableStateOf(false)
+    var factory by mutableStateOf(false)
     var lane by mutableStateOf("all")
     val captures = host.drafts.cards
     val comments = host.drafts.comments
@@ -111,10 +112,11 @@ internal fun KanbanPage(host: WorkHost) {
                 state.assignee = preset.owner.ifBlank { null }
                 state.lane = preset.column.ifBlank { "all" }
                 state.compact = preset.column.isNotBlank()
+                state.factory = false
             }
         }
     }
-    WorkFrame(host, wide = !state.compact, actions = {
+    WorkFrame(host, wide = state.factory || !state.compact, actions = {
         WorkIcon(Icons.Outlined.Search, "Search this board") {
             if (state.finder.open) state.finder.close() else state.finder.open = true
         }
@@ -130,6 +132,7 @@ internal fun KanbanPage(host: WorkHost) {
                     MenuChoice("Refresh Kanban") { close(); state.load.refresh() }
                     MenuChoice("How Kanban works") { close(); host.push { BoardHelp() } }
                     if (board != null) {
+                        MenuChoice("Factory", state.factory) { close(); state.factory = !state.factory }
                         MenuChoice("All boards (${board.choices.size})") { close(); host.push { BoardList(state, board) } }
                         HorizontalDivider()
                         board.choices.take(8).forEach { choice ->
@@ -150,9 +153,11 @@ internal fun KanbanPage(host: WorkHost) {
                         MenuChoice("Unassigned", state.assignee == "") { close(); state.assignee = "" }
                         board.owners.forEach { owner -> MenuChoice(owner, state.assignee == owner) { close(); state.assignee = owner } }
                     }
-                    WorkIcon(if (state.compact) Icons.Outlined.ViewColumn else Icons.AutoMirrored.Outlined.ViewList,
-                        if (state.compact) "Show board" else "Show list", tag = "kanban.layout") {
-                        state.compact = !state.compact
+                    val toBoard = state.factory || state.compact
+                    WorkIcon(if (toBoard) Icons.Outlined.ViewColumn else Icons.AutoMirrored.Outlined.ViewList,
+                        if (toBoard) "Show board" else "Show list", tag = "kanban.layout") {
+                        state.compact = !toBoard
+                        state.factory = false
                     }
                 }
             }
@@ -169,14 +174,21 @@ internal fun KanbanPage(host: WorkHost) {
                                 state.finder.close()
                                 state.assignee = null
                             }
+                            state.factory -> {
+                                val factory = remember(board, filtered) { FactoryBoard(filtered, board.unattended) }
+                                Column(Modifier.testTag("kanban.factory")) {
+                                    FactoryPace(factory)
+                                    BoardLanes(state, board, factory.groups, factoryStages)
+                                }
+                            }
                             state.compact -> CompactBoard(state, board, filtered)
-                            else -> BoardLanes(state, board, filtered)
+                            else -> BoardLanes(state, board, filtered.groupBy { it.status }, board.lanes)
                         }
                     }
                     Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
                         Column(Modifier.widthIn(max = 820.dp)) {
                             WorkField(ActionPage.KANBAN, state.finder, "Search cards", board.canWrite, first = {
-                                filtered.firstOrNull { !state.compact || state.lane == "all" || it.status == state.lane }?.let {
+                                filtered.firstOrNull { state.factory || !state.compact || state.lane == "all" || it.status == state.lane }?.let {
                                     state.open(board, it.id)
                                 }
                             }) { CardQuickEntry(state, board) }
@@ -189,8 +201,7 @@ internal fun KanbanPage(host: WorkHost) {
 }
 
 @Composable
-private fun BoardLanes(state: BoardView, board: BoardSnapshot, filtered: List<JSONObject>) {
-    val groups = filtered.groupBy { it.status }
+private fun BoardLanes(state: BoardView, board: BoardSnapshot, groups: Map<String, List<JSONObject>>, lanes: List<String>) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val large = androidx.compose.ui.platform.LocalDensity.current.fontScale >= 1.3f
         val width = when {
@@ -200,14 +211,17 @@ private fun BoardLanes(state: BoardView, board: BoardSnapshot, filtered: List<JS
             large -> (maxWidth * .85f).coerceAtMost(340.dp)
             else -> (maxWidth * .625f).coerceIn(212.dp, 320.dp).coerceAtMost(maxWidth)
         }
-        val order = board.lanes.filter { !groups[it].isNullOrEmpty() }
+        val order = lanes.filter { !groups[it].isNullOrEmpty() }
         LazyRow(Modifier.fillMaxSize().testTag("kanban.board.columns"), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             items(order, key = { it }) { lane ->
                 val rows = groups[lane].orEmpty()
                 Column(Modifier.width(width).fillMaxHeight()) {
                     LaneHeader(lane, rows.size)
                     WorkList(Modifier.weight(1f)) {
-                        items(rows) { card -> CardRow(state, board, card, false) }
+                        items(rows) { card ->
+                            CardRow(state, board, card, false,
+                                if (state.factory) factoryLines(card, board.unattended) else emptyList())
+                        }
                     }
                 }
             }
@@ -239,8 +253,8 @@ private fun CompactBoard(state: BoardView, board: BoardSnapshot, filtered: List<
 }
 
 @Composable
-private fun CardRow(state: BoardView, board: BoardSnapshot, card: JSONObject, compact: Boolean) {
-    KanbanOverviewCard(card, compact) { state.open(board, card.id) }
+private fun CardRow(state: BoardView, board: BoardSnapshot, card: JSONObject, compact: Boolean, lines: List<FactoryLine> = emptyList()) {
+    KanbanOverviewCard(card, compact, lines) { state.open(board, card.id) }
 }
 
 @Composable
@@ -443,7 +457,7 @@ private fun ManageBoard(state: BoardView, board: BoardSnapshot) {
                 host.info("Board archived on the gateway.")
             } else {
                 state.load.update { existing ->
-                    BoardSnapshot(choices, board.slug, existing.raw, existing.people, existing.fallback, existing.canWrite)
+                    BoardSnapshot(choices, board.slug, existing.raw, existing.people, existing.fallback, existing.canWrite, existing.unattended)
                 }
                 state.load.refresh()
                 host.info("Board renamed.")

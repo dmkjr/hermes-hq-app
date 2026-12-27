@@ -1,6 +1,7 @@
 import { createHmac, randomBytes } from 'node:crypto'
 import type { AgentOps, BoardInfo, CardEstimate, TaskDetail, TaskInfo } from '../src/shared/agent'
 import type { CardProblem } from '../src/shared/kanbanCare'
+import { cardPull } from '../src/shared/factory'
 import type { ChatCard } from '../src/shared/kanbanCards'
 import { record, string } from '../src/shared/identity'
 import { maskSecrets } from '../src/shared/maskSecrets'
@@ -53,6 +54,18 @@ export function cardProblems(value: unknown): CardProblem[] {
   })).filter((d) => d.title || d.detail)
 }
 
+/** How far along a card is. Older gateways leave some of it out. */
+function progress(task: Row): Pick<TaskInfo, 'createdAt' | 'completedAt' | 'failures' | 'heartbeatAt' | 'pull'> {
+  const pull = cardPull(task.completion_contract)
+  return {
+    ...(num(task.created_at) > 0 && { createdAt: num(task.created_at) }),
+    ...(num(task.completed_at) > 0 && { completedAt: num(task.completed_at) }),
+    ...(num(task.consecutive_failures) > 0 && { failures: Math.trunc(num(task.consecutive_failures)) }),
+    ...(num(task.last_heartbeat_at) > 0 && { heartbeatAt: num(task.last_heartbeat_at) }),
+    ...(pull && { pull }),
+  }
+}
+
 function projectTaskInfo(task: Row): TaskInfo {
   return {
     id: string(task.id),
@@ -64,6 +77,7 @@ function projectTaskInfo(task: Row): TaskInfo {
     result: safe(task.result, 1000) || null,
     ...(task.block_kind ? { blockKind: string(task.block_kind).slice(0, 40) } : {}),
     ...(started(task) ? { startedAt: started(task) } : {}),
+    ...progress(task),
   }
 }
 
@@ -271,10 +285,8 @@ export function remoteKanban(
       lastError: safe(task.last_failure_error, 4000),
       ...(task.block_kind ? { blockKind: string(task.block_kind).slice(0, 40) } : {}),
       startedAt: started(task),
-      ...(num(task.created_at) > 0 && { createdAt: num(task.created_at) }),
+      ...progress(task),
       ...(string(task.created_by) && { createdBy: safe(task.created_by, 80) }),
-      ...(num(task.completed_at) > 0 && { completedAt: num(task.completed_at) }),
-      ...(num(task.consecutive_failures) > 0 && { failures: Math.trunc(num(task.consecutive_failures)) }),
       ...(string(task.model_override) && { model: safe(task.model_override, 120) }),
       ...(string(task.reasoning_effort) && { effort: safe(task.reasoning_effort, 40) }),
       ...(string(task.workspace_path) && { workspace: safe(task.workspace_path, 1000) }),

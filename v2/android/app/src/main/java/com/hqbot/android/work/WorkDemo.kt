@@ -144,6 +144,7 @@ private class Studio(private val home: String) {
         card("labels", "Draft labels", "ready", partner, "Include the new room numbers.")
         card("budget", "Compare paint quotes", "running", home, "Compare the three sample colors.")
             .getJSONObject("task").put("started_at", now.minusSeconds(420).epochSecond)
+                .put("last_heartbeat_at", now.minusSeconds(30).epochSecond)
         val done = card("chairs", "Count workshop seats", "done", partner, "Include the folding stools.")
         done.getJSONObject("task").put("result", "18 seats and 4 stools.").put("completed_at", now.epochSecond)
         done.getJSONArray("runs").put(obj("id" to 1, "profile" to partner, "outcome" to "completed", "summary" to "22 seats total."))

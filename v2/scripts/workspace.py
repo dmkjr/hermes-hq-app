@@ -478,6 +478,9 @@ def assemble(src, mobile, *, profile=False):
         run('git', 'apply', '--directory=' + str(src.relative_to(BASE)), BASE / 'native/phone-tile-theme.patch', cwd=BASE)
         # Keep a single active turn on the push-backed Live Activity card in grouped mode until a second activity joins.
         run('git', 'apply', '--directory=' + str(src.relative_to(BASE)), BASE / 'native/phone-live-single-turn-push.patch', cwd=BASE)
+        # Kanban's Factory view: the same cards by where they stand in the work.
+        run('git', 'apply', '--directory=' + str(src.relative_to(BASE)), BASE / 'native/phone-kanban-factory.patch', cwd=BASE)
+        shutil.copy2(BASE / 'native/KanbanFactory.swift', src / 'HermesKit/Pages/KanbanFactory.swift')
     shutil.copy2(BASE / 'native/Localization.swift', src / 'App/Kit/HQCopy.swift')
     if not mobile:
         # The pinned iOS app declares an arm64-only capability. Catalyst also
