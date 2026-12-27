@@ -79,3 +79,25 @@ test('typing tells the user about provider delays and only discloses a safe summ
  await expect(chat).not.toContainText('Private thought to suppress')
  await expect(chat).not.toContainText('something private')
 })
+
+test('a late command result fills its step without bringing back the working indicator', async ({hq:{page,server}}) => {
+  await jasper(page)
+  const chat = page.locator('.chat')
+  const working = chat.locator('.working-indicator')
+  const emit = (type:string, payload:Record<string,unknown> = {}) =>
+    server.send('jasper','jasper-main',type,payload,'samples')
+  const step = {tool_id:'sample',name:'terminal',args:{command:'echo sample'}}
+  emit('message.start')
+  emit('tool.start',step)
+  await expect(working).toBeVisible()
+  emit('message.complete',{text:'The report is ready.',status:'completed'})
+  await expect(chat.getByText('The report is ready.',{exact:true})).toBeVisible()
+  await expect(working).toBeHidden()
+  emit('tool.complete',{...step,result_text:'Sample output',duration_s:1})
+  await page.getByRole('tab',{name:'Tool calls',exact:true}).click()
+  const detail = page.locator('.tool-step').first()
+  await detail.locator('summary').press('Enter')
+  await expect(detail).toContainText('Sample output')
+  await expect(working).toBeHidden()
+  await expect(chat.getByText('The report is ready.',{exact:true})).toBeVisible()
+})
