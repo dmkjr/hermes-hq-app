@@ -80,6 +80,10 @@ nonisolated struct KanbanFactory {
         if task.status == "running", let beat = task.lastHeartbeatAt, now.timeIntervalSince1970 - beat >= quietAfter {
             out.append(("No activity for \(KanbanModel.runningFor(beat, now: now))", true))
         }
+        // Hermes retries such a card by itself, without counting a failure, and says why only here.
+        if task.status == "ready", task.lastFailureError?.contains("exited rate-limited") == true {
+            out.append(("Model credits or limit reached", true))
+        }
         if let failures = task.consecutiveFailures, failures > 0 {
             out.append((failures == 1 ? "Last run failed" : "Last \(failures) runs failed", true))
         }

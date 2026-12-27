@@ -297,7 +297,7 @@
  }
 --- /dev/null
 +++ b/Tests/Pages/KanbanFactoryTests.swift
-@@ -0,0 +1,63 @@
+@@ -0,0 +1,66 @@
 +import Foundation
 +import Testing
 +@testable import HermesHQNative
@@ -354,6 +354,9 @@
 +        let pull = "https://github.com/sample/print/pull/42"
 +        #expect(said("running") { $0.lastHeartbeatAt = ago(60) }.isEmpty)
 +        #expect(said("running") { $0.lastHeartbeatAt = ago(1200); $0.consecutiveFailures = 2 } == ["No activity for 20 min", "Last 2 runs failed"])
++        let limit = "pid 7 exited rate-limited (quota wall) — requeued without counting a failure"
++        #expect(said("ready") { $0.lastFailureError = limit } == ["Model credits or limit reached"])
++        #expect(said("running") { $0.lastFailureError = limit }.isEmpty)
 +        #expect(said("review") { $0.completionContract = pull } == ["Pull request #42"])
 +        #expect(said("done") { $0.completionContract = pull; $0.lastHeartbeatAt = ago(day) } == ["Pull request #42 · Checks passed"])
 +        for other in ["local-only", "sample/print", "https://example.com/sample/print/pull/42", pull + "/files", pull + "\n"] {

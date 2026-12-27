@@ -85,6 +85,9 @@ internal fun factoryLines(card: JSONObject, unattended: Boolean, now: Instant = 
         add(FactoryLine(if (started == null) "Running" else "Running ${span(started)}"))
         since("last_heartbeat_at")?.takeIf { it >= quietAfter }?.let { add(FactoryLine("No activity for ${span(it)}", true)) }
     }
+    // Hermes retries such a card by itself, without counting a failure, and says why only here.
+    if (card.status == "ready" && "exited rate-limited" in card.str("last_failure_error"))
+        add(FactoryLine("Model credits or limit reached", true))
     val failures = card.optInt("consecutive_failures")
     if (failures > 0) add(FactoryLine(if (failures == 1) "Last run failed" else "Last $failures runs failed", true))
     // Hermes finishes such a card only once the required checks pass. It says nothing about merging.

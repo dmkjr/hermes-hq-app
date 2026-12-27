@@ -31,6 +31,10 @@ export function cardPull(contract: unknown): CardPull | undefined {
   return match ? { url: contract, number: Number(match[1]) } : undefined
 }
 
+/** Hermes retries such a card by itself, without counting a failure, and says why only here. */
+export const modelLimited = (status: unknown, error: unknown) =>
+  status === 'ready' && typeof error === 'string' && error.includes('exited rate-limited')
+
 export type Factory = {
   needs: TaskInfo[]
   stages: Record<FactoryStage, TaskInfo[]>
@@ -94,6 +98,7 @@ export function factoryLines(task: TaskInfo, fallback?: string, now = Date.now()
   if (line) lines.push(line)
   if (task.status === 'running' && task.heartbeatAt && now / 1000 - task.heartbeatAt >= quietAfter)
     lines.push({ text: uiText('No activity for %@').replace('%@', runningFor(task.heartbeatAt, now)), alert: true })
+  if (task.limited) lines.push({ text: uiText('Model credits or limit reached'), alert: true })
   if (task.failures)
     lines.push({
       text:
