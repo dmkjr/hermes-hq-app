@@ -775,6 +775,47 @@ def clean_problems(found):
     return out
 
 
+REVIEW_BODY = ("Review the finished work from “%s”. Say what you checked. Complete this card when the work is ready, "
+               "or block it with what needs to change.")
+
+
+def holds_for_pull(db):
+    import inspect
+    return "completion_contract" in inspect.signature(db.create_task).parameters
+
+
+def projects():
+    from hermes_cli import projects_db
+    with projects_db.connect_closing() as conn:
+        return [{"id": p.id, "name": safe_text(p.name)[:120]} for p in projects_db.list_projects(conn, include_archived=False)[:200]]
+
+
+def card_choices(db):
+    """What a new card can choose. An older Hermes without projects still gets the rest of the form."""
+    try:
+        found = projects()
+    except Exception:
+        found = []
+    return {"projects": found, "contracts": holds_for_pull(db)}
+
+
+def build_choices(db, new):
+    """Hermes's own names for a build card's project, time limit and pull request, and the Bot that reviews it."""
+    project, hours = new.get("project") or None, new.get("hours")
+    repository, reviewer = new.get("repository") or None, new.get("reviewer") or None
+    require(hours is None or type(hours) is int and 1 <= hours <= 72, "Choose a time limit from 1 to 72 hours.")
+    require(reviewer is None or isinstance(reviewer, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", reviewer),
+            "Choose an existing Bot.")
+    require(repository is None or isinstance(repository, str)
+            and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}", repository),
+            "Write the repository as owner/name.")
+    require(repository is None or holds_for_pull(db), "Update Hermes to hold a card for its pull request.")
+    require(project is None or project in {p["id"] for p in projects()}, "This project is no longer available.")
+    return {**({"project_id": project} if project else {}),
+            **({"max_runtime_seconds": hours * 3600} if hours else {}),
+            **({"completion_contract": repository} if repository else {})}, reviewer
+
+
 def board(request):
     import sqlite3
     from hermes_cli import kanban_db as db
@@ -849,11 +890,13 @@ def board(request):
                 "Use skill names separated by commas.")
         require(isinstance(parents, list) and len(parents) <= 40 and all(re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", t) for t in parents),
                 "Check the selected dependencies.")
+        build, reviewer = build_choices(db, new)
         db.init_db(board=choice)
         from hermes_cli.kanban_db_connect import connect_closing, write_txn
         assignee, goal = new.get("assignee") or None, new.get("goalMode") is True
-        digest = hashlib.sha256(json.dumps([instance, title, body, lane, priority, skills, parents,
-                                            assignee, goal], separators=(",", ":")).encode()).hexdigest()
+        digest = hashlib.sha256(json.dumps([instance, title, body, lane, priority, skills, parents, assignee, goal,
+                                            *([build, reviewer] if build or reviewer else [])],
+                                           separators=(",", ":")).encode()).hexdigest()
         prefix = "hq-bot:" + uid
         key = prefix + ":" + digest
         with connect_closing(board=choice) as conn, write_txn(conn):
@@ -868,7 +911,13 @@ def board(request):
                 tid = db.create_task(conn, title=title, body=body, idempotency_key=key,
                                      created_by="user", initial_status="blocked" if lane=="blocked" else "running",
                                      triage=lane=="triage", priority=priority, assignee=assignee,
-                                     skills=skills or None, parents=parents, goal_mode=goal, board=choice)
+                                     skills=skills or None, parents=parents, goal_mode=goal, board=choice, **build)
+                if reviewer:
+                    # Same transaction: a build card never appears without the review it was given.
+                    build.pop("completion_contract", None)
+                    db.create_task(conn, title=("Review: " + title)[:240], body=REVIEW_BODY % title,
+                                   idempotency_key="hq-bot-review:" + uid + ":" + digest, created_by="user",
+                                   priority=priority, assignee=reviewer, parents=[tid], board=choice, **build)
             saved = {"id": tid, "status": db.get_task(conn, tid).status, "replayed": bool(prior)}
     # Bind the result to the state before the read. Otherwise a concurrent
     # commit between SELECT and return could authorize a change we never saw.
@@ -890,6 +939,7 @@ def board(request):
                               **card_care(row, starts), **card_progress(row)})
     fallback = default_card_bot()
     return {**({"fallback": fallback} if fallback is not None else {}),
+            **(card_choices(db) if request.get("choices") else {}),
             "board": choice, "instance": instance, "boards": boards, "tasks": items, "writable": writable,
             "revision": token, "saved": saved, "more": more}
 

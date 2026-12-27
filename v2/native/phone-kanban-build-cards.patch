@@ -1,0 +1,197 @@
+--- a/App/Pages/Kanban/NewTaskSheet.swift
++++ b/App/Pages/Kanban/NewTaskSheet.swift
+@@ -20,6 +20,10 @@ final class NewTaskModel {
+     var skills = ""
+     var parents = Set<String>()
+     var goal = false
++    var projects: [KanbanProject] = []
++    var project = ""
++    var reviewer = ""
++    var hours = 0
+     var saving = false
+     var failure: String?
+     @ObservationIgnored var onCreated: ((KanbanAPI.Created) -> Void)?
+@@ -64,7 +68,8 @@ final class NewTaskModel {
+         Task {
+             do {
+                 let created = try await store.create(title: title, body: details, assignee: who.isEmpty ? nil : who,
+-                                                     priority: priority, skills: skillList, start: start, goalMode: goal, parents: parents.sorted())
++                                                     priority: priority, skills: skillList, start: start, goalMode: goal, parents: parents.sorted(),
++                                                     project: project, hours: hours, reviewer: reviewer)
+                 saving = false
+                 let completion = onCreated
+                 if let controller {
+@@ -144,7 +149,8 @@ final class NewTaskHostController: UIHostingController<HQScaledRoot<NewTaskView>
+     @objc private func addFromKeyboard() { model.add() }
+ 
+     /// [Mac UI check 2026-11-13] Words typed in (the task, its details, skills) are asked about before they go.
+-    var hasChanges: Bool { !model.parents.isEmpty || model.title.pgTrim != model.initialTitle || !(model.details + model.skills).pgTrim.isEmpty }
++    var hasChanges: Bool { !model.parents.isEmpty || model.title.pgTrim != model.initialTitle || !(model.details + model.skills).pgTrim.isEmpty
++        || !(model.project + model.reviewer).isEmpty || model.hours > 0 }
+     var isSaving: Bool { model.saving }
+ 
+     /// ✕ (after `ChatSheet.wrap`): closes, except while the task is being saved; typed words ask first.
+@@ -172,6 +178,7 @@ final class NewTaskHostController: UIHostingController<HQScaledRoot<NewTaskView>
+             _ = model.details
+             _ = model.skills
+             _ = model.parents
++            _ = (model.project, model.reviewer, model.hours)
+             _ = model.start
+             _ = model.saving
+         } onChange: { [weak self] in
+@@ -346,7 +353,31 @@ struct NewTaskView: View {
+                             .font(Font.hq(.footnote)).foregroundStyle(Color.hqLabel2)
+                     }
+                     .padding(.vertical, dp(2))
+-                    Text("The task uses this board’s workspace and the bot’s own model. Change those on the desktop board.")
++                    if !model.projects.isEmpty {
++                        Picker("Project", selection: $model.project) {
++                            Text("Board default").tag("")
++                            ForEach(model.projects) { Text($0.name).tag($0.id) }
++                        }
++                        .accessibilityIdentifier("kanban.new.project")
++                    }
++                    VStack(alignment: .leading, spacing: dp(4)) {
++                        Picker("Review by", selection: $model.reviewer) {
++                            Text("No review card").tag("")
++                            ForEach(model.people.filter { !$0.isEmpty }, id: \.self) { Text(model.botName($0)).tag($0) }
++                        }
++                        .accessibilityIdentifier("kanban.new.reviewer")
++                        if !model.reviewer.isEmpty {
++                            Text("Adds a review card that starts when this card is done.")
++                                .font(Font.hq(.footnote)).foregroundStyle(Color.hqLabel2)
++                        }
++                    }
++                    .padding(.vertical, dp(2))
++                    Picker("Time limit", selection: $model.hours) {
++                        Text("No limit").tag(0)
++                        ForEach([1, 2, 4, 8, 12, 24, 48, 72], id: \.self) { Text($0 == 1 ? "1 hour" : "\($0) hours").tag($0) }
++                    }
++                    .accessibilityIdentifier("kanban.new.hours")
++                    Text("The task uses the bot’s own model, and this board’s workspace unless you choose a project.")
+                         .font(Font.hq(.footnote))
+                         .foregroundStyle(Color.hqLabel2)
+                         .padding(.top, dp(2))
+@@ -356,6 +387,7 @@ struct NewTaskView: View {
+         .hqGroupedPage()   // [desktoplook] the page follows the skin
+         .disabled(model.saving)
+         .onAppear { if model.initialTitle.isEmpty { focus = .title } }
++        .task { model.projects = await model.store.projects() }
+     }
+ }
+ 
+--- a/HermesKit/Pages/KanbanAPI.swift
++++ b/HermesKit/Pages/KanbanAPI.swift
+@@ -5,6 +5,11 @@
+ 
+ import Foundation
+ 
++nonisolated struct KanbanProject: Identifiable, Equatable, Sendable {
++    let id: String
++    let name: String
++}
++
+ nonisolated struct KanbanAPI: Sendable {
+     static let base = "/api/plugins/kanban"
+     let client: any GatewayClient
+@@ -55,6 +60,16 @@ nonisolated struct KanbanAPI: Sendable {
+         }
+     }
+ 
++    /// Hermes projects a new card can work in.
++    @concurrent
++    func projects() async throws -> [KanbanProject] {
++        let json = try await PagesREST.json(client, "GET", Self.base + "/projects")
++        return (json["projects"]?.array ?? []).compactMap { row in
++            guard let id = row["id"]?.string, let name = row["name"]?.string, !id.isEmpty, !name.isEmpty else { return nil }
++            return KanbanProject(id: id, name: name)
++        }
++    }
++
+     /// The board's fallback for unassigned Ready cards (`default_assignee`, '' when unset) and New Task's preselection.
+     @concurrent
+     func orchestration() async throws -> (fallback: String, resolved: String) {
+--- a/HermesKit/Pages/KanbanStore.swift
++++ b/HermesKit/Pages/KanbanStore.swift
+@@ -741,9 +741,13 @@ final class KanbanStore {
+         }
+     }
+ 
++    /// An older gateway has no projects. The form then leaves the choice out.
++    func projects() async -> [KanbanProject] { (try? await api.projects()) ?? [] }
++
+     /// Keep the gateway's receipt, including the final status after the Blocked transition.
+     func create(title: String, body: String, assignee: String?, priority: Int, skills: [String], start: String,
+-                goalMode: Bool, parents: [String] = []) async throws -> KanbanAPI.Created {
++                goalMode: Bool, parents: [String] = [], project: String = "", hours: Int = 0,
++                reviewer: String = "") async throws -> KanbanAPI.Created {
+         if readOnlyGateway {
+             AppLog.note("config", "kanban create task refused: gateway is read-only")
+             throw PagesMessageError(JobsStore.readOnlyNotice)
+@@ -755,12 +759,32 @@ final class KanbanStore {
+         if let assignee, !assignee.isEmpty { fields["assignee"] = .string(assignee) }
+         if !parents.isEmpty { fields["parents"] = .array(parents.map { .string($0) }) }
+         if !skills.isEmpty { fields["skills"] = .array(skills.map { .string($0) }) }
++        var build: [String: JSONValue] = [:]
++        if !project.isEmpty { build["project_id"] = .string(project) }
++        if hours > 0 { build["max_runtime_seconds"] = .number(Double(hours * 3600)) }
++        fields.merge(build) { $1 }
+         let started = boardKey
+         let startTime = ContinuousClock.now
+         do {
+             var created = try await api.create(.object(fields), board: started)
+             // Create Blocked through Triage. Never pass through Ready or re-submit a successful POST.
+             var warnings = [created.warning].compactMap { $0 }
++            if !reviewer.isEmpty {
++                // Hermes holds the review until the first card is done. A failure never sends the first card again.
++                let name = title.pgTrim
++                var review = build
++                review["title"] = .string(String("Review: \(name)".prefix(240)))
++                review["body"] = .string("Review the finished work from “\(name)”. Say what you checked. "
++                    + "Complete this card when the work is ready, or block it with what needs to change.")
++                review["assignee"] = .string(reviewer)
++                review["priority"] = .number(Double(priority))
++                var saved = false
++                if let parent = created.task?.id {
++                    review["parents"] = .array([.string(parent)])
++                    saved = (try? await api.create(.object(review), board: started))?.task != nil
++                }
++                if !saved { warnings.append("Couldn’t confirm the review card. Check the board before adding one.") }
++            }
+             if start == "blocked", let task = created.task, task.status != start {
+                 do {
+                     let blocked = try await api.patch(task.id, ["status": .string("blocked")], board: started)
+--- a/Tests/Pages/KanbanModelTests.swift
++++ b/Tests/Pages/KanbanModelTests.swift
+@@ -301,6 +301,31 @@ struct KanbanStoreTests {
+         #expect(post.body?["triage"]?.bool == true)
+     }
+ 
++    @Test func aBuildCardAddsOneLinkedReviewAndReportsAMissingOne() async throws {
++        for reviews in [true, false] {
++            let client = PagesFakeClient { request in
++                if request.method == "POST", request.path == "/api/plugins/kanban/tasks" {
++                    if request.body?["parents"] != nil { return reviews ? ["task": ["id": "t_review", "title": "Review", "status": "todo"]] : [:] }
++                    return ["task": ["id": "t_new", "title": "Print", "status": "triage"]]
++                }
++                return Self.boardJSON([])
++            }
++            let store = KanbanStore(api: KanbanAPI(client: client), account: client.account, directory: nil)
++            let created = try await store.create(title: "Print", body: "", assignee: "ivy", priority: 1, skills: [], start: "triage",
++                                                 goalMode: false, project: "p1", hours: 2, reviewer: "otto")
++            let posts = client.log.filter { $0.method == "POST" && $0.path == "/api/plugins/kanban/tasks" }.compactMap(\.body)
++            try #require(posts.count == 2)
++            for post in posts {
++                #expect(post["project_id"]?.string == "p1")
++                #expect(post["max_runtime_seconds"]?.int == 7200)
++            }
++            #expect(posts[1]["title"]?.string == "Review: Print")
++            #expect(posts[1]["assignee"]?.string == "otto")
++            #expect(posts[1]["parents"]?.array?.first?.string == "t_new")
++            #expect((created.warning != nil) == !reviews)
++        }
++    }
++
+     @Test func newTaskSendsOnlyWhatWasGiven() async throws {
+         let client = PagesFakeClient { request in
+             if request.method == "POST", request.path == "/api/plugins/kanban/tasks" {

@@ -1,9 +1,10 @@
 import { uiText } from '../../shared/localization'
 import { windowHidden, onVisibilityChange, offVisibilityChange } from '../../windowVisibility'
 import { useEffect, useState } from 'react'
+import { buildProblem, maxHours } from '../../shared/buildCard'
 import { matchWords, type BoardCreate, type BoardEdit, type BoardInfo } from '../../shared/agent'
 import { get, useHQ } from '../../store'
-import { Row, Section, Select } from '../ui'
+import { Row, Section, Select, useResource } from '../ui'
 import { AgentSearch } from './Config'
 import { useAction } from './Workspace'
 
@@ -274,13 +275,92 @@ export function BoardManager({
   )
 }
 
+/** A build card is an ordinary card with a project, a time limit and a second card that reviews it. */
+function KanbanBuild({ task, board, profile, edit }: {
+  task: BoardCreate
+  board: string
+  profile: string
+  edit: (t: BoardCreate) => void
+}) {
+  const bots = useHQ((s) => (s.bots.length ? s.bots : s.localBots))
+  const [open, show] = useState(false)
+  // Read once when someone opens this, not on every refresh of the board.
+  const choices = useResource(
+    async () => (open ? await window.hq.call('agentBoard', { profile, board, choices: true }) : undefined),
+    [open, profile, board],
+  )
+  const { projects = [], contracts } = choices.value ?? {}
+  const problem = buildProblem(task)
+  return (
+    <details className="kanban-build" onToggle={(e) => e.currentTarget.open && show(true)}>
+      <summary>{uiText("Build options")}</summary>
+      <div className="kanban-routing">
+        {projects.length > 0 && (
+          <div>
+            {uiText("Project")}
+            <Select
+              label={uiText("Project")}
+              value={task.project || ''}
+              change={(project) => edit({ ...task, project })}
+              options={[['', uiText("Board default")], ...projects.map((p): [string, string] => [p.id, p.name])]}
+            />
+          </div>
+        )}
+        <div>
+          {uiText("Review by")}
+          <Select
+            label={uiText("Review by")}
+            value={task.reviewer || ''}
+            change={(reviewer) => edit({ ...task, reviewer })}
+            options={[
+              ['', uiText("No review card")],
+              ...bots.filter((b) => !b.members).map((b): [string, string] => [b.id, b.name + ' · @' + b.id]),
+            ]}
+          />
+        </div>
+        <label>
+          {uiText("Time limit in hours")}
+          <input
+            className="field"
+            type="number"
+            min="1"
+            max={maxHours}
+            step="1"
+            placeholder={uiText("No limit")}
+            value={task.hours == null || Number.isNaN(task.hours) ? '' : task.hours}
+            onChange={(e) => edit({ ...task, hours: e.target.value ? e.target.valueAsNumber : undefined })}
+          />
+        </label>
+        {contracts && (
+          <label>
+            {uiText("Pull request repository")}
+            <input
+              className="field"
+              placeholder="owner/name"
+              maxLength={140}
+              spellCheck={false}
+              value={task.repository ?? ''}
+              onChange={(e) => edit({ ...task, repository: e.target.value.trim() || undefined })}
+            />
+          </label>
+        )}
+      </div>
+      {problem && <p role="alert">{uiText(problem)}</p>}
+      {task.reviewer && <p>{uiText("Adds a review card that starts when this card is done.")}</p>}
+      {task.repository && !problem && <p>{uiText("The card finishes only when its pull request passes its required checks.")}</p>}
+    </details>
+  )
+}
+
 export function KanbanRouting({
   task,
   info,
+  profile,
   edit,
 }: {
   task: BoardCreate
   info: BoardInfo
+  profile: string
   edit: (t: BoardCreate) => void
 }) {
   const bots = useHQ((s) => (s.bots.length ? s.bots : s.localBots))
@@ -379,6 +459,7 @@ export function KanbanRouting({
           ))}
         </div>
       </details>
+      <KanbanBuild task={task} board={info.board} profile={profile} edit={edit} />
       {task.goalMode && <p>{uiText("Hermes can take multiple turns to reach the goal.")}</p>}
       <p>
         {task.lane === 'ready'

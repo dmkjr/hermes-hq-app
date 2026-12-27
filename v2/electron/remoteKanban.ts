@@ -1,6 +1,7 @@
 import { createHmac, randomBytes } from 'node:crypto'
 import type { AgentOps, BoardInfo, CardEstimate, TaskDetail, TaskInfo } from '../src/shared/agent'
 import type { CardProblem } from '../src/shared/kanbanCare'
+import { buildProblem, reviewBody, reviewTitle } from '../src/shared/buildCard'
 import { cardPull } from '../src/shared/factory'
 import type { ChatCard } from '../src/shared/kanbanCards'
 import { record, string } from '../src/shared/identity'
@@ -370,6 +371,13 @@ export function remoteKanban(
             body = q.create.body.trim()
           if (!title || title.length > 240 || body.length > 32000 || hasSecret(title) || hasSecret(body))
             throw Error('Choose a writable board and omit credentials.')
+          const problem = buildProblem(q.create)
+          if (problem) throw Error(problem)
+          const { project, hours, repository, reviewer } = q.create
+          // A gateway ignores a field it doesn't know. The card would then finish without its pull request.
+          if (repository) throw Error('This gateway can’t hold a card for a pull request yet.')
+          if (reviewer && !profiles.known(reviewer)) throw Error('Choose an existing Bot.')
+          const build = { ...(project && { project_id: project }), ...(hours && { max_runtime_seconds: hours * 3600 }) }
           const parents = q.create.parents ?? []
           if (!Array.isArray(parents) || parents.length > 40 || new Set(parents).size !== parents.length ||
               parents.some((id) => typeof id !== 'string' || !validTaskId(id)))
@@ -388,11 +396,25 @@ export function remoteKanban(
               goal_mode: q.create.goalMode === true,
               skills: q.create.skills?.length ? q.create.skills : undefined,
               parents,
+              ...build,
               idempotency_key: `hq-bot:${q.create.id}`,
             },
           )
           const task = record(created.task)
           const id = string(task.id)
+          if (reviewer) {
+            // Both keys repeat on a retry, so trying again adds only the card that is missing.
+            const review = validTaskId(id) && await json(
+              q.profile,
+              '/tasks',
+              'POST',
+              info.board !== 'default' ? { board: info.board } : undefined,
+              { title: reviewTitle(title), body: reviewBody(title), assignee: reviewer, priority: q.create.priority ?? 0,
+                parents: [id], ...build, idempotency_key: `hq-bot-review:${q.create.id}` },
+            ).catch(() => undefined)
+            if (!review || !validTaskId(string(record(review.task).id)))
+              throw Error('The card was saved without its review card. Try again to add the review.')
+          }
           const lane = q.create.lane ?? 'blocked'
           let status = string(task.status)
           if (lane === 'blocked' && validTaskId(id) && status === 'triage') {
@@ -410,6 +432,11 @@ export function remoteKanban(
           if (lane === 'ready' && validTaskId(id)) await nudge(q.profile, info.board)
         }
         const result = await readBoardInfo(q.profile, q.board, q.archived === true, offset)
+        if (q.choices) {
+          const found = await json(q.profile, '/projects', 'GET').catch(() => undefined)
+          result.projects = (Array.isArray(found?.projects) ? found.projects : []).slice(0, 200).map(record)
+            .map((p) => ({ id: string(p.id), name: safe(p.name, 120) })).filter((p) => p.id && p.id.length <= 128 && p.name)
+        }
         return saved ? { ...result, saved } : result
       }),
 

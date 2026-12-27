@@ -308,12 +308,20 @@
 .kanban-help dd {
   margin: 0;
 }
+.kanban-build,
 .kanban-depends {
   margin-block: var(--gap-standard);
   font-size: var(--type-control);
 }
+.kanban-build summary,
 .kanban-depends summary {
   cursor: pointer;
+}
+.kanban-build > p {
+  margin-top: var(--gap-compact);
+}
+.kanban-build > .kanban-routing {
+  margin-top: var(--gap-compact);
 }
 .kanban-depends > button {
   margin-top: var(--gap-compact);

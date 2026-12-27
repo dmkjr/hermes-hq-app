@@ -11716,5 +11716,16 @@
   "These numbers cover the cards on this page.": ["这些数字仅包含本页的卡片。", "這些數字僅包含本頁的卡片。"],
   "%@ finished earlier": ["更早完成 %@ 个", "更早完成 %@ 個"],
   "No activity for %@": ["已有 %@ 没有活动", "已有 %@ 沒有活動"],
-  "Last %@ runs failed": ["最近 %@ 次运行失败", "最近 %@ 次執行失敗"]
+  "Last %@ runs failed": ["最近 %@ 次运行失败", "最近 %@ 次執行失敗"],
+  "Build options": ["构建选项", "建置選項"],
+  "Board default": ["看板默认", "看板預設"],
+  "Review by": ["审核者", "審核者"],
+  "No review card": ["不添加审核卡片", "不加入審核卡片"],
+  "Time limit in hours": ["时间限制（小时）", "時間限制（小時）"],
+  "Pull request repository": ["拉取请求仓库", "提取要求儲存庫"],
+  "Adds a review card that starts when this card is done.": ["添加一张审核卡片，在此卡片完成后开始。", "加入一張審核卡片，在此卡片完成後開始。"],
+  "The card finishes only when its pull request passes its required checks.": ["只有拉取请求通过必需检查后，卡片才会完成。", "只有提取要求通過必要檢查後，卡片才會完成。"],
+  "Choose a time limit from 1 to 72 hours.": ["选择 1 到 72 小时的时间限制。", "選擇 1 到 72 小時的時間限制。"],
+  "Write the repository as owner/name.": ["请按 owner/name 格式填写仓库。", "請以 owner/name 格式填寫儲存庫。"],
+  "Check the project and reviewer.": ["请检查项目和审核者。", "請檢查專案和審核者。"]
 }

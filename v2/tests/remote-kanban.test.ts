@@ -214,6 +214,22 @@ test('remoteKanban manages boards, creates cards, nudges dispatch, and enforces 
   await assert.rejects(() => ops.agentBoard({ profile: 'default' }), /task changed/)
 })
 
+test('remoteKanban links a review card and never drops a pull request the gateway would ignore', async () => {
+  const { calls, ops } = makeFixture()
+  const create = { id: 'req-9', title: 'Fold guide', body: '', lane: 'triage' as const, assignee: 'jasper', reviewer: 'jasper', project: 'p1', hours: 2 }
+  const made = await ops.agentBoard({ profile: 'default', board: 'default', create })
+  const [build, review] = calls.filter((c) => c.path === '/api/plugins/kanban/tasks').map((c) => c.body as Record<string, unknown>)
+  assert.deepEqual([build.project_id, build.max_runtime_seconds, build.idempotency_key], ['p1', 7200, 'hq-bot:req-9'])
+  assert.deepEqual([review.title, review.parents, review.triage, review.idempotency_key],
+    ['Review: Fold guide', [made.saved?.id], undefined, 'hq-bot-review:req-9'])
+  const count = calls.length
+  await assert.rejects(ops.agentBoard({ profile: 'default', board: 'default', create: { ...create, id: 'req-10', repository: 'sample/print' } }),
+    /pull request/)
+  await assert.rejects(ops.agentBoard({ profile: 'default', board: 'default', create: { ...create, id: 'req-11', hours: 0 } }), /time limit/)
+  assert.ok(!calls.slice(count).some((c) => c.path === '/api/plugins/kanban/tasks'))
+  assert.deepEqual((await ops.agentBoard({ profile: 'default', board: 'default', choices: true })).projects, [])
+})
+
 test('remoteKanban supports card lifecycle, multipart upload, binary evidence, estimate, and chat cards', async () => {
   const { calls, ops } = makeFixture()
 

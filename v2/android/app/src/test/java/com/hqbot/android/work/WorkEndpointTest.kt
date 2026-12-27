@@ -336,6 +336,30 @@ class WorkEndpointTest {
         assertTrue(api.calls.all { it.profile == "default" })
     }
 
+    @Test fun aBuildCardAddsOneLinkedReviewBeforeWorkStartsAndReportsAMissingOne() = runBlocking {
+        val form = CardForm("Print", start = "ready", assignee = "ivy", reviewer = "otto", project = "p1", hours = "2")
+        var reviews = true
+        api.respond = { call ->
+            when {
+                call.path.contains("/dispatch") -> obj("ok" to true)
+                call.body!!.has("parents") -> if (reviews) obj("task" to obj("id" to "r")) else error("Offline")
+                else -> obj("task" to obj("id" to "p", "title" to "Print", "assignee" to "ivy", "status" to "ready"))
+            }
+        }
+        assertNull(board.create("paper", form).warning)
+        assertEquals(listOf("tasks", "tasks", "dispatch"), api.calls.map { it.path.substringAfter("$KANBAN/").substringBefore('?') })
+        val (build, review) = api.calls.map { it.body!! }
+        assertEquals(listOf("p1", 7200), listOf(build.str("project_id"), build.getInt("max_runtime_seconds")))
+        assertEquals(listOf("Review: Print", "otto", "p1", 7200, listOf("p")), listOf(review.title, review.str("assignee"),
+            review.str("project_id"), review.getInt("max_runtime_seconds"), review.strings("parents")))
+        reviews = false
+        api.calls.clear()
+        assertTrue(board.create("paper", form).warning.orEmpty().contains("review card"))
+        assertEquals(1, api.calls.count { it.body!!.has("parents") })
+        for (hours in listOf("0", "73", "1.5", "x")) assertNotNull(form.copy(hours = hours).validate())
+        assertFalse(CardForm("Print").createBody().let { it.has("project_id") || it.has("max_runtime_seconds") })
+    }
+
     @Test fun boardIdsMatchTheSharedCatalogAndNeverReplaceTheDefault() {
         assertEquals("cafe-ink", NewBoard.suggestion("  Café & Ink!  "))
         assertEquals("board-4-prints", NewBoard.suggestion("4 prints"))

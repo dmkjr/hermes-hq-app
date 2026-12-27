@@ -296,6 +296,7 @@ private fun CardEditor(state: BoardView, board: BoardSnapshot, initial: CardForm
     var draft by remember { mutableStateOf(initial) }
     var base by remember { mutableStateOf(original) }
     var conflict by remember { mutableStateOf<JSONObject?>(null) }
+    val projects by produceState(emptyList<Pair<String, String>>()) { if (original == null) value = state.repo.projects() }
     val before = base?.let { CardForm.read(it) } ?: initial
     val error = draft.validate()
     val changes = if (error == null) draft.editBody().delta(before.editBody()) else obj()
@@ -369,6 +370,17 @@ private fun CardEditor(state: BoardView, board: BoardSnapshot, initial: CardForm
                 Field("Skills, separated by commas", draft.skills, { draft = draft.copy(skills = it) })
                 ToggleRow("Goal mode", draft.goalMode) { draft = draft.copy(goalMode = it) }
             }
+        }
+        if (creating) WorkGroup {
+            Text("Build options", style = MaterialTheme.typography.titleSmall)
+            if (projects.isNotEmpty()) Choice("Project", draft.project, listOf("" to "Board default") + projects) {
+                draft = draft.copy(project = it)
+            }
+            Choice("Review by", draft.reviewer, listOf("" to "No review card") + board.people.map { it to it }) {
+                draft = draft.copy(reviewer = it)
+            }
+            if (draft.reviewer.isNotEmpty()) Hint("Adds a review card that starts when this card is done.")
+            Field("Time limit in hours", draft.hours, { draft = draft.copy(hours = it) }, keyboard = KeyboardType.Number)
         }
         if (error != null && draft != initial) Text(error, color = MaterialTheme.colorScheme.error)
     }

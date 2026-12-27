@@ -481,6 +481,8 @@ def assemble(src, mobile, *, profile=False):
         # Kanban's Factory view: the same cards by where they stand in the work.
         run('git', 'apply', '--directory=' + str(src.relative_to(BASE)), BASE / 'native/phone-kanban-factory.patch', cwd=BASE)
         shutil.copy2(BASE / 'native/KanbanFactory.swift', src / 'HermesKit/Pages/KanbanFactory.swift')
+        # New cards can name a project, a time limit and a Bot to review them.
+        run('git', 'apply', '--directory=' + str(src.relative_to(BASE)), BASE / 'native/phone-kanban-build-cards.patch', cwd=BASE)
     shutil.copy2(BASE / 'native/Localization.swift', src / 'App/Kit/HQCopy.swift')
     if not mobile:
         # The pinned iOS app declares an arm64-only capability. Catalyst also
