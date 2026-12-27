@@ -2,7 +2,7 @@ import { createHmac, randomBytes } from 'node:crypto'
 import type { AgentOps, BoardInfo, CardEstimate, TaskDetail, TaskInfo } from '../src/shared/agent'
 import type { CardProblem } from '../src/shared/kanbanCare'
 import { buildProblem, reviewBody, reviewTitle } from '../src/shared/buildCard'
-import { cardPull } from '../src/shared/factory'
+import { cardPull, modelLimited } from '../src/shared/factory'
 import type { ChatCard } from '../src/shared/kanbanCards'
 import { record, string } from '../src/shared/identity'
 import { maskSecrets } from '../src/shared/maskSecrets'
@@ -56,12 +56,13 @@ export function cardProblems(value: unknown): CardProblem[] {
 }
 
 /** How far along a card is. Older gateways leave some of it out. */
-function progress(task: Row): Pick<TaskInfo, 'createdAt' | 'completedAt' | 'failures' | 'heartbeatAt' | 'pull'> {
+function progress(task: Row): Pick<TaskInfo, 'createdAt' | 'completedAt' | 'failures' | 'limited' | 'heartbeatAt' | 'pull'> {
   const pull = cardPull(task.completion_contract)
   return {
     ...(num(task.created_at) > 0 && { createdAt: num(task.created_at) }),
     ...(num(task.completed_at) > 0 && { completedAt: num(task.completed_at) }),
     ...(num(task.consecutive_failures) > 0 && { failures: Math.trunc(num(task.consecutive_failures)) }),
+    ...(modelLimited(task.status, task.last_failure_error) && { limited: true }),
     ...(num(task.last_heartbeat_at) > 0 && { heartbeatAt: num(task.last_heartbeat_at) }),
     ...(pull && { pull }),
   }

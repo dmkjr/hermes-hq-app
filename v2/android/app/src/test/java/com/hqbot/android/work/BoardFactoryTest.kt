@@ -48,6 +48,9 @@ class BoardFactoryTest {
         assertEquals(listOf("Running 1 hr"), said("running", "started_at" to ago(3600), "last_heartbeat_at" to ago(60)))
         assertEquals(listOf("Running 1 hr", "No activity for 20 min", "Last 2 runs failed"),
             said("running", "started_at" to ago(3600), "last_heartbeat_at" to ago(1200), "consecutive_failures" to 2))
+        val limit = "last_failure_error" to "pid 7 exited rate-limited (quota wall) — requeued without counting a failure"
+        assertEquals(listOf("Model credits or limit reached"), said("ready", limit))
+        assertEquals(listOf("Running"), said("running", limit))
         assertEquals(listOf("Pull request #42"), said("review", pull))
         assertEquals(listOf("Pull request #42 · Checks passed"), said("done", pull, "last_heartbeat_at" to ago(day)))
         for (other in listOf("local-only", "sample/print", "https://example.com/sample/print/pull/42",

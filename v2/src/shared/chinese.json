@@ -11716,6 +11716,7 @@
   "These numbers cover the cards on this page.": ["这些数字仅包含本页的卡片。", "這些數字僅包含本頁的卡片。"],
   "%@ finished earlier": ["更早完成 %@ 个", "更早完成 %@ 個"],
   "No activity for %@": ["已有 %@ 没有活动", "已有 %@ 沒有活動"],
+  "Model credits or limit reached": ["模型额度已用完或已达上限", "模型額度已用完或已達上限"],
   "Last %@ runs failed": ["最近 %@ 次运行失败", "最近 %@ 次執行失敗"],
   "Build options": ["构建选项", "建置選項"],
   "Board default": ["看板默认", "看板預設"],

@@ -77,7 +77,7 @@ Use **Search settings** or press **⌘ K** to open a control by name. In Setting
 
 | Destination | What you can do |
 | --- | --- |
-| Kanban | Browse boards and create boards and tasks. Edit, assign, comment, block, unblock, complete and archive eligible tasks. View results and run history. **Factory** shows the same cards as Find, Build, Check and Ship, puts the ones that need you first and flags quiet workers and repeated failures. A new task starts blocked. Unblocking it can allow a worker to start. Boards may be shared across profiles. |
+| Kanban | Browse boards and create boards and tasks. Edit, assign, comment, block, unblock, complete and archive eligible tasks. View results and run history. **Factory** shows the same cards as Find, Build, Check and Ship, puts the ones that need you first and flags quiet workers, repeated failures and cards held up by model credits or limits. A new task starts blocked. Unblocking it can allow a worker to start. Boards may be shared across profiles. |
 | Jobs | Create, pause, resume or remove scheduled jobs. Advanced schedule commands live in **Hermes Console**. |
 | Files | Find shared files in loaded chats, browse a local folder or inspect Git changes. |
 | More → Tasks | Organize shared to-do lists, due dates, Bot assignments and goals. |

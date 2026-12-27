@@ -24,6 +24,7 @@ test('Factory shows the same cards by stage, says who needs you and changes noth
       card('idea', 'Collect cover ideas', 'triage'),
       card('fold', 'Fold the sample', 'blocked', { blockKind: 'dependency' }),
       card('press', 'Set up the press sheet', 'running', { startedAt: at - 3700, heartbeatAt: at - 1300 }),
+      card('ink', 'Order the ink', 'ready', { limited: true }),
       card('proof', 'Check the proof', 'review', {
         failures: 2, pull: { url: 'https://github.com/sample/print/pull/42', number: 42 },
       }),
@@ -68,6 +69,7 @@ test('Factory shows the same cards by stage, says who needs you and changes noth
   await expect(stage('find').locator('.kanban-card')).toHaveText([/Collect cover ideas/, /Fold the sample.*Waiting on another task/])
   await expect(stage('build')).toContainText('Running 1 hr')
   await expect(stage('build')).toContainText('No activity for 21 min')
+  await expect(stage('build')).toContainText('Model credits or limit reached')
   await expect(stage('check')).toContainText('Last 2 runs failed')
   await expect(stage('check')).toContainText('Pull request #42')
   await expect(stage('check')).not.toContainText('Checks passed')
@@ -96,7 +98,7 @@ test('Factory shows the same cards by stage, says who needs you and changes noth
   await expect(view.locator('.kanban-card')).toHaveCount(1)
   await who.selectOption('')
   await control.evaluate((s) => {
-    s.tasks = s.tasks.map((t) => (t.id === 'press' ? { ...t, status: 'review' } : t))
+    s.tasks = s.tasks.filter((t) => t.id !== 'ink').map((t) => (t.id === 'press' ? { ...t, status: 'review' } : t))
     s.notify()
   })
   await expect(stage('check').locator('.kanban-card')).toHaveCount(2)

@@ -717,6 +717,10 @@ def card_progress(row):
         value = card_field(row, key)
         if type(value) in (int, float) and value > 0:
             facts[name] = value
+    error = card_field(row, "last_failure_error")
+    # Hermes retries such a card by itself, without counting a failure, and says why only here.
+    if card_field(row, "status") == "ready" and isinstance(error, str) and "exited rate-limited" in error:
+        facts["limited"] = True
     contract = card_field(row, "completion_contract")
     pull = isinstance(contract, str) and re.fullmatch(
         r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/([1-9][0-9]{0,9})", contract)
