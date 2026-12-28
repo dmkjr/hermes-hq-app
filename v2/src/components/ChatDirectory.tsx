@@ -77,6 +77,7 @@ import {
   projectBotChoice,
   useDirectory,
   useProfileActivity,
+  useProjectPreview,
   useProfileResults,
   useProjectStatus,
 } from './sessionDirectory'
@@ -981,6 +982,7 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
  const finder=useMemo(()=>projectFinder(saved,membership),[saved,membership])
  const findProject=useRef(finder)
  findProject.current=finder
+ const {publish,rows:previewRows}=useProjectPreview(signature,key,holderKey)
  const loadProjectChats=useCallback(async (profile:string,signal:AbortSignal,force:boolean)=>{
    const listed: SessionRow[] = []
    const tree: ReturnType<typeof treeChats> = []
@@ -993,7 +995,13 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
      } catch {
        return {chats:[] as ReturnType<typeof treeChats>,more:false,failed:true}
      }
-   }))
+   })).then(results=>{
+     if(!signal.aborted&&!home&&results.some(r=>r.chats.length)){
+       const rows=projectConversations(profile,key,projectRootsList,[],results.flatMap(r=>r.chats),sessionListMarks(profile),projectFolders)
+       publish(profile,rows,signal)
+     }
+     return results
+   })
    const storedTask=absoluteFolder(key)||home
      ? (async()=>{
          const rows:SessionRow[]=[]
@@ -1060,14 +1068,14 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
      {rows:archive.rows,member:id=>projectFolders.has(known?.[JSON.stringify([profile,id])]??'')},profileHolders.map(h=>h.item.id))
    const rows=claw?members:await projectDetailUnreads(profile,members,signal)
    return {rows,more:hasMore||archive.more,partial,donePartial:archive.failed,owner:key,limit,marks}
- },[group,key,home,limit,owner,projectRootsList,projectFolders,claw])
+ },[group,key,home,limit,owner,projectRootsList,projectFolders,claw,publish])
  const chats=useProfileResults(
    chatProfiles,
    loadProjectChats,
    [signature,key],
    [holderKey,limit,version,home&&saved.map(project=>project.key).join('|')],
    visible&&!!selected&&!!group,
-   {id:'project.chats:'+key+':'+limit,domain:'sessions',ttlMs:SESSIONS_TTL_MS,dirty:activity},
+   {id:'project.chats:'+key+':'+limit,deferActivity:true,domain:'sessions',ttlMs:SESSIONS_TTL_MS,dirty:activity},
  )
  const holders=useMemo(()=>new Set(group?.map(r=>r.profile)),[group])
  const choice=projectBotChoice(defaultBot,holders,selected?.profile??'ask')
@@ -1101,8 +1109,12 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
  const onMerge=string(record(p.projectAutoDone)[key]).split('+').includes('merged')
  const coding=!!key&&!claw&&!home&&isCoding(p,key)
  const pulls=usePullMarks(owner,coding)
- const rowsByProfile=useMemo(()=>new Map(Array.from(chats.value?.results??[],([profile,page])=>
-   [profile,page.owner===key?page.rows.filter(r=>!pendingSet.has(pairKey(profile,r.id))):[]])),[chats.value,key,pendingSet])
+ const rowsByProfile=useMemo(()=>{
+   const rows=new Map(chats.pending?previewRows:undefined)
+   for(const [profile,page] of chats.value?.results??[])if(page.owner===key)rows.set(profile,page.rows)
+   for(const [profile,list] of rows)rows.set(profile,list.filter(r=>!pendingSet.has(pairKey(profile,r.id))))
+   return rows
+ },[chats.value,chats.pending,previewRows,key,pendingSet])
  const mergedProfiles=useMemo(()=>[...rowsByProfile.keys()],[rowsByProfile])
  const mergedRowsKey=useMemo(
    ()=>JSON.stringify([...rowsByProfile].map(([id,rows])=>[id,rows.filter(ordinaryChat).map(r=>r.id)])),
@@ -1322,7 +1334,7 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
  const tried=useRef(new Set<string>())
  useEffect(()=>{
    if(!done||readOnly||moving.current)return
-   const seen=entries.filter(e=>e.id in done)
+   const seen=entries.filter(e=>chats.value?.results.has(e.profile)&&e.id in done)
    const settled=seen.filter(e=>!done[e.id]||e.row.archived).map(e=>e.id)
    if(settled.length)return pref({projectDone:withoutSavedDone(done,settled)})
    const next=seen.find(e=>!e.waiting&&!e.busy&&!e.unread&&!tried.current.has(e.id)&&
@@ -1332,7 +1344,7 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
    tried.current.add(next.id)
    // The open chat, or one with a draft, keeps its note and is tried again on the next visit.
    void markDone(next.profile,next.row,true).catch(()=>{}).finally(()=>{moving.current=false;again(n=>n+1)})
- },[entries,done,readOnly,round])
+ },[entries,done,readOnly,round,chats.value])
  const pages=Array.from(chats.value?.results.values()??[])
  const partial=!!chats.value?.failures.length||pages.some(r=>r.partial)
  const canLoad=limit<500&&pages.some(r=>r.more)

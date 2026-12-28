@@ -1109,3 +1109,60 @@ test('M-66, M-46, M-65, M-68: real BrowserPane, Composer & useChatMenu handlers 
   menuApi = useChatMenu()
   assert.equal(menuApi.view, undefined)
 })
+
+test('project activity lets slow reads publish and batches each changed bot once', async () => {
+  hookHost.cleanupAll()
+  const gate = deferred<string[]>()
+  const requested: string[] = []
+  const request = (profile: string, signal: AbortSignal) => {
+    requested.push(profile)
+    return gate.promise.then(rows => { signal.throwIfAborted(); return rows })
+  }
+  const render = (revision: number, changed: string[]) => {
+    hookHost.reset()
+    const page = useProfileResults(['otto', 'herald', 'ivy'], request, ['slow-project'], [0], true, {
+      id: 'slow-project', domain: 'sessions', deferActivity: true,
+      dirty: {revision, profiles: new Set(changed)},
+    })
+    hookHost.flush()
+    return page
+  }
+  try {
+    render(0, [])
+    render(1, ['otto'])
+    render(2, ['herald'])
+    render(3, ['herald'])
+    assert.deepEqual(requested, ['otto', 'herald', 'ivy'])
+    gate.resolve(['chat'])
+    await new Promise(r => setImmediate(r))
+    assert.deepEqual(render(3, ['herald']).value?.results.get('otto'), ['chat'])
+    render(3, ['herald'])
+    assert.deepEqual(requested, ['otto', 'herald', 'ivy', 'otto', 'herald'])
+  } finally {
+    hookHost.cleanupAll()
+  }
+})
+
+test('project rows appear before history and cannot follow a project switch or cancelled read', async () => {
+  const { useProjectPreview } = await import('../src/components/sessionDirectory')
+  hookHost.cleanupAll()
+  const render = (key: string) => {
+    hookHost.reset()
+    const preview = useProjectPreview('directory', key, 'holders')
+    hookHost.flush()
+    return preview
+  }
+  try {
+    const first = render('one')
+    const controller = new AbortController()
+    first.publish('otto', [{id:'chat'}], controller.signal)
+    assert.equal(render('one').rows?.get('otto')?.[0].id, 'chat')
+    controller.abort()
+    first.publish('otto', [{id:'late'}], controller.signal)
+    assert.equal(render('one').rows?.get('otto')?.[0].id, 'chat')
+    assert.equal(render('two').rows, undefined)
+    assert.equal(render('one').rows, undefined)
+  } finally {
+    hookHost.cleanupAll()
+  }
+})
