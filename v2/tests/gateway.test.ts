@@ -1756,6 +1756,48 @@ test('Unread sessions check older pages, keep manual marks and preserve uncertai
     assert.equal(result.next_cursor, 'next')
     assert.deepEqual(clients.map(c => c.profile), ['other'])
     assert.equal(clients[0].calls.length, 7)
+
+    // Repeat call with unchanged stamps reuses cached verification (only offline/reset retry).
+    const beforeRepeat = clients[0].calls.length
+    const repeat = await service.visibleSessions('other', {
+      sessions: sessions.filter(s => s.id === 'quiet' || s.id === 'report'),
+      scope: 'stored',
+    })
+    assert.deepEqual(repeat.sessions.map(s => s.id), ['report'])
+    assert.equal(clients[0].calls.length, beforeRepeat)
+
+    // A changed message_count invalidates the cached stamp and re-verifies.
+    await service.visibleSessions('other', {
+      sessions: [{ ...sessions[0], message_count: 5 }],
+      scope: 'stored',
+    })
+    assert.ok(clients[0].calls.length > beforeRepeat)
+  } finally {
+    service.close()
+  }
+})
+
+test('visibleSessions bounds deep transcript pagination instead of scanning 100 pages', async () => {
+  let pageCount = 0
+  const { service } = fixture((method) => {
+    assert.equal(method, 'session.transcript')
+    pageCount++
+    return {
+      next_cursor: 'page-' + pageCount,
+      rows: [{ role: 'assistant', row_id: pageCount, timestamp: 1000, text: 'Update ' + pageCount }],
+    }
+  })
+  try {
+    const sessions = [{
+      id: 'deep', session_id: 'deep', source: 'gui', started_at: 10, message_count: 5000,
+      title: 'Deep', running: false, unread: true, last_read_at: 20,
+    }]
+    const result = await service.visibleSessions('other', {
+      sessions,
+      scope: 'stored',
+    })
+    assert.deepEqual(result.sessions.map(s => s.id), ['deep'])
+    assert.ok(pageCount <= 9, `expected bounded transcript scan, got ${pageCount} pages`)
   } finally {
     service.close()
   }

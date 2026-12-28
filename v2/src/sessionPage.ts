@@ -73,7 +73,7 @@ export async function addProjectUnreads(profile: string, rows: Map<string, Sessi
     cursor = page.next_cursor || undefined
     if (!cursor || seen.has(cursor)) return
     seen.add(cursor)
-  } while (seen.size < 10)
+  } while (seen.size < 3)
 }
 
 // The project tree and picker can both omit read state. Only decorate

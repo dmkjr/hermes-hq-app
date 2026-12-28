@@ -2203,7 +2203,7 @@ async function previews(bots: Bot[], version: number) {
     .sort((a, b) => Number(b.id === active) - Number(a.id === active))
   const initialSeen: Record<string, number> = {}
   await Promise.all(
-    [0, 1, 2].map(async () => {
+    [0, 1].map(async () => {
       while (pool.length && version === rosterVersion) {
         await hydrate(pool.shift()!, version, initialSeen)
       }
@@ -5794,14 +5794,19 @@ export function receive(ev: DesktopEvent) {
     }
     previewEpochs.set(ev.profile, (previewEpochs.get(ev.profile) ?? 0) + 1)
     verifiedPreviews.delete(ev.profile)
+    if (windowHidden()) return
     changedProfiles.add(ev.profile)
     if (!refreshTimer)
       refreshTimer = window.setTimeout(() => {
         refreshTimer = 0
+        if (windowHidden()) {
+          changedProfiles.clear()
+          return
+        }
         const profiles = [...changedProfiles]
         changedProfiles.clear()
         void refreshPreviews(profiles)
-      }, 850)
+      }, 2500)
     return
   }
   if (ev.kind === 'connection') {

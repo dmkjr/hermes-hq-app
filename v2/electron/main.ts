@@ -350,6 +350,10 @@ if (linuxKeyring) {
   app.commandLine.appendSwitch('password-store', linuxKeyring)
 }
 if (linux) app.setDesktopName('com.hqbot.linux')
+// Bound Chromium & V8 memory/process footprint so background sessions cannot starve the host.
+if (!app.commandLine.hasSwitch('js-flags')) app.commandLine.appendSwitch('js-flags', '--max-old-space-size=768')
+if (!app.commandLine.hasSwitch('disk-cache-size')) app.commandLine.appendSwitch('disk-cache-size', String(100 * 1024 * 1024))
+if (!app.commandLine.hasSwitch('renderer-process-limit')) app.commandLine.appendSwitch('renderer-process-limit', '4')
 protocol.registerSchemesAsPrivileged([{scheme:'hq-plugin',privileges:{standard:true,secure:true,supportFetchAPI:true,corsEnabled:true}},{scheme:'hq-media',privileges:{standard:true,secure:true,stream:true,corsEnabled:true}}])
 installSystemCACertificates()
 

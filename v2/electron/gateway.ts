@@ -502,6 +502,7 @@ export class Hermes {
     return { ...q, expiresAt: this.deadline(profile, sid, p.prompt_id, record(p)) }
   }
   private creating = new Map<string, Promise<string>>()
+  private visibleUnreadCache = new Map<string, { stamp: string; quiet: boolean }>()
   private previewCache = new Map<
     string,
     {
@@ -612,6 +613,8 @@ export class Hermes {
     for (const key of this.promptDeadlines.keys())
       if (JSON.parse(key)[0] === profile) this.promptDeadlines.delete(key)
     this.previewCache.delete(profile)
+    for (const key of this.visibleUnreadCache.keys())
+      if (key.startsWith(profile + '\0')) this.visibleUnreadCache.delete(key)
     this.projectRoots.delete(profile)
     this.profiles.rows.delete(profile)
     this.profiles.local.delete(profile)
@@ -653,6 +656,7 @@ export class Hermes {
     this.promptDeadlines.clear()
     this.creating.clear()
     this.previewCache.clear()
+    this.visibleUnreadCache.clear()
   }
   wakeReads() {
     for (const client of this.clients.values()) reachability(client).wake()
@@ -1907,17 +1911,43 @@ export class Hermes {
   async visibleSessions(profile: string, list: W.CanonicalListResult, unreadOnly = true) {
     const queue = list.sessions.filter((row) => record(row).unread && millis(record(row).last_read_at) > 0)
     const quiet = new Set<string>()
+    const pending: { row: W.CanonicalSessionListRow; sid: string; since: number; cacheKey: string; stamp: string }[] = []
+    for (const row of queue) {
+      const since = millis(record(row).last_read_at)
+      const sid = storedId(row)
+      if (!sid) continue
+      const cacheKey = profile + '\0' + sid
+      const stamp = JSON.stringify([row.message_count ?? null, millis(row.last_active_at), since, !!row.running])
+      const cached = this.visibleUnreadCache.get(cacheKey)
+      if (cached && cached.stamp === stamp) {
+        // Refresh LRU order.
+        this.visibleUnreadCache.delete(cacheKey)
+        this.visibleUnreadCache.set(cacheKey, cached)
+        if (cached.quiet) quiet.add(sid)
+        continue
+      }
+      pending.push({ row, sid, since, cacheKey, stamp })
+    }
+    const maxPages = 8
+    const remember = (cacheKey: string, stamp: string, isQuiet: boolean) => {
+      this.visibleUnreadCache.delete(cacheKey)
+      this.visibleUnreadCache.set(cacheKey, { stamp, quiet: isQuiet })
+      while (this.visibleUnreadCache.size > 500) {
+        const oldest = this.visibleUnreadCache.keys().next().value
+        if (oldest === undefined) break
+        this.visibleUnreadCache.delete(oldest)
+      }
+    }
     await Promise.all(
-      Array.from({ length: 3 }, async () => {
-        while (queue.length) {
-          const row = queue.shift()!
-          const since = millis(record(row).last_read_at)
-          const sid = storedId(row)
-          if (!sid) continue
+      Array.from({ length: Math.min(2, pending.length) }, async () => {
+        while (pending.length) {
+          const { sid, since, cacheKey, stamp } = pending.shift()!
           try {
             let cursor: string | undefined
             const history: W.StoredTranscriptRow[] = []
             const seen = new Set<string>()
+            let verified = false
+            let isQuiet = false
             for (;;) {
               const { source: page } = await this.storedPage(profile, sid, 200, cursor)
               if (page.reset || !page.rows.length) break
@@ -1931,13 +1961,21 @@ export class Hermes {
                 )
               ) {
                 const at = unreadTime(toMessages(history), false)
-                if (at !== undefined && at <= since) quiet.add(sid)
+                verified = true
+                if (at !== undefined && at <= since) {
+                  isQuiet = true
+                  quiet.add(sid)
+                }
                 break
               }
-              // Preserve the dot if pagination stalls or history keeps growing.
-              if (seen.has(cursor) || seen.size >= 100) break
+              // Preserve the dot if pagination stalls or history is very deep.
+              if (seen.has(cursor) || seen.size >= maxPages) {
+                verified = true
+                break
+              }
               seen.add(cursor)
             }
+            if (verified) remember(cacheKey, stamp, isQuiet)
           } catch {
             /* Keep the server dot when history cannot be verified. */
           }
@@ -2201,7 +2239,13 @@ export class Hermes {
         const opening = recent.length
           ? { rows: recent, version: historyVersion, until: Date.now() + 60_000 }
           : undefined
+        this.previewCache.delete(profile)
         this.previewCache.set(profile, { stamp, preview, opening })
+        while (this.previewCache.size > 200) {
+          const oldest = this.previewCache.keys().next().value
+          if (oldest === undefined) break
+          this.previewCache.delete(oldest)
+        }
       }
       return preview
     })

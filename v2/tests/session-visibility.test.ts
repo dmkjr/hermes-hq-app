@@ -93,6 +93,22 @@ test('project unread index keeps picker metadata and includes older chats once',
   }
 })
 
+test('project unread index bounds pagination to avoid scanning thousands of sessions', async () => {
+  const { addProjectUnreads } = await import('../src/sessionPage')
+  const root = globalThis as unknown as { window?: unknown }
+  const old = root.window
+  let page = 0
+  root.window = { hq: { call: async () => ({ sessions: [], next_cursor: 'c' + (++page) }) } }
+  try {
+    const rows = new Map<string, import('../src/sessionActions').SessionRow>()
+    await addProjectUnreads('jasper', rows, new AbortController().signal)
+    assert.equal(page, 3)
+  } finally {
+    if (old === undefined) delete root.window
+    else root.window = old
+  }
+})
+
 test('project membership uses profile and project identity when the gateway omits paths',async()=>{
  const {projectAlertKey,projectInRecent,projectEmoji}=await import('../src/shared/projectChats')
  const prefs={projectRoots:{'id:bot/p':'/studio'},projectMembership:{'["bot","s"]':'id:bot/q'}}
