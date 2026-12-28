@@ -1166,3 +1166,54 @@ test('project rows appear before history and cannot follow a project switch or c
     hookHost.cleanupAll()
   }
 })
+
+test('returning to a hidden project refreshes every changed bot and the interrupted read', async () => {
+  hookHost.cleanupAll()
+  deferRaf = true
+  const slow = deferred<string[]>()
+  const requested: string[] = []
+  const request = async (profile: string, signal: AbortSignal) => {
+    requested.push(profile)
+    if (profile === 'ivy' && requested.length === 3) {
+      await slow.promise
+      signal.throwIfAborted()
+    }
+    return [profile + requested.length]
+  }
+  const render = (revision: number, changed: string[], enabled = true) => {
+    hookHost.reset()
+    const page = useProfileResults(['otto', 'herald', 'ivy', 'wren'], request, ['hidden-project'], [0], enabled, {
+      id: 'hidden-project', domain: 'sessions', deferActivity: true,
+      dirty: { revision, profiles: new Set(changed) },
+    })
+    hookHost.flush()
+    return page
+  }
+  try {
+    render(0, [])
+    await new Promise(r => setImmediate(r))
+    for (const flush of rafQueue.values()) flush()
+    rafQueue.clear()
+    const first = render(1, ['otto'])
+    assert.deepEqual(first.value?.results.get('otto'), ['otto1'])
+    render(2, ['herald'])
+    render(2, ['herald'], false)
+    render(3, ['herald'], false)
+    render(3, ['herald'], false)
+    assert.equal(requested.length, 4)
+    render(3, ['herald'])
+    assert.deepEqual(requested.slice(4), ['otto', 'herald', 'ivy'])
+    slow.resolve([])
+    await new Promise(r => setImmediate(r))
+    const returned = render(3, ['herald'])
+    assert.deepEqual(returned.value?.results.get('otto'), ['otto5'])
+    assert.deepEqual(returned.value?.results.get('ivy'), ['ivy7'])
+    assert.deepEqual(returned.value?.results.get('wren'), ['wren4'])
+    assert.equal(returned.pending, false)
+  } finally {
+    slow.resolve([])
+    deferRaf = false
+    rafQueue.clear()
+    hookHost.cleanupAll()
+  }
+})

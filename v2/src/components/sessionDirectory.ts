@@ -295,14 +295,19 @@ export function useProfileResults<T>(
   // Scope changes and explicit reloads still supersede the read immediately.
   useLayoutEffect(() => {
     if (!cacheOptions?.deferActivity) return
-    if (batch.owner !== owner || !enabled) {
+    if (batch.owner !== owner) {
       queued.clear()
-      if (batch.owner !== owner || batch.activity?.revision !== activity?.revision) setBatch({ owner, activity })
+      setBatch({ owner, activity })
       return
     }
     if (!activity || activity.revision === dirtyRev) return
     for (const id of activity.profiles) queued.add(id)
-    if (page?.generation !== generation || !page.done) return
+    // Hiding aborts the read, so it cannot publish a final page. Carry all
+    // changes into the next visible pass, including earlier hidden revisions.
+    if (enabled && (page?.generation !== generation || !page.done)) return
+    if (batch.activity && batch.activity.revision !== lastState.current.dirtyRev) {
+      for (const id of batch.activity.profiles) queued.add(id)
+    }
     setBatch({ owner, activity: { revision: activity.revision, profiles: new Set(queued) } })
     queued.clear()
   }, [owner, enabled, generation, page, activity?.revision, cacheOptions?.deferActivity])
