@@ -202,7 +202,7 @@ export function watchJobs(profiles: readonly string[]) {
     if (stopped) return
     clearTimeout(timer)
     if (all || waiting.size) {
-      timer = setTimeout(read, 2000)
+      timer = setTimeout(read, lastAll === 0 ? 5000 : 2000)
       return
     }
     const now = Date.now(),

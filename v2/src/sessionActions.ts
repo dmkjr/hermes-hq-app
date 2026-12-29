@@ -144,7 +144,7 @@ export async function reconcileSideReads(profile: string, scope: string, page: {
     gatewayScope(get().host, get().gatewayTabs?.id) === scope
   const seen = new Set<string>()
   let cursor: string | undefined
-  while (pending.size && valid() && seen.size < 10) {
+  while (pending.size && valid() && seen.size < 2) {
     const index = await window.hq.call('sessions', {profile, scope: 'unread', cursor}).catch(() => undefined)
     if (!index) break
     for (const row of index.sessions) {

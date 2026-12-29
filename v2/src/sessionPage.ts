@@ -47,7 +47,7 @@ export async function sessionPage(request: Ops['sessions'][0], includeRuns = fal
     signal?.throwIfAborted()
     const next = page.next_cursor
     if (next && visited.has(next)) throw Error('The session list changed. Refresh to try again.')
-    if (includeRuns || !next || visited.size >= 10 || page.sessions.some(ordinaryChat))
+    if (includeRuns || !next || visited.size >= 3 || page.sessions.some(ordinaryChat))
       return skipped.length ? { ...page, sessions: [...page.sessions, ...skipped] } : page
     skipped.push(...page.sessions)
     cursor = next

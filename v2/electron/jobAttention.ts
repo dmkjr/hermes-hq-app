@@ -46,7 +46,8 @@ export async function hermesJobs(
       }
     }
   }
-  await Promise.all(Array.from({ length: 4 }, work))
+  // Keep job polls serialized so they never flood the primary WebSocket lane ahead of chat/session reads.
+  await work()
   return results
 }
 

@@ -113,7 +113,7 @@ export function useWaitingReads(active: boolean, scope: string) {
     }
     onVisibilityChange(visible)
     ask = visible
-    void read()
+    timer = setTimeout(read, 2500)
     return () => {
       stopped = true
       if (ask === visible) ask = undefined

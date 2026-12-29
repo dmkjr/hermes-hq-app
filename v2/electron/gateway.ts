@@ -105,15 +105,17 @@ function previewStamp(row: W.CanonicalSessionListRow) {
   ])
 }
 const CACHED_RPC_TTL: Partial<Record<RpcName, { domain: string; ttl: number }>> = {
-  'projects.list': { domain: 'projects', ttl: 0 },
-  'projects.tree': { domain: 'projects', ttl: 0 },
-  'projects.project_sessions': { domain: 'projects', ttl: 0 },
+  'projects.list': { domain: 'projects', ttl: 5000 },
+  'projects.tree': { domain: 'projects', ttl: 5000 },
+  'projects.project_sessions': { domain: 'projects', ttl: 3000 },
   'profiles.describe': { domain: 'profiles', ttl: 10000 },
-  'profiles.get_asset': { domain: 'profiles', ttl: 30000 },
+  'profiles.get_asset': { domain: 'profiles', ttl: 300000 },
   // Join concurrent reads, but never reuse a receipt after another device may have read it.
   'inbox.list': { domain: 'sessions', ttl: 0 },
   'commands.catalog': { domain: 'misc', ttl: 15000 },
   'model.options': { domain: 'misc', ttl: 0 },
+  'usage.bars': { domain: 'misc', ttl: 30000 },
+  'provider.auth.status': { domain: 'misc', ttl: 15000 },
 }
 const PROJECT_WRITES = new Set<RpcName>([
   'projects.create',
@@ -1754,7 +1756,7 @@ export class Hermes {
     fresh = true,
   ): Promise<W.CanonicalSessionListRow | undefined> {
     if (!fresh && !linked) {
-      return this.readCache.get('sessions', profile, 'registry', 0, () => this.registry(profile, false, true))
+      return this.readCache.get('sessions', profile, 'registry', 5000, () => this.registry(profile, false, true))
     }
     const client = this.client(profile)
     const current = this.currentConnection(profile, client)
@@ -2056,7 +2058,7 @@ export class Hermes {
       'sessions',
       profile,
       JSON.stringify([target, query ?? '', target === 'stored' ? (cursor ?? '') : '']),
-      0,
+      3000,
       load,
     )
   }
@@ -2178,7 +2180,7 @@ export class Hermes {
     }
   }
   preview(profile: string): Promise<Partial<Bot>> {
-    return this.readCache.get('sessions', profile, 'preview', 0, async () => {
+    return this.readCache.get('sessions', profile, 'preview', 4000, async () => {
       const version = this.previewVersion.get(profile) ?? 0
       const row = await this.registry(profile, false, false),
         sid = storedId(row)
