@@ -65,7 +65,7 @@ import type {Bot, HostInfo} from '../shared/types'
 import {get,hasUnread,newChatFor,openSessionDraft,openAgent,pref,selectBot,set,startDraft,toast,toggle,useHQ} from '../store'
 import {hasSessionDraft,sessionListMarks,changeSession,currentNavigationGeneration,nextNavigationGeneration,type SessionRow} from '../sessionActions'
 import {useSessionChanges} from '../sessionChanges'
-import {gatewayScope,pairKey,shallowEqualRecords} from '../sessionReads'
+import {gatewayScope,pairKey,readCached,shallowEqualRecords} from '../sessionReads'
 import { SavedCopy, savedSince } from './SavedCopy'
 import {anchor,keyboardContext,Button,Feedback,highlightMatch,Row,Section,Select} from './ui'
 import {Face,faceSize} from './Face'
@@ -1023,6 +1023,15 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
  const finder=useMemo(()=>projectFinder(saved,membership),[saved,membership])
  const findProject=useRef(finder)
  findProject.current=finder
+ const [fastRows,setFastRows]=useState<{owner:string;rows:Map<string,ReturnType<typeof projectConversations>>}>()
+ const publishFast=useCallback((profile:string,rows:ReturnType<typeof projectConversations>,signal:AbortSignal)=>{
+   if(signal.aborted)return
+   setFastRows(prev=>{
+     const next=new Map(prev?.owner===key?prev.rows:undefined)
+     next.set(profile,rows)
+     return {owner:key,rows:next}
+   })
+ },[key])
  const loadProjectChats=useCallback(async (profile:string,signal:AbortSignal,force:boolean)=>{
    const listed: SessionRow[] = []
    const tree: ReturnType<typeof treeChats> = []
@@ -1080,7 +1089,9 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
      } catch { failed=true }
      return {rows,more:!!cursor,failed}
    })()
-   const [treeResults,storedRes,liveRes,archive]=await Promise.all([treeTask,storedTask,liveTask,archiveTask])
+   // Paint active/recent project chats immediately when tree+stored+live arrive,
+   // without waiting for archived history or unread-index decoration.
+   const [treeResults,storedRes,liveRes]=await Promise.all([treeTask,storedTask,liveTask])
    signal.throwIfAborted()
    for(const res of treeResults){
      tree.push(...res.chats)
@@ -1098,6 +1109,13 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
    }
    const marks=sessionListMarks(profile)
    const known=get().prefs.projectMembership
+   if(!signal.aborted&&(listed.length||tree.length)){
+     const fast=home?homeConversations(listed,[],marks,row=>findProject.current(profile,row)):projectConversations(profile,key,projectRootsList,listed,tree,marks,projectFolders,
+       {rows:[],member:id=>projectFolders.has(known?.[JSON.stringify([profile,id])]??'')},profileHolders.map(h=>h.item.id))
+     if(fast.length)publishFast(profile,fast,signal)
+   }
+   const archive=await archiveTask
+   signal.throwIfAborted()
    const members=home?homeConversations(listed,archive.rows,marks,row=>findProject.current(profile,row)):projectConversations(profile,key,projectRootsList,listed,tree,marks,projectFolders,
      {rows:archive.rows,member:id=>projectFolders.has(known?.[JSON.stringify([profile,id])]??'')},profileHolders.map(h=>h.item.id))
    const rows=claw?members:await projectDetailUnreads(profile,members,signal)
@@ -1143,8 +1161,31 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
  const onMerge=string(record(p.projectAutoDone)[key]).split('+').includes('merged')
  const coding=!!key&&!claw&&!home&&isCoding(p,key)
  const pulls=usePullMarks(owner,coding)
- const rowsByProfile=useMemo(()=>new Map(Array.from(chats.value?.results??[],([profile,page])=>
-   [profile,page.owner===key?page.rows.filter(r=>!pendingSet.has(pairKey(profile,r.id))):[]])),[chats.value,key,pendingSet])
+ const seededRows=useMemo(()=>{
+   if(!selected||!group||!chats.pending)return undefined
+   const seeded=new Map<string,ReturnType<typeof projectConversations>>()
+   const known=get().prefs.projectMembership
+   for(const profile of chatProfiles){
+     const hit=readCached<{rows:[string,SessionRow][]}>(owner,'working.sessions\0'+profile,{profile,domain:'sessions'})
+     if(!hit?.value?.rows?.length)continue
+     const listed=hit.value.rows.map(([,row])=>row)
+     const marks=sessionListMarks(profile)
+     const profileHolders=(group??[]).filter(h=>h.profile===profile)
+     const rows=home
+       ? homeConversations(listed,[],marks,row=>findProject.current(profile,row))
+       : projectConversations(profile,key,projectRootsList,listed,[],marks,projectFolders,
+           {rows:[],member:id=>projectFolders.has(known?.[JSON.stringify([profile,id])]??'')},profileHolders.map(h=>h.item.id))
+     if(rows.length)seeded.set(profile,rows)
+   }
+   return seeded.size?seeded:undefined
+ },[selected,group,chats.pending,chatProfiles,owner,home,key,projectRootsList,projectFolders])
+ const rowsByProfile=useMemo(()=>{
+   const rows=new Map(chats.pending?seededRows:undefined)
+   if(chats.pending&&fastRows?.owner===key)for(const [profile,list] of fastRows.rows)rows.set(profile,list)
+   for(const [profile,page] of chats.value?.results??[])if(page.owner===key)rows.set(profile,page.rows)
+   for(const [profile,list] of rows)rows.set(profile,list.filter(r=>!pendingSet.has(pairKey(profile,r.id))))
+   return rows
+ },[chats.value,chats.pending,seededRows,fastRows,key,pendingSet])
  const mergedProfiles=useMemo(()=>[...rowsByProfile.keys()],[rowsByProfile])
  const mergedRowsKey=useMemo(
    ()=>JSON.stringify([...rowsByProfile].map(([id,rows])=>[id,rows.filter(ordinaryChat).map(r=>r.id)])),

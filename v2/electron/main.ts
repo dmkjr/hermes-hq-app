@@ -1475,8 +1475,11 @@ function desktop(id: string) {
     existsSync(join(source ? join(root, 'gateways', source) : root, 'read-only'))
   const listSessions=async (q:Ops['sessions'][0])=>{
     if (!['archived','pinned','unread'].includes(q.scope??'')) return hermes.sessions(q)
-    const list = await (id ? scopedHistory(service,q) : hermes.sessions(q))
-    return hermes.visibleSessions(q.profile, list, q.scope === 'unread')
+    const cacheKey = JSON.stringify(['scoped', q.scope, q.cursor ?? '', q.query ?? ''])
+    return hermes.cachedSessionRead(q.profile, cacheKey, 5000, async () => {
+      const list = await (id ? scopedHistory(service,q) : hermes.sessions(q))
+      return hermes.visibleSessions(q.profile, list, q.scope === 'unread')
+    })
   }
   const market=marketCatalog()
   const dashboard=new DashboardWindows(dashboardTransport(hermes,remoteRequest),()=>readOnly||deviceReadOnly,()=>win??undefined,

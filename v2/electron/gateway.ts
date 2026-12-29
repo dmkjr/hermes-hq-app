@@ -505,6 +505,7 @@ export class Hermes {
   }
   private creating = new Map<string, Promise<string>>()
   private visibleUnreadCache = new Map<string, { stamp: string; quiet: boolean }>()
+  private mixedPreviewCache = new Map<string, { stamp: string; preview: string | null | undefined }>()
   private preparedDeletes = new Map<string, number>()
   private sessionsChangedCooldown = new Map<string, { until: number; timer?: ReturnType<typeof setTimeout> }>()
   private previewCache = new Map<
@@ -622,6 +623,8 @@ export class Hermes {
     this.sessionsChangedCooldown.delete(profile)
     for (const key of this.visibleUnreadCache.keys())
       if (key.startsWith(profile + '\0')) this.visibleUnreadCache.delete(key)
+    for (const key of this.mixedPreviewCache.keys())
+      if (key.startsWith(profile + '\0')) this.mixedPreviewCache.delete(key)
     this.projectRoots.delete(profile)
     this.profiles.rows.delete(profile)
     this.profiles.local.delete(profile)
@@ -664,6 +667,7 @@ export class Hermes {
     this.creating.clear()
     this.previewCache.clear()
     this.visibleUnreadCache.clear()
+    this.mixedPreviewCache.clear()
     this.preparedDeletes.clear()
     for (const cool of this.sessionsChangedCooldown.values()) if (cool.timer) clearTimeout(cool.timer)
     this.sessionsChangedCooldown.clear()
@@ -1959,7 +1963,8 @@ export class Hermes {
       }
       pending.push({ row, sid, since, cacheKey, stamp })
     }
-    const maxPages = 8
+    const maxPages = 3
+    const work = pending.slice(0, 12)
     const remember = (cacheKey: string, stamp: string, isQuiet: boolean) => {
       this.visibleUnreadCache.delete(cacheKey)
       this.visibleUnreadCache.set(cacheKey, { stamp, quiet: isQuiet })
@@ -1970,9 +1975,9 @@ export class Hermes {
       }
     }
     await Promise.all(
-      Array.from({ length: Math.min(2, pending.length) }, async () => {
-        while (pending.length) {
-          const { sid, since, cacheKey, stamp } = pending.shift()!
+      Array.from({ length: Math.min(2, work.length) }, async () => {
+        while (work.length) {
+          const { sid, since, cacheKey, stamp } = work.shift()!
           try {
             let cursor: string | undefined
             const history: W.StoredTranscriptRow[] = []
@@ -2038,16 +2043,31 @@ export class Hermes {
     )
     return recentChats([...page.sessions, ...older.flat()], main, new Set(pins))
   }
+  cachedSessionRead<T>(profile: string, key: string, ttlMs: number, load: () => Promise<T>): Promise<T> {
+    return this.readCache.get('sessions', profile, key, ttlMs, load)
+  }
   async sessions(q: Ops['sessions'][0]): Promise<W.CanonicalListResult> {
     const list = await this.readSessions(q, false)
     this.waiting.note(q.profile, list.sessions)
     // Preserve the HTTP-only roster path: ordinary previews must not attach a
     // websocket (or consume a second reachability admission) just to list chats.
     if (!list.sessions.some((row) => /^\[User message\](?:\s|$)/.test(row.preview ?? ''))) return list
+    let needsFetch = false
+    const preResolved = list.sessions.map((row) => {
+      if (!/^\[User message\](?:\s|$)/.test(row.preview ?? '')) return row
+      const sid = storedId(row)
+      if (!sid) return row
+      const stamp = JSON.stringify([row.message_count ?? null, millis(row.last_active_at), row.preview ?? ''])
+      const cached = this.mixedPreviewCache.get(q.profile + '\0' + sid)
+      if (cached && cached.stamp === stamp) return { ...row, preview: cached.preview }
+      needsFetch = true
+      return row
+    })
+    if (!needsFetch) return { ...list, sessions: preResolved }
     const client = this.client(q.profile)
     const current = this.currentConnection(q.profile, client)
     const shown = await mixedQueuePreviews(
-      list,
+      { ...list, sessions: preResolved },
       async (sid) => {
         const { source } = await this.storedPage(q.profile, sid, 18)
         return source.reset ? [] : source.rows
@@ -2055,6 +2075,22 @@ export class Hermes {
       (sid) => ({ submitted: (id, text) => this.conversation.matches(q.profile, sid, id, text) }),
     )
     if (!current()) throw Error('The connection changed. Reopen the chat list.')
+    for (let i = 0; i < shown.sessions.length; i++) {
+      const orig = list.sessions[i]
+      const updated = shown.sessions[i]
+      if (!orig || !/^\[User message\](?:\s|$)/.test(orig.preview ?? '')) continue
+      const sid = storedId(orig)
+      if (!sid) continue
+      const key = q.profile + '\0' + sid
+      const stamp = JSON.stringify([orig.message_count ?? null, millis(orig.last_active_at), orig.preview ?? ''])
+      this.mixedPreviewCache.delete(key)
+      this.mixedPreviewCache.set(key, { stamp, preview: updated.preview })
+      while (this.mixedPreviewCache.size > 500) {
+        const oldest = this.mixedPreviewCache.keys().next().value
+        if (oldest === undefined) break
+        this.mixedPreviewCache.delete(oldest)
+      }
+    }
     return shown
   }
   private async readSessions(

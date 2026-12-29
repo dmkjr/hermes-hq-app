@@ -24,7 +24,8 @@ export async function scopedHistory(service:GatewayHttp,{profile,query,scope,cur
   const receipts=()=>readReceipts.length?{readReceipts}:{}
   const sessions:(CanonicalSessionListRow&{unread?:boolean; last_read_at?:number})[]=[]
   let offset=Number(cursor??0)
-  for(let page=0;page<6;page++){
+  const maxPages=scope==='unread'&&!text?2:6
+  for(let page=0;page<maxPages;page++){
    const res=await service({profile,path:'/api/sessions',includeDefaultProfile:true,
      query:{order:'recent',archived:scope==='archived'?'only':'exclude',limit:'100',offset:String(offset)}})
    const rows=res.sessions
