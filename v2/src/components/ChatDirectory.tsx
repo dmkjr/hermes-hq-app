@@ -53,7 +53,7 @@ import {manualGroup} from '../shared/chatOrder'
 import {searchRank,sessionMatchesText} from '../shared/sessionSearch'
 import {emptyGuiSession,listedChatTitle,primaryChat,mergeSession,ordinaryChat,sessionOrderKey} from '../shared/sessionVisibility'
 import {Fragment,memo,useCallback,useEffect,useLayoutEffect,useMemo,useRef,useState} from 'react'
-import {House,GitMerge,History,Wrench,LoaderCircle,Archive,ArrowUpDown,CircleX,RotateCcw,BellOff,Ellipsis,Pin,PinOff,Check,Undo2,ChevronLeft,ChevronDown,MessageSquare,Plus,RefreshCw,Search,Star} from 'lucide-react'
+import {Activity,House,GitMerge,History,Wrench,LoaderCircle,Archive,ArrowUpDown,CircleX,RotateCcw,BellOff,Ellipsis,Pin,PinOff,Check,Undo2,ChevronLeft,ChevronDown,MessageSquare,Plus,RefreshCw,Search,Star} from 'lucide-react'
 import type {ProjectInfo} from '../../vendor/hermes/gateway-contract.generated'
 import {record,string,keyFor,storedId,millis} from '../shared/identity'
 import {cleanPreviewText} from '../hq/bot-preview'
@@ -1015,9 +1015,13 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
  // Rows keep their first order until every Bot has answered, then move once.
  const homeRow=useMemo<SavedProject>(()=>({key:homeProject,name:uiText('Home'),holders:[]}),[])
  const homeShown=!claw&&workspace&&(home||statusReady&&!!list.value&&!!(rowStatus.get(homeProject)?.count||rowStatus.get(homeProject)?.waiting))
+ const activeFirst = p.projectActiveFirst === true
+ const toggleActiveFirst = () => {
+   pref({sessionPrefs:{...get().prefs.sessionPrefs,projectActiveFirst:!activeFirst}})
+ }
  const placed=useMemo(()=>placedProjects((homeShown?[...saved,homeRow]:saved).map(project=>({key:project.key,project,favorite:favoriteSet.has(project.key),
-   waiting:statusReady&&!!rowStatus.get(project.key)?.waiting,time:statusReady?rowStatus.get(project.key)?.time??0:0})),
-   stringList(p.projectOrder),favorites),[saved,homeShown,homeRow,favoriteSet,favorites,rowStatus,statusReady,p.projectOrder])
+   waiting:statusReady&&!!rowStatus.get(project.key)?.waiting,working:statusReady&&!!rowStatus.get(project.key)?.working,time:statusReady?rowStatus.get(project.key)?.time??0:0})),
+   stringList(p.projectOrder),favorites,{activeFirst}),[saved,homeShown,homeRow,favoriteSet,favorites,rowStatus,statusReady,p.projectOrder,activeFirst])
  const current=useMemo(()=>placed.filter(item=>!archivedProjects.has(item.key)),[placed,archivedProjects])
  const defaultBot=string(record(p.projectBots)[key])
  const term = q.trim().toLowerCase()
@@ -1511,6 +1515,7 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
  const createProject = <Button icon={Plus} plain label={uiText("New project")} disabled={readOnly}
    onClick={() => openAgent('projects', 'new', bot.id)}/>
  const listActions = <span className="project-list-actions">
+   <Button icon={Activity} plain size={16} label={uiText(activeFirst ? "Active projects pinned to top" : "Keep active projects at top")} aria-pressed={activeFirst} onClick={toggleActiveFirst}/>
    {current.length > 1 && <Button icon={ArrowUpDown} plain size={16} label={uiText("Reorder projects…")} onClick={reorder}/>}
    {anyArchived && <Button icon={Archive} plain size={16} label={uiText(showArchived ? "Hide archived projects" : "Show archived projects")} aria-pressed={showArchived} onClick={() => toggleArchived(on => !on)}/>}
    {createProject}

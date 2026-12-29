@@ -122,7 +122,7 @@ export const hqSettingKeys=new Set((
 ).split(' '))
 export const accountKeys=['hq.favorite-commands|','hermes.desktop.favorite-models|','hermes.desktop.model-presets|','dispatch.chat.recentModels|',
   'hq.models.folded-providers|','pages.kanbanTab.override.','hqn.defaultProjectFolder.','pages.filesRoot.','hqn.botMessageColour.','hq.tileModels.']
-export const sessionKeys=new Set(('chatOrder projectOrder botGroupOrder favoriteProjects archivedProjects projectBots codingProjects projectPinsLocal projectPins botChatShortcuts botThreads questionDismissals projectSorts projectKeep projectAutoDone projectNotify projectNewChat projectLooks projectBranchRows colors sortBy groupBy rowDetail recentPreview').split(' '))
+export const sessionKeys=new Set(('chatOrder projectOrder botGroupOrder favoriteProjects archivedProjects projectActiveFirst projectBots codingProjects projectPinsLocal projectPins botChatShortcuts botThreads questionDismissals projectSorts projectKeep projectAutoDone projectNotify projectNewChat projectLooks projectBranchRows colors sortBy groupBy rowDetail recentPreview').split(' '))
 export function allowedSetting(key:string) {
   return hqSettingKeys.has(key) || (key.length<=512 && accountKeys.some(k=>key.startsWith(k)) && key.includes('{account}') &&
     !/token|secret|passw|api[_-]?key|bearer|cookie|credential|session[_-]?key|private[_-]?key/i.test(key))

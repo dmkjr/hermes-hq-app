@@ -157,23 +157,35 @@ export function mergedOrder(saved: string[], moved: string[]) {
   return [...new Set([...rest.slice(0, start), ...moved, ...rest.slice(start)])]
 }
 
-type Placed = { key: string; favorite: boolean; waiting: boolean; time: number }
-// Favorites, projects waiting for an answer, then the saved order or the most
-// recent. Home stays last until someone moves it.
-export function placedProjects<T extends Placed>(items: T[], order: string[], favorites: string[]): T[] {
+type Placed = { key: string; favorite: boolean; waiting: boolean; working?: boolean; time: number }
+// Favorites, projects waiting for an answer, optionally active/working projects,
+// then the saved order or the most recent. Home stays last until someone moves it.
+export function placedProjects<T extends Placed>(
+  items: T[],
+  order: string[],
+  favorites: string[],
+  options?: { activeFirst?: boolean },
+): T[] {
   const homeLast = !order.includes(homeProject)
   const last = (item: T) => homeLast && item.key === homeProject
   const recent = items.slice().sort((a, b) => Number(last(a)) - Number(last(b)) || b.time - a.time)
   const placed = manualOrder(recent, (item) => item.key, order)
   const stars = new Map([...new Set([...order, ...favorites])].map((key, index) => [key, index]))
   const rest = placed.filter((item) => !item.favorite)
+  const activeFirst = !!options?.activeFirst
+  const isWorking = (item: T) => activeFirst && !!item.working && !item.waiting
   return [
     ...placed
       .filter((item) => item.favorite)
-      .sort((a, b) => (stars.get(a.key) ?? Infinity) - (stars.get(b.key) ?? Infinity)),
+      .sort(
+        (a, b) =>
+          (activeFirst ? Number(Boolean(b.waiting || b.working)) - Number(Boolean(a.waiting || a.working)) : 0) ||
+          (stars.get(a.key) ?? Infinity) - (stars.get(b.key) ?? Infinity),
+      ),
     ...rest.filter((item) => item.waiting),
-    ...rest.filter((item) => !item.waiting && !last(item)),
-    ...rest.filter((item) => !item.waiting && last(item)),
+    ...rest.filter((item) => isWorking(item)),
+    ...rest.filter((item) => !item.waiting && !isWorking(item) && !last(item)),
+    ...rest.filter((item) => !item.waiting && !isWorking(item) && last(item)),
   ]
 }
 
