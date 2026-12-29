@@ -629,6 +629,7 @@
 .tab-count { margin-inline-start: 5px; padding-inline: 6px; border-radius: var(--radius-pill); background: var(--accent-faint); color: var(--text); font-variant-numeric: tabular-nums }
 .directory-list > .library-empty { flex: none; margin-block: 40px }
 .project-list-actions { display: inline-flex; align-items: center; gap: var(--gap-compact) }
+.project-list-actions button[aria-pressed='true'] { background: var(--accent-faint); color: var(--accent-ink); box-shadow: inset 0 0 0 1px var(--accent-ink) }
 .project-count { flex: none; color: var(--muted); font-variant-numeric: tabular-nums }
 /* Archived is a state, not a failure. */
 .feedback.archived-note { color: var(--muted) }

@@ -1020,7 +1020,7 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
    pref({sessionPrefs:{...get().prefs.sessionPrefs,projectActiveFirst:!activeFirst}})
  }
  const placed=useMemo(()=>placedProjects((homeShown?[...saved,homeRow]:saved).map(project=>({key:project.key,project,favorite:favoriteSet.has(project.key),
-   waiting:statusReady&&!!rowStatus.get(project.key)?.waiting,working:statusReady&&!!rowStatus.get(project.key)?.working,time:statusReady?rowStatus.get(project.key)?.time??0:0})),
+   waiting:statusReady&&!!rowStatus.get(project.key)?.waiting,working:!!rowStatus.get(project.key)?.working,time:statusReady?rowStatus.get(project.key)?.time??0:0})),
    stringList(p.projectOrder),favorites,{activeFirst}),[saved,homeShown,homeRow,favoriteSet,favorites,rowStatus,statusReady,p.projectOrder,activeFirst])
  const current=useMemo(()=>placed.filter(item=>!archivedProjects.has(item.key)),[placed,archivedProjects])
  const defaultBot=string(record(p.projectBots)[key])
