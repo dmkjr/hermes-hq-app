@@ -299,6 +299,23 @@ export function ChatPane({ bot, t, showInfo, covered }: { bot: Bot; t: Thread; s
       loading(false)
     }
   }
+  // When opening mid-turn on a tool-heavy run, the latest 90 raw rows can be
+  // all collapsed tool steps. Backfill up to 2 earlier pages so the triggering
+  // prompt is visible without requiring manual clicks.
+  const midTurnBackfill = useRef({ session: '', attempts: 0 })
+  useEffect(() => {
+    const session = key + '\0' + (t.sid ?? '')
+    if (midTurnBackfill.current.session !== session) {
+      midTurnBackfill.current = { session, attempts: 0 }
+    }
+    if (t.loading || t.submitting || t.error || paging || !t.next || !t.rows.length) return
+    const hasConversation = t.rows.some(
+      (r) => r.role === 'user' || (r.role === 'assistant' && !!r.text.trim()),
+    )
+    if (hasConversation || midTurnBackfill.current.attempts >= 2) return
+    midTurnBackfill.current.attempts++
+    void more()
+  }, [key, t.sid, t.loading, t.submitting, t.error, paging, t.next, t.rows])
   // Loads older pages until the chat's own start, as tapping the top of the screen does on iPhone.
   // Scrolling, a click or another chat takes over at once.
   async function toStart() {
