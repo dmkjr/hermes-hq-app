@@ -466,6 +466,7 @@ export function AllChats({workspace = false, visible = true, wide, enter = 0, on
      id:'allchats:'+scope+':'+Number(includeArchive)+':'+Number(includeRuns)+':'+queryKey,
      domain:'sessions',
      ttlMs:SESSIONS_TTL_MS,
+     deferActivity:true,
      dirty:activity,
      retainKey,
    },

@@ -106,7 +106,7 @@ function previewStamp(row: W.CanonicalSessionListRow) {
 }
 const CACHED_RPC_TTL: Partial<Record<RpcName, { domain: string; ttl: number }>> = {
   'projects.list': { domain: 'projects', ttl: 5000 },
-  'projects.tree': { domain: 'projects', ttl: 5000 },
+  'projects.tree': { domain: 'projects', ttl: 0 },
   'projects.project_sessions': { domain: 'projects', ttl: 3000 },
   'profiles.describe': { domain: 'profiles', ttl: 10000 },
   'profiles.get_asset': { domain: 'profiles', ttl: 300000 },
@@ -505,6 +505,7 @@ export class Hermes {
   }
   private creating = new Map<string, Promise<string>>()
   private visibleUnreadCache = new Map<string, { stamp: string; quiet: boolean }>()
+  private sessionsChangedCooldown = new Map<string, { until: number; timer?: ReturnType<typeof setTimeout> }>()
   private previewCache = new Map<
     string,
     {
@@ -615,6 +616,9 @@ export class Hermes {
     for (const key of this.promptDeadlines.keys())
       if (JSON.parse(key)[0] === profile) this.promptDeadlines.delete(key)
     this.previewCache.delete(profile)
+    const cool = this.sessionsChangedCooldown.get(profile)
+    if (cool?.timer) clearTimeout(cool.timer)
+    this.sessionsChangedCooldown.delete(profile)
     for (const key of this.visibleUnreadCache.keys())
       if (key.startsWith(profile + '\0')) this.visibleUnreadCache.delete(key)
     this.projectRoots.delete(profile)
@@ -659,6 +663,8 @@ export class Hermes {
     this.creating.clear()
     this.previewCache.clear()
     this.visibleUnreadCache.clear()
+    for (const cool of this.sessionsChangedCooldown.values()) if (cool.timer) clearTimeout(cool.timer)
+    this.sessionsChangedCooldown.clear()
   }
   wakeReads() {
     for (const client of this.clients.values()) reachability(client).wake()
@@ -783,14 +789,37 @@ export class Hermes {
       if (client === this.clients.get(profile)) this.finishedProcesses.delete(key)
     }
   }
-  private onEvent(profile: string, e: GatewayEvent, wasReconnecting = false) {
-    const { type, session_id: sid } = e
-    if (type === 'sessions.changed') {
+  private noteSessionsChanged(profile: string, emitRefresh: boolean) {
+    const apply = () => {
       this.readCache.invalidateDomain('sessions', profile)
       this.readCache.invalidateDomain('sessions', '*')
       this.readCache.invalidateDomain('projects', profile)
       this.previewVersion.set(profile, (this.previewVersion.get(profile) ?? 0) + 1)
       this.invalidateHistory(profile)
+      if (emitRefresh) this.emit({ kind: 'refresh', profile, rooms: false })
+    }
+    const now = Date.now()
+    const entry = this.sessionsChangedCooldown.get(profile)
+    if (!entry || now >= entry.until) {
+      if (entry?.timer) clearTimeout(entry.timer)
+      this.sessionsChangedCooldown.set(profile, { until: now + 4000 })
+      apply()
+      return
+    }
+    if (!entry.timer) {
+      entry.timer = setTimeout(() => {
+        entry.timer = undefined
+        entry.until = Date.now() + 4000
+        apply()
+      }, Math.max(50, entry.until - now))
+      entry.timer.unref?.()
+    }
+  }
+  private onEvent(profile: string, e: GatewayEvent, wasReconnecting = false) {
+    const { type, session_id: sid } = e
+    if (type === 'sessions.changed') {
+      this.noteSessionsChanged(profile, true)
+      return
     } else if (type.startsWith('gateway.')) {
       const client = this.clients.get(profile)
       const initialReady = type === 'gateway.ready' && !!client && !this.readyClients.has(client)
@@ -921,13 +950,11 @@ export class Hermes {
       this.readCache.invalidateDomain('misc', profile)
       return this.emit({ kind: 'refresh', profile, jobs: true })
     }
-    if (type === 'groups.changed' || type === 'sessions.changed') {
-      if (type === 'groups.changed') {
-        this.readCache.invalidateDomain('sessions', profile)
-        this.readCache.invalidateDomain('sessions', '*')
-        this.readCache.invalidateDomain('misc', profile)
-      }
-      this.emit({ kind: 'refresh', profile, rooms: type === 'groups.changed' })
+    if (type === 'groups.changed') {
+      this.readCache.invalidateDomain('sessions', profile)
+      this.readCache.invalidateDomain('sessions', '*')
+      this.readCache.invalidateDomain('misc', profile)
+      this.emit({ kind: 'refresh', profile, rooms: true })
       return
     }
     if (!sid || !chatEvents.has(type)) return

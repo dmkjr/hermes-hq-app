@@ -5806,7 +5806,7 @@ export function receive(ev: DesktopEvent) {
         const profiles = [...changedProfiles]
         changedProfiles.clear()
         void refreshPreviews(profiles)
-      }, 2500)
+      }, 6000)
     return
   }
   if (ev.kind === 'connection') {

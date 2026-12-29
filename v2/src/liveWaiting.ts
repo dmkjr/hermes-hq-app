@@ -45,9 +45,9 @@ export function useFreshWaiting(open: boolean) {
   }, [open])
 }
 
-const changeGap = 3000,
+const changeGap = 6000,
   confirmGap = 2000,
-  busyGap = 10_000,
+  busyGap = 15_000,
   idleGap = 30_000
 /** Keeps that list current while the window can be seen, at the iPhone's pace. */
 export function useWaitingReads(active: boolean, scope: string) {
