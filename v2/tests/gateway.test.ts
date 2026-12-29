@@ -715,6 +715,35 @@ test('session changes reject a hidden, foreign, busy, stale or protected convers
   }
 })
 
+test('delete completes after prepareDelete even if leaving the chat detaches it from live', async () => {
+  let detached = false
+  let mutated = false
+  const sid = 'side-live'
+  const { service } = fixture((method, params) => {
+    if (method === 'session.list') {
+      if (params.title) return { sessions: [] }
+      if (params.scope === 'live' && !detached) return { sessions: [{ id: sid, session_id: sid, title: 'Live' }] }
+      return { sessions: [] }
+    }
+    if (method === 'session.resume') {
+      return { revision: 3, execution_generation: 2, session_id: sid, info: { profile_name: 'default', source: 'gui' } }
+    }
+    if (method === 'session.mutate') {
+      mutated = true
+      return { session_id: sid, revision: 4, execution_generation: 2, operation: 'delete' }
+    }
+    throw Error('Unexpected ' + method)
+  })
+  try {
+    const receipt = await service.sessionAction({ profile: 'default', sid, action: 'prepareDelete' })
+    detached = true
+    await service.sessionAction({ profile: 'default', sid, action: 'delete', ...receipt })
+    assert.equal(mutated, true)
+  } finally {
+    service.close()
+  }
+})
+
 test('archive restore requires an archived snapshot and rewind requires the matching open chat', async () => {
   const profile = 'other',
     sid = 'side'

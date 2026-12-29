@@ -505,6 +505,7 @@ export class Hermes {
   }
   private creating = new Map<string, Promise<string>>()
   private visibleUnreadCache = new Map<string, { stamp: string; quiet: boolean }>()
+  private preparedDeletes = new Map<string, number>()
   private sessionsChangedCooldown = new Map<string, { until: number; timer?: ReturnType<typeof setTimeout> }>()
   private previewCache = new Map<
     string,
@@ -663,6 +664,7 @@ export class Hermes {
     this.creating.clear()
     this.previewCache.clear()
     this.visibleUnreadCache.clear()
+    this.preparedDeletes.clear()
     for (const cool of this.sessionsChangedCooldown.values()) if (cool.timer) clearTimeout(cool.timer)
     this.sessionsChangedCooldown.clear()
   }
@@ -2104,7 +2106,9 @@ export class Hermes {
       () => undefined,
     )
     // An older Hermes has no archive list. Its own record of the chat, read next, then has to say that it is archived.
-    return page ? page.sessions.find((row) => storedId(row) === sid) : ('unlisted' as const)
+    const matches = (row: W.CanonicalSessionListRow) =>
+      storedId(row) === sid || row.id === sid || row.session_id === sid || row.resolved_id === sid
+    return page ? page.sessions.find(matches) : ('unlisted' as const)
   }
   // The user's row may come from the stored search, the live list or a remote
   // host's combined list, which count one chat differently. Compare like with
@@ -2148,26 +2152,51 @@ export class Hermes {
       throw new Error('Open the matching conversation first.')
     const primary = action === 'rewind' ? undefined : await this.registry(profile)
     let unlisted = false
+    const matchesSid = (row: W.CanonicalSessionListRow) =>
+      storedId(row) === sid || row.id === sid || row.session_id === sid || row.resolved_id === sid
+    const deleteToken =
+      action === 'delete' && q.revision !== undefined && q.generation !== undefined
+        ? JSON.stringify([profile, sid, q.revision, q.generation])
+        : undefined
+    const preparedAt = deleteToken ? this.preparedDeletes.get(deleteToken) : undefined
+    const preparedValid = preparedAt !== undefined && Date.now() - preparedAt < 30_000
     if (action !== 'rewind' && action !== 'restore') {
       // Never promote a hidden task-owned chat to an ordinary side chat. Check
       // visibility again after the Undo interval, even for a cached picker row.
       const candidates = await this.readSessions({ profile, query: sid }, true)
-      let listed = candidates.sessions.find((row) => storedId(row) === sid)
+      let listed = candidates.sessions.find(matchesSid)
       if (!listed) {
         const live = await this.readSessions({ profile, scope: 'live' }, true)
-        listed = live.sessions.find((row) => storedId(row) === sid)
+        listed = live.sessions.find(matchesSid)
+      }
+      if (!listed) {
+        const recent = await this.readSessions({ profile, scope: 'stored' }, false).catch(() => undefined)
+        listed = recent?.sessions.find(matchesSid)
       }
       const found = listed ?? (await this.archivedRow(q))
-      if (!found) throw new Error('This chat is hidden or no longer available. Refresh the list.')
+      if (!found && !preparedValid)
+        throw new Error('This chat is hidden or no longer available. Refresh the list.')
       if (found === 'unlisted') unlisted = true
-      else await this.checkShown(profile, sid, found, q.listed, action)
+      else if (found) await this.checkShown(profile, sid, found, q.listed, action)
     }
     const snap = await this.subscribe(profile, sid, action === 'rewind' && !!q.replay)
     if (unlisted && !snap.info.archived)
       throw new Error('This chat is hidden or no longer available. Refresh the list.')
     const change = actionPayload(q, snap, primary)
     if (!current()) throw new Error('The gateway changed. Refresh the conversation.')
-    if (!change) return { revision: snap.revision, generation: snap.execution_generation }
+    if (!change) {
+      if (action === 'prepareDelete') {
+        const token = JSON.stringify([profile, sid, snap.revision, snap.execution_generation])
+        this.preparedDeletes.set(token, Date.now())
+        while (this.preparedDeletes.size > 100) {
+          const oldest = this.preparedDeletes.keys().next().value
+          if (oldest === undefined) break
+          this.preparedDeletes.delete(oldest)
+        }
+      }
+      return { revision: snap.revision, generation: snap.execution_generation }
+    }
+    if (deleteToken) this.preparedDeletes.delete(deleteToken)
     const result = await client.request<W.SessionMutateResult>('session.mutate', {
       session_id: sid,
       request_id: crypto.randomUUID(),
