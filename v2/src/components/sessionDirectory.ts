@@ -52,8 +52,10 @@ function retainCacheBridge(scope: string) {
         invalidateSessionCache({ scope: bridgeScope, domain: 'search' })
       } else if (event.kind === 'refresh' && event.jobs) {
         invalidateSessionCache({ scope: bridgeScope, profile: event.profile, domain: 'jobs' })
-      } else if (event.kind === 'refresh' && !event.rooms && !event.jobs) {
-        invalidateSessionCache({ scope: bridgeScope, profile: event.profile })
+      } else if (event.kind === 'refresh' && event.projects) {
+        invalidateSessionCache({ scope: bridgeScope, domain: 'projects' })
+      } else if (event.kind === 'refresh' && !event.rooms && !event.jobs && !event.tasks && !event.projects) {
+        invalidateSessionCache({ scope: bridgeScope, profile: event.profile, domain: 'sessions' })
         invalidateSessionCache({ scope: bridgeScope, domain: 'search' })
       }
     })
@@ -85,7 +87,7 @@ export function useDirectory() {
   return { bots, profiles, signature, owner }
 }
 
-export const PROJECTS_TTL_MS = 15_000
+export const PROJECTS_TTL_MS = 60_000
 export const SESSIONS_TTL_MS = 8_000
 
 export function fetchProjectsList(scope: string, profile: string, force = false) {

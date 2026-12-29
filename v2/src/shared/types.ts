@@ -463,7 +463,7 @@ export type DesktopEvent =
     }
   | { kind: 'callAsked'; profile: string; sid: string; call: string; question?: { id: string; text: string } }
   | { kind: 'updateEnded'; gateway: string; own: boolean; at: number; title: string; detail: string }
-  | { kind: 'refresh'; profile: string; rooms?: boolean; jobs?: boolean; tasks?: boolean }
+  | { kind: 'refresh'; profile: string; rooms?: boolean; jobs?: boolean; tasks?: boolean; projects?: boolean }
   | { kind: 'voice'; profile: string; type: string; text: string }
 
 export const allowedMethods = [

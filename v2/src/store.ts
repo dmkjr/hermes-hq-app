@@ -5785,6 +5785,7 @@ export function receive(ev: DesktopEvent) {
   )
     return
   if (ev.kind === 'refresh') {
+    if (ev.tasks || ev.jobs || ev.projects) return
     if (ev.rooms) {
       if (ev.profile === 'default') {
         clearTimeout(groupTimer)

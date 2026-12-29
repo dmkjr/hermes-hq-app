@@ -973,8 +973,27 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
    }
    if(!shallowEqualRecords(projectRoots,existing))pref({projectRoots})
  },[list.value])
- const saved=useMemo(()=>savedProjects(profiles,
-   new Map([...(list.value?.results??[])].map(([profile,value])=>[profile,value.projects]))),[list.value,profiles])
+ const persistedProjects=useMemo(()=>{
+   try{
+     const raw=localStorage.getItem('hq.projects.swr.v1:'+owner)
+     if(!raw)return undefined
+     const parsed=JSON.parse(raw) as [string,ProjectInfo[]][]
+     if(!Array.isArray(parsed))return undefined
+     return new Map<string,ProjectInfo[]>(parsed.filter((e):e is [string,ProjectInfo[]]=>Array.isArray(e)&&typeof e[0]==='string'&&Array.isArray(e[1])))
+   }catch{return undefined}
+ },[owner])
+ useEffect(()=>{
+   if(list.pending||!list.value?.results.size)return
+   try{
+     const entries=[...list.value.results].map(([profile,value])=>[profile,value.projects] as const)
+     localStorage.setItem('hq.projects.swr.v1:'+owner,JSON.stringify(entries))
+   }catch{}
+ },[owner,list.pending,list.value])
+ const saved=useMemo(()=>{
+   const map=new Map<string,ProjectInfo[]>(persistedProjects)
+   for(const [profile,value] of list.value?.results??[])map.set(profile,value.projects)
+   return savedProjects(profiles,map)
+ },[list.value,persistedProjects,profiles])
  const projects=useMemo(()=>new Map<string,Holder[]>(saved.map(project=>[project.key,project.holders])),[saved])
  // Chats in no project have a page of their own. It is no folder and no Bot's project.
  // A Bot's own panel lists projects alone, like the drawer on iPhone.

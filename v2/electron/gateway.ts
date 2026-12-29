@@ -105,7 +105,7 @@ function previewStamp(row: W.CanonicalSessionListRow) {
   ])
 }
 const CACHED_RPC_TTL: Partial<Record<RpcName, { domain: string; ttl: number }>> = {
-  'projects.list': { domain: 'projects', ttl: 5000 },
+  'projects.list': { domain: 'projects', ttl: 30000 },
   'projects.tree': { domain: 'projects', ttl: 0 },
   'projects.project_sessions': { domain: 'projects', ttl: 3000 },
   'profiles.describe': { domain: 'profiles', ttl: 10000 },
@@ -927,7 +927,7 @@ export class Hermes {
           if (typeof item === 'string' && validProfile(item))
             this.readCache.invalidateDomain('projects', item)
       } else this.readCache.invalidateDomain('projects')
-      this.emit({ kind: 'refresh', profile })
+      this.emit({ kind: 'refresh', profile, projects: true })
       return
     }
     if (sid && !e.replayed && (type === 'preview.open' || type === 'preview.close')) {
