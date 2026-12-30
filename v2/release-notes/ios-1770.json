@@ -1,0 +1,38 @@
+{
+  "build": "1770",
+  "platform": "ios",
+  "version": "2.0.2",
+  "summary": "Full-page spreadsheets, faster chats with lower memory use, and full replies when you come back mid-answer.",
+  "improved": [
+    {
+      "title": "Spreadsheets that fit the screen",
+      "detail": "Excel and CSV files open as a page of HQ, with readable text, the file's own colors, its tabs, and headings that stay in place as you scroll."
+    },
+    {
+      "title": "Faster chats, lower memory and calmer idle use",
+      "detail": "HQ pauses extra work while in the background, loads long chats and media with fewer reads, and keeps memory steady during long sessions."
+    }
+  ],
+  "fixed": [
+    {
+      "title": "Coming back in the middle of a reply",
+      "detail": "Return to a chat while its Bot is still writing and the words you missed are there, instead of a gap until the reply ends.",
+      "prs": [
+        {
+          "number": 1585,
+          "by": "PHDFumanchu"
+        }
+      ]
+    },
+    {
+      "title": "Drafts no longer reported as failed",
+      "detail": "When a Bot writes a text or email for you to send and the alert is slow to appear, the Bot now hears that the draft is waiting instead of that it failed."
+    }
+  ],
+  "test": [
+    "Open an Excel file with several tabs. Scroll sideways, change tabs, tap a cell and search.",
+    "Ask for a long reply, leave HQ for half a minute and come back before it ends. The words you missed should be there, only once.",
+    "Open a long chat, stream a reply, and switch between chats, voice and tabs. Check that scrolling stays smooth and HQ stays responsive.",
+    "Ask a Bot to draft a text or email for you to send and confirm the Bot treats it as waiting while the alert appears."
+  ]
+}

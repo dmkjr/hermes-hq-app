@@ -1,0 +1,38 @@
+{
+  "build": "2.0.56",
+  "platform": "mac",
+  "version": "2.0.56",
+  "summary": "Full-page spreadsheets, faster chats with lower memory use, instant new project chats, and monthly tasks on the 31st.",
+  "improved": [
+    {
+      "title": "Spreadsheets that fit the screen",
+      "detail": "Excel and CSV files open as a page of HQ, with readable text, the file's own colors, its tabs, and headings that stay in place as you scroll."
+    },
+    {
+      "title": "Faster chats, lower memory and calmer idle use",
+      "detail": "HQ now pauses background work while hidden, loads long chats and project lists with fewer reads, and keeps memory steady during long sessions."
+    }
+  ],
+  "fixed": [
+    {
+      "title": "New project chats show right away",
+      "detail": "Start a chat in a project and it is in the project's list at once, instead of after 20 seconds or more on a busy gateway.",
+      "prs": [
+        {
+          "number": 1594,
+          "by": "dmkjr"
+        }
+      ]
+    },
+    {
+      "title": "Monthly tasks on the 31st",
+      "detail": "With HQ push add-on 0.9.115, a monthly task due on the 31st keeps its time of day when you tick it off on another device."
+    }
+  ],
+  "test": [
+    "Open an Excel file with several tabs. Scroll sideways, change tabs, tap a cell and search.",
+    "Start a chat from a project's page, send a message, then go back to the project. The new chat should appear in the list right away.",
+    "Open a busy project, stream a long reply, and switch between chats and tabs. Check that scrolling stays smooth and idle CPU stays low.",
+    "With push add-on 0.9.115, tick off a monthly task due on the 31st on another device and check that it keeps its time of day on Mac."
+  ]
+}

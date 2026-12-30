@@ -1,7 +1,5 @@
 {
   "for": [
-    "ios",
-    "mac",
     "windows"
   ],
   "kind": "improved",
