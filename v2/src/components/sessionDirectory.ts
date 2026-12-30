@@ -532,7 +532,7 @@ export function useProjectStatus(
     [signature],
     [version],
     enabled,
-    { id: 'working.sessions', domain: 'sessions', ttlMs: SESSIONS_TTL_MS, deferActivity: true, dirty: activity },
+    { id: 'working.sessions', domain: 'sessions', ttlMs: SESSIONS_TTL_MS, dirty: activity },
   )
   // Mac builds with the Cards shelf also count work attached to an idle
   // chat. Read its existing index so a card change needs no picker refresh.
