@@ -4,6 +4,9 @@ import { searchText } from '../shared/searchText'
 import type { Sheet } from '../shared/workbook'
 
 export type Grid = Pick<Sheet, 'header' | 'rows'> & Partial<Pick<Sheet, 'numbers'>>
+// A table takes the whole window. Other files keep the usual size.
+export const isTable = (name: string) => /\.(xlsx|xlsm|xltx|csv|tsv)$/i.test(name)
+
 export type Sort = { column: number; ascending: boolean }
 
 // Keep source row identities across successive sorts and filters. Workbook

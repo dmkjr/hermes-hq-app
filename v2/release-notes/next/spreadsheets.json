@@ -1,0 +1,11 @@
+{
+  "for": [
+    "ios",
+    "mac",
+    "windows"
+  ],
+  "kind": "improved",
+  "title": "Spreadsheets that fit the screen",
+  "detail": "Excel and CSV files open as a page of HQ, with readable text, the file's own colors, its tabs, and headings that stay in place as you scroll.",
+  "test": "Open an Excel file with several tabs. Scroll sideways, change tabs, tap a cell and search."
+}

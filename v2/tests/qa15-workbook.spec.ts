@@ -49,9 +49,10 @@ const label = 'Materials & samples'
 const header = 'Name\tUnits\tNotes\tReady'
 const cedar = 'Cedar\t12\t"' + longCell.replaceAll('"', '""') + '"\tTRUE'
 const birch = 'Birch\t2\tKeep\tFALSE'
-const fir = 'Fir\t2\tKeep\t'
+const fir = 'Fir\t2\tKeep\t100'
+const notReady = '\t\t\tFALSE'
 const blank = '\t\t\t'
-const original = [header, cedar, blank, blank, birch, blank, fir].join('\n')
+const original = [header, cedar, notReady, blank, birch, blank, fir].join('\n')
 
 function workbook() {
   return {
@@ -142,7 +143,8 @@ test('XLSX retains sparse rows, stable source numbers and complete cell boundari
   const { dialog, open, clipboard } = await openFiles(hq, { 'Inventory.xlsx': archive(workbook()) })
   await open('Inventory.xlsx')
   const rows = dialog.locator('tbody tr')
-  const picker = dialog.getByRole('combobox', { name: 'Sheet', exact: true })
+  const picker = dialog.getByRole('tablist', { name: 'Sheets', exact: true })
+  const tab = (name: string) => picker.getByRole('tab', { name, exact: true })
   const filter = dialog.getByLabel('Filter rows')
   const button = (name: string) => dialog.getByRole('button', { name, exact: !name.includes(' in row ') })
   const units = dialog.getByRole('columnheader', { name: /Units/ })
@@ -150,10 +152,13 @@ test('XLSX retains sparse rows, stable source numbers and complete cell boundari
     await button(name).press('Enter')
     await expect.poll(clipboard).toBe(expected)
   }
-  await expect(picker.locator('option')).toHaveText([label, 'Empty', 'Costs'])
+  await expect(picker.getByRole('tab')).toHaveText([label, 'Empty', 'Costs'])
   await expect(rows).toHaveCount(6)
   await expect(dialog.locator('tbody th')).toHaveText(['2', '3', '4', '5', '6', '7'])
-  for (const index of [1, 2, 4])
+  // A formula saved without its value is worked out. One saved with it keeps it.
+  await expect(rows.nth(1).locator('.copy-cell')).toHaveText(['', '', '', 'FALSE'])
+  await expect(rows.last().locator('.copy-cell')).toHaveText(['Fir', '2', 'Keep', '100'])
+  for (const index of [2, 4])
     await expect(rows.nth(index).locator('.copy-cell')).toHaveText(['', '', '', ''])
   await expect(dialog).not.toContainText(/NOT\(TRUE\)|SUM\(|1\+99|Hidden material|Phonetic hint/)
   await expect(rows.first().locator('.copy-cell').nth(2)).toHaveText(longCell)
@@ -182,7 +187,7 @@ test('XLSX retains sparse rows, stable source numbers and complete cell boundari
   }
   const scan = await new AxeBuilder({ page }).setLegacyMode().include('.file-table').analyze()
   expect(scan.violations.filter((v) => ['critical', 'serious'].includes(v.impact || ''))).toEqual([])
-  await filter.press('Tab')
+  await button('Copy CSV').press('Tab')
   await expect(button('Name')).toBeFocused()
   await page.keyboard.press('ArrowRight')
   await expect(units.getByRole('button')).toBeFocused()
@@ -201,7 +206,7 @@ test('XLSX retains sparse rows, stable source numbers and complete cell boundari
   await page.keyboard.press('Home')
   await expect(button('Copy Name in row 3')).toBeFocused()
   await page.keyboard.press('Tab')
-  await expect(button('Copy table')).toBeFocused()
+  await expect(tab(label)).toBeFocused()
   await filter.fill('NEEDLE')
   await expect(rows).toHaveCount(1)
   await expect(filter).toBeFocused()
@@ -224,7 +229,7 @@ test('XLSX retains sparse rows, stable source numbers and complete cell boundari
   await copy('Copy original order', original)
   await filter.fill('')
   await expect(dialog.locator('tbody th')).toHaveText(['5', '7', '2', '3', '4', '6'])
-  await copy('Copy table', [header, birch, fir, cedar, blank, blank, blank].join('\n'))
+  await copy('Copy table', [header, birch, fir, cedar, notReady, blank, blank].join('\n'))
   await units.getByRole('button').press('Enter')
   await expect(dialog.locator('tbody th')).toHaveText(['2', '5', '7', '3', '4', '6'])
   await button('Clear sort').press('Enter')
@@ -232,12 +237,12 @@ test('XLSX retains sparse rows, stable source numbers and complete cell boundari
   await button('Show text').press('Enter')
   await expect(dialog.locator('pre')).toHaveText(original)
   await copy('Copy text', original)
-  await picker.focus()
-  await picker.selectOption({ label: 'Empty' })
-  await expect(picker).toBeFocused()
+  await tab(label).press('ArrowRight')
+  await expect(tab('Empty')).toBeFocused()
+  await expect(tab('Empty')).toHaveAttribute('aria-selected', 'true')
   await expect(dialog).toContainText('This sheet is empty.')
   await expect(rows).toHaveCount(0)
-  await picker.selectOption({ label: 'Costs' })
+  await tab('Costs').click()
   await expect(filter).toHaveValue('')
   await expect(button('Copy Price in row 2')).toHaveText(/^\$2[.,]50$/)
   await button('Price').press('Enter')
@@ -247,7 +252,7 @@ test('XLSX retains sparse rows, stable source numbers and complete cell boundari
   await button('Price ↓').press('Enter')
   await expect(dialog.locator('tbody th')).toHaveText(['2', '3', '4'])
   expect(await dialog.locator('thead').evaluate((el) => el.clientHeight)).toBeLessThan(100)
-  await picker.selectOption({ label })
+  await tab(label).click()
   await expect(units).toHaveAttribute('aria-sort', 'none')
   await expect(rows).toHaveCount(6)
   await page.keyboard.press('Escape')

@@ -1,0 +1,74 @@
+diff --git a/App/Chat/Viewer/FilePreviewPresenter.swift b/App/Chat/Viewer/FilePreviewPresenter.swift
+index 7c95d64..a874190 100644
+--- a/App/Chat/Viewer/FilePreviewPresenter.swift
++++ b/App/Chat/Viewer/FilePreviewPresenter.swift
+@@ -223,13 +223,15 @@ import AVFoundation
+             if previewable {
+                 let quickLook: @MainActor @Sendable () -> Void = { [weak self, weak vc] in
+                     guard let self, let vc else { return }
+-                    let preview = QLPreviewController()
+-                    self.previews.setObject(file, forKey: preview)
+-                    preview.dataSource = self
+-                    preview.delegate = self
+-                    AppLog.trace("chatui", "file preview opened: \(Self.byteSize(url)) bytes")
+-                    vc.present(preview, animated: true)
++                    self.quickLook(file, from: vc)
+                 }
++                // A spreadsheet opens as a page of the app (`SpreadsheetController`), and in Quick Look when it can't be read.
++                #if !targetEnvironment(macCatalyst)
++                if SpreadsheetController.opens(url) {
++                    SpreadsheetController.present(url, from: vc, gateway: gateway, preview: preview) { [weak self] host in self?.quickLook(file, from: host) }
++                    return
++                }
++                #endif
+                 // A photo opens in a viewer it can be flung out of (Quick Look takes no swipe to close).
+                 if LocalPhotoViewer.opens(url) { LocalPhotoViewer.present(url, from: vc, preview: preview, fallback: quickLook) } else { quickLook() }
+             } else {
+@@ -239,6 +241,15 @@ import AVFoundation
+         }
+     }
+ 
++    private func quickLook(_ file: OpenFile, from vc: UIViewController) {
++        let preview = QLPreviewController()
++        previews.setObject(file, forKey: preview)
++        preview.dataSource = self
++        preview.delegate = self
++        AppLog.trace("chatui", "file preview opened: \(Self.byteSize(file.url)) bytes")
++        vc.present(preview, animated: true)
++    }
++
+     /// Where a page lives, and the chat it was opened from (its buttons message that chat's bot).
+     static func pageSource(_ path: String, _ context: MediaContext, from vc: UIViewController) -> HTMLPageSheet.Source {
+         var chat: ChatViewController?
+diff --git a/App/Mac/SpreadsheetFile.swift b/App/Mac/SpreadsheetFile.swift
+index 26d2e5c..53c75d9 100644
+--- a/App/Mac/SpreadsheetFile.swift
++++ b/App/Mac/SpreadsheetFile.swift
+@@ -1,4 +1,3 @@
+-#if targetEnvironment(macCatalyst)
+ import Compression
+ import UIKit
+ 
+@@ -604,4 +603,3 @@ nonisolated enum SpreadsheetFile {
+         }
+     }
+ }
+-#endif
+\ No newline at end of file
+diff --git a/App/Pages/Artifacts/QuickLookPresenter.swift b/App/Pages/Artifacts/QuickLookPresenter.swift
+index 844a6c0..22c6e0c 100644
+--- a/App/Pages/Artifacts/QuickLookPresenter.swift
++++ b/App/Pages/Artifacts/QuickLookPresenter.swift
+@@ -57,6 +57,12 @@ enum QuickLookPresenter {
+         #if targetEnvironment(macCatalyst)
+         if MacFileWindow.open(url) { return }   // [mac-files] a window of its own on the Mac, not a sheet
+         #endif
++        #if !targetEnvironment(macCatalyst)
++        if SpreadsheetController.opens(url) {
++            SpreadsheetController.present(url, from: controller) { quickLook(url: url, from: $0) }
++            return
++        }
++        #endif
+         // A photo opens in a viewer it can be flung out of (Quick Look takes no swipe to close).
+         if LocalPhotoViewer.opens(url) {
+             LocalPhotoViewer.present(url, from: controller) { [weak controller] in

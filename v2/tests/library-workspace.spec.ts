@@ -134,7 +134,7 @@ test('workbook sheets sort and filter cached values at minimum size, with a safe
   await dialog.getByLabel('Filter rows').fill('birch')
   await expect(dialog.locator('tbody tr')).toHaveCount(1)
   await expect(dialog.getByRole('button',{name:'Copy filtered rows'})).toBeVisible()
-  await dialog.getByRole('combobox',{name:'Sheet',exact:true}).selectOption({label:'Budget'})
+  await dialog.getByRole('tab',{name:'Budget',exact:true}).click()
   await expect(dialog.locator('tbody')).toContainText('25.00%')
   await expect(dialog.locator('tbody')).toContainText('2026')
   await expect(dialog.locator('tbody')).not.toContainText('1/4')

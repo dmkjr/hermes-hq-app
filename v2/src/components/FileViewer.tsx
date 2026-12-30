@@ -14,6 +14,7 @@ import {Button,Dialog,Feedback,Spinner,copy} from './ui'
 import {formatBytes} from './Message'
 import {NoteReader} from './NoteReader'
 import {TablePreview,WorkbookPreview} from './TablePreview'
+import {isTable} from './tableGrid'
 import {PhotoMarkup} from './PhotoMarkup'
 import {MediaPlayer,releasePreview} from './MediaPlayer'
 import {inspectAttachment} from './inspectAttachment'
@@ -259,7 +260,7 @@ export function FileViewer(){
     hasLink: link,
   })
   const leave=()=>{if(displace&&origin&&sourceSid)void selectBot(origin.profile,sourceSid);else modal()}
-  return <Dialog label={linked?.name||file.name} className="file-dialog" header onClose={()=>{chooseDisplace(false);draftChanged?askDiscard(true):modal()}}
+  return <Dialog label={linked?.name||file.name} className={"file-dialog"+(isTable(file.name)?" sheet-file":"")} header onClose={()=>{chooseDisplace(false);draftChanged?askDiscard(true):modal()}}
     footer={discard?<div className="file-tools" role="alert"><span>{uiText("Discard unsaved edits?")}</span>
       <button className="secondary" onClick={()=>askDiscard(false)}>{uiText("Keep editing")}</button>
       <button className="secondary danger" onClick={leave}>{uiText("Discard")}</button>

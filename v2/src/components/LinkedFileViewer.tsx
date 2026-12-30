@@ -15,6 +15,7 @@ import { releasePreview } from './MediaPlayer'
 import { formatBytes, MarkdownBody } from './Message'
 import { PhotoMarkup } from './PhotoMarkup'
 import { TablePreview, WorkbookPreview } from './TablePreview'
+import { isTable } from './tableGrid'
 import { arriving, cancelTransfer, follow, newTransfer, useTransfers } from '../transfers'
 import { TransferWords } from './TransferWords'
 import { Button, Dialog, Feedback, Spinner } from './ui'
@@ -86,7 +87,7 @@ export function LinkedFileViewer({ file, close }: { file: LinkedFile; close: () 
   return (
     <Dialog
       label={file.name}
-      className="file-dialog"
+      className={'file-dialog' + (isTable(file.name) ? ' sheet-file' : '')}
       header
       onClose={() => (edited && !discard ? ask(true) : close())}
       footer={
