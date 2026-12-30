@@ -1,0 +1,89 @@
+diff --git a/App/Notifications/AppModel+Notifications.swift b/App/Notifications/AppModel+Notifications.swift
+index 79d4b1f..c21104d 100644
+--- a/App/Notifications/AppModel+Notifications.swift
++++ b/App/Notifications/AppModel+Notifications.swift
+@@ -566,7 +566,7 @@ extension AppModel {
+         let observed = hub.epoch
+         if failed {
+             hub.observeSecondaryTurnEnd(accountId: secondaryAccount.id, runtime: event.sessionId, seq: event.seq,
+-                                        failed: true, text: text, entry: entry)
++                                        failed: true, text: text, entry: entry, replayed: event.replayed)
+             return
+         }
+         // Secondary sockets must not bypass #966. Resolve history and roster on the emitting gateway,
+@@ -583,7 +583,7 @@ extension AppModel {
+                   self.gatewayPool.context(for: secondaryAccount.id) === context,
+                   context?.client === client else { return }
+             hub.observeSecondaryTurnEnd(accountId: secondaryAccount.id, runtime: event.sessionId, seq: event.seq,
+-                                        failed: false, text: text, entry: entry, countsAsUnread: forYou)
++                                        failed: false, text: text, entry: entry, countsAsUnread: forYou, replayed: event.replayed)
+         }
+     }
+ 
+@@ -617,7 +617,7 @@ extension AppModel {
+         let hub = NotificationHub.shared
+         let observed = hub.epoch
+         if failed {
+-            hub.observeTurnEnd(runtime: event.sessionId, seq: event.seq, failed: true, text: text, entry: entry)
++            hub.observeTurnEnd(runtime: event.sessionId, seq: event.seq, failed: true, text: text, entry: entry, replayed: event.replayed)
+             return
+         }
+         // The legacy local-alert lane can badge while the app is away, independently of refreshBadge(). Do not let
+diff --git a/App/Notifications/NotificationHub.swift b/App/Notifications/NotificationHub.swift
+index 1a09b85..a3b81b9 100644
+--- a/App/Notifications/NotificationHub.swift
++++ b/App/Notifications/NotificationHub.swift
+@@ -366,7 +366,9 @@ import UIKit
+     }
+ 
+     /// A frame's event from the gateway socket for a chat the directory knows (`runtime`): a finished or failed reply.
+-    func observeTurnEnd(runtime: String, seq: Int?, failed: Bool, text: String, entry: Entry?, countsAsUnread: Bool = true) {
++    /// [reconnect-replay] `replayed`: it ended while the app was away, so an add-on that alerts it has told it by then.
++    func observeTurnEnd(runtime: String, seq: Int?, failed: Bool, text: String, entry: Entry?, countsAsUnread: Bool = true,
++                        replayed: Bool = false) {
+         guard failed || (countsAsUnread && NotificationReplyContent.counts(text: text,
+             own: .init(profile: entry?.profile ?? "", name: "", head: nil), seats: [])) else { return }
+         let kind = failed ? "turnError" : "message.complete"
+@@ -377,8 +379,8 @@ import UIKit
+         let key = prefix + event
+         guard remember(key, owner: entry?.owner ?? PushRegistrar.shared.owner, diagnostic: event) else { return }
+         // Once the gateway's push plugin delivers these, local copies would duplicate them (its push still peeks here).
+-        guard (failed && tellsFailure(entry)) || !remoteDelivers(kind, entry?.owner ?? PushRegistrar.shared.owner) else {
+-            if !failed { scheduleFallback(runtime: runtime, text: NotificationText.preview(text), entry: entry) }
++        guard (failed && !replayed && tellsFailure(entry)) || !remoteDelivers(kind, entry?.owner ?? PushRegistrar.shared.owner) else {
++            if !failed, !replayed { scheduleFallback(runtime: runtime, text: NotificationText.preview(text), entry: entry) }
+             AppLog.trace("notify", "local \(kind) \(AppLog.tag(runtime)) skipped: push plugin delivers it")
+             return
+         }
+@@ -396,7 +398,7 @@ import UIKit
+     /// Secondary sockets defer to that owner's APNs registration. Without a relay,
+     /// the local fallback uses the same owner/session/event key as a primary socket.
+     func observeSecondaryTurnEnd(accountId: String, runtime: String, seq: Int?, failed: Bool, text: String, entry: Entry,
+-                                 countsAsUnread: Bool = true) {
++                                 countsAsUnread: Bool = true, replayed: Bool = false) {
+         guard failed || (countsAsUnread && NotificationReplyContent.counts(text: text,
+             own: .init(profile: entry.profile, name: "", head: nil), seats: [])) else { return }
+         let kind = failed ? "turnError" : "message.complete"
+@@ -405,8 +407,8 @@ import UIKit
+         let event = "\(runtime):\(seq.map(String.init) ?? String(text.hashValue)):\(kind)"
+         let key = "\(scope):\(event)"
+         guard remember(key, owner: entry.owner, diagnostic: "gw:\(accountId):\(event)") else { return }
+-        if !(failed && tellsFailure(entry)), remoteDelivers(kind, entry.owner) {
+-            if !failed { scheduleFallback(runtime: runtime, text: NotificationText.preview(text), entry: entry) }
++        if !(failed && !replayed && tellsFailure(entry)), remoteDelivers(kind, entry.owner) {
++            if !failed, !replayed { scheduleFallback(runtime: runtime, text: NotificationText.preview(text), entry: entry) }
+             return
+         }
+         let session = entry.stored.isEmpty ? runtime : entry.stored
+diff --git a/HermesKit/Chat/LiveChatSession+ReturnRead.swift b/HermesKit/Chat/LiveChatSession+ReturnRead.swift
+index eafce75..c4a91c3 100644
+--- a/HermesKit/Chat/LiveChatSession+ReturnRead.swift
++++ b/HermesKit/Chat/LiveChatSession+ReturnRead.swift
+@@ -108,6 +108,7 @@ extension LiveChatSession {
+         let told = parked.enumerated().filter { $1.sessionId == rid && $1.seq != nil && ($0 < answered || $1.replayed) }.map(\.element)
+         // A replay held up to the turn's end says itself how far it goes. Anything less may still be on its way: ask.
+         if let end = told.last(where: { Self.isTurnFrame($0.type) }), end.type == "message.complete" {
++            adoptSeqEpoch(end.replayEpoch)     // [reconnect-replay]
+             lastSeq = max(lastSeq ?? 0, told.compactMap(\.seq).max() ?? 0)
+             return
+         }

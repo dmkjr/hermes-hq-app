@@ -1,0 +1,279 @@
+diff --git a/HermesKit/Chat/LiveChatSession+Events.swift b/HermesKit/Chat/LiveChatSession+Events.swift
+index 77292b4..33df195 100644
+--- a/HermesKit/Chat/LiveChatSession+Events.swift
++++ b/HermesKit/Chat/LiveChatSession+Events.swift
+@@ -125,9 +125,17 @@ extension LiveChatSession {
+         }
+     }
+ 
++    /// [reconnect-replay] A chat's own epoch seen with a seq. Another one than before counts from 1 again, so the cursor goes.
++    func adoptSeqEpoch(_ own: String?) {
++        guard let own, own != seqEpoch else { return }
++        if seqEpoch != nil { lastSeq = nil }
++        seqEpoch = own
++    }
++
+     /// Dispatch with seq dedupe (04 §7.5); replayed and parked frames come through here too.
+     func dispatch(_ event: GatewayEvent) {
+         if let seq = event.seq {
++            adoptSeqEpoch(event.replayEpoch)
+             if let last = lastSeq, seq <= last {
+                 LeftChatProbe.of(self).stale += 1   // [diagnostics] counted
+                 if !event.type.hasSuffix(".delta") {
+@@ -194,13 +202,26 @@ extension LiveChatSession {
+         return TranscriptMerge.texts(messages[i].parts) == text
+     }
+ 
+-    func releaseParked() {
++    /// [reconnect-replay] `after`: the answer that attached a chat just built from its stored rows. What a session authority
++    /// told again up to there is in those rows and would show twice, so only the cursor moves past it. A turn's end still
++    /// counts when it came last: the rows may be older.
++    func releaseParked(after answer: JSONValue? = nil) {
+         let frames = parked
+         parked = []
+         if !frames.isEmpty {
+             AppLog.trace("turn", "parked frames released \(logIds): \(frames.count) held during open/reconnect, \(frames.filter { $0.sessionId == runtimeSessionId || $0.sessionId.isEmpty }.count) for this runtime")
+         }
+-        for frame in frames where frame.sessionId.isEmpty || heldFrameIsMine(frame) { dispatch(frame) }
++        let own = answer?["replay_epoch"]?.string, attached = answer?["last_sequence"]?.int ?? 0
++        func stored(_ frame: GatewayEvent) -> Bool {
++            frame.replayed && own != nil && frame.replayEpoch == own && (frame.seq ?? .max) <= attached && Self.isTurnFrame(frame.type)
++        }
++        let end = frames.last(where: stored).flatMap { ["message.complete", "error"].contains($0.type) ? $0.seq : nil }
++        for frame in frames where frame.sessionId.isEmpty || heldFrameIsMine(frame) {
++            if stored(frame), let seq = frame.seq, seq != end {
++                adoptSeqEpoch(own)
++                lastSeq = max(lastSeq ?? 0, seq)
++            } else { dispatch(frame) }
++        }
+     }
+ 
+     /// A frame set aside meanwhile is this chat's: its runtime's, or the `error` that follows a failed resume hydration
+diff --git a/HermesKit/Chat/LiveChatSession+Sync.swift b/HermesKit/Chat/LiveChatSession+Sync.swift
+index 1e03a9d..bc97f01 100644
+--- a/HermesKit/Chat/LiveChatSession+Sync.swift
++++ b/HermesKit/Chat/LiveChatSession+Sync.swift
+@@ -1207,6 +1207,7 @@ extension LiveChatSession {
+         if let held = heldEpoch, let epoch, held != epoch {   // backend restarted: replay impossible
+             AppLog.trace("chat", "ready \(logIds): replay epoch changed (gateway restarted), cursor \(lastSeq.map(String.init) ?? "-") dropped, side tasks lost")
+             lastSeq = nil
++            seqEpoch = nil
+             observedChange = nil; gapRetry?.cancel(); gapRetry = nil; gapBackoff = 0
+             changeCursor = nil; lastTargetedPass = nil; lastCompletedRow = nil
+             foreignRowHint = nil; turnCursor = nil; previousTurnCursor = nil
+@@ -1268,7 +1269,7 @@ extension LiveChatSession {
+                 AppLog.trace("chat", "reconnect \(logIds) gen \(generation) ended: caught up=\(caughtUp), tail read=\(readTail), settled away=\(settledAway), activate timed out=\(activateTimedOut), parked \(parked.count), cursor \(lastSeq.map(String.init) ?? "-"), rows=\(messages.count), \(AppLog.ms(since: reconnectStart)) ms")
+                 reconnectEnded(caughtUp: caughtUp, snapshot: snapshot, activateTimedOut: activateTimedOut)   // [offline] §6.3, §6.5
+                 parking = false
+-                releaseParked()
++                releaseParked(after: readTail && lastSeq == nil ? snapshot : nil)   // [reconnect-replay] rows only, no place of its own
+                 reconcileUnconfirmedSends(reconnectEnd: true)   // a send whose answer was lost may be stored by now
+                 if let snap = settleAfterParked {
+                     flushDeltas()
+@@ -1369,7 +1370,8 @@ extension LiveChatSession {
+         if !needRest, let rid = runtimeSessionId, let cursor = lastSeq {
+             await Task.yield()
+             guard current() else { return }
+-            let replayed = parked.filter { $0.sessionId == rid }.compactMap(\.seq)
++            // [reconnect-replay] A chat that counts from 1 again covers nothing after a cursor of the count before.
++            let replayed = parked.filter { $0.sessionId == rid && (seqEpoch == nil || $0.replayEpoch == seqEpoch) }.compactMap(\.seq)
+             if let first = replayed.min(), cursor == Int.max || first <= cursor + 1 { coveredByReplay = true }
+             // The connection asked from at or before our cursor and handed over everything after it, even when that was
+             // nothing (an empty replay leaves nothing parked).
+@@ -1384,21 +1386,22 @@ extension LiveChatSession {
+         if !needRest, !coveredByReplay, let rid = runtimeSessionId, let cursor = lastSeq {
+             var params: [String: JSONValue] = ["session_id": .string(rid), "last_seen": .number(Double(cursor))]
+             if let profileParam { params["profile"] = .string(profileParam) }
++            if let seqEpoch { params["replay_epoch"] = .string(seqEpoch) }     // [reconnect-replay]
+             do {
+                 let result = try await client.call("session.events.since", .object(params), timeout: .seconds(10))
+                 guard current() else { return }
+-                if let epoch = result["epoch"]?.string, let held = heldEpoch, epoch != held {
++                let own = result["replay_epoch"]?.string     // [reconnect-replay] the chat's own epoch, not the gateway's
++                if let epoch = own ?? result["epoch"]?.string, let held = own == nil ? heldEpoch : seqEpoch, epoch != held {
+                     AppLog.trace("chat", "reconnect events.since \(logIds): epoch changed, cursor dropped, REST read")
+-                    heldEpoch = epoch
++                    if own == nil { heldEpoch = epoch } else { seqEpoch = epoch }
+                     lastSeq = nil
+                     needRest = true
+                 } else {
+                     AppLog.trace("chat", "reconnect events.since \(logIds) from \(cursor): \(result["events"]?.array?.count ?? 0) events, latest \(result["latest_seq"]?.int.map(String.init) ?? "-"), truncated=\(result["truncated"]?.bool == true)\(result["truncated"]?.bool == true ? " → cursor moves to latest, REST read is the truth" : "")")
+                     noteCatchUp("since \(result["events"]?.array?.count ?? 0)\(result["truncated"]?.bool == true ? " truncated" : "")")
+                     for raw in result["events"]?.array ?? [] {
+-                        guard let type = raw["type"]?.string else { continue }
+-                        let event = GatewayEvent(type: type, sessionId: raw["session_id"]?.string ?? rid,
+-                                                 seq: raw["seq"]?.int, payload: raw["payload"] ?? .null)
++                        guard var event = RPCFrame.event(from: raw) else { continue }
++                        if event.sessionId.isEmpty { event.sessionId = rid }
+                         if event.sessionId == rid { dispatch(event) }
+                     }
+                     if result["truncated"]?.bool == true {
+@@ -1509,7 +1512,8 @@ extension LiveChatSession {
+             AppLog.trace("chat", "adopt cursor \(logIds): no latest seq taken (read failed or state moved)")
+             return
+         }
+-        if let epoch = result["epoch"]?.string { heldEpoch = epoch }
++        if let own = result["replay_epoch"]?.string { seqEpoch = own }         // [reconnect-replay]
++        else if let epoch = result["epoch"]?.string { heldEpoch = epoch }
+         AppLog.trace("chat", "adopt cursor \(logIds): \(latest) (frames up to it now stale)")
+         lastSeq = latest
+         noteCatchUp("cursor \(latest)")
+diff --git a/HermesKit/Chat/LiveChatSession.swift b/HermesKit/Chat/LiveChatSession.swift
+index 7cbfda3..73469ef 100644
+--- a/HermesKit/Chat/LiveChatSession.swift
++++ b/HermesKit/Chat/LiveChatSession.swift
+@@ -569,6 +569,9 @@ final class LiveChatSession: ChatSessionModel {
+     var tailReadApplied = 0               // the newest-started tail read applied so far
+     var lastSeq: Int?
+     var heldEpoch: String?
++    /// [reconnect-replay] The epoch `lastSeq` counts in, where the chat has its own (a session authority). `heldEpoch` is
++    /// the gateway process's: only that one says the gateway restarted.
++    var seqEpoch: String?
+     var everReady = false
+     var perfFeatures: PerformanceFeatures?
+     var changeEvents = true
+@@ -1175,7 +1178,7 @@ final class LiveChatSession: ChatSessionModel {
+         tailSettled(snapshot)            // [offline] §6.3: an open that settles on an unsaved reply rechecks it
+         openSettled = true
+         parking = false
+-        releaseParked()
++        releaseParked(after: snapshot)
+         LeftChatProbe.chatOpened(self)   // [diagnostics] a reply the screen that left a moment ago never showed
+         if messages.isEmpty && restFailed && (snapshot == nil || chatGone) {
+             openError = chatGone ? "This chat is no longer on your gateway." : "Couldn't load this chat."
+diff --git a/HermesKit/Contracts.swift b/HermesKit/Contracts.swift
+index 3bc2693..791777a 100644
+--- a/HermesKit/Contracts.swift
++++ b/HermesKit/Contracts.swift
+@@ -198,6 +198,8 @@ nonisolated struct GatewayEvent: Sendable {
+     var generation: Int? = nil
+     /// Authority events may settle a queued input while another turn is still running.
+     var admissionId: String? = nil
++    /// [reconnect-replay] The chat's own epoch, which `seq` counts in. Only a session authority sends it with an event.
++    var replayEpoch: String? = nil
+     // Provenance is local transport metadata, never a payload field chosen by a tool.
+     var socketEpoch: Int?
+     var route: ApprovalSocket.Route?
+diff --git a/HermesKit/Net/ConnectionSupport.swift b/HermesKit/Net/ConnectionSupport.swift
+index 79dc9da..a0f6fa7 100644
+--- a/HermesKit/Net/ConnectionSupport.swift
++++ b/HermesKit/Net/ConnectionSupport.swift
+@@ -279,6 +279,9 @@ nonisolated enum PathChange: Equatable, Sendable {
+ nonisolated struct ReplayBook: Sendable {
+     private(set) var epoch: String?
+     private(set) var cursors: [String: Int] = [:]
++    /// [reconnect-replay] The epoch each cursor counts in, where the chat has its own (a session authority). `epoch` is
++    /// the gateway process's: asked with that one, the authority answers "truncated" every time.
++    private(set) var sessionEpochs: [String: String] = [:]
+     private var order: [String] = []                 // least recently active first
+     private var parked: [String: [GatewayEvent]] = [:]
+     /// The bytes each parked session holds, so releasing one session lowers `parkedBytes` by its own share (the
+@@ -301,7 +304,7 @@ nonisolated struct ReplayBook: Sendable {
+     /// recently active first, and starts parking their live frames.
+     mutating func ready(epoch newEpoch: String?) -> [String] {
+         parked.removeAll(); parkedSizes.removeAll(); parkedCount = 0; parkedBytes = 0
+-        if newEpoch == nil || (epoch != nil && epoch != newEpoch) { cursors.removeAll(); order.removeAll() }
++        if newEpoch == nil || (epoch != nil && epoch != newEpoch) { _ = forgetCursors() }
+         epoch = newEpoch
+         let sessions = Array(order.reversed())
+         for session in sessions { parked[session] = [] }
+@@ -338,11 +341,16 @@ nonisolated struct ReplayBook: Sendable {
+     /// A replayed (or released) event: delivered once, only past the session's cursor.
+     mutating func accept(_ event: GatewayEvent) -> GatewayEvent? {
+         guard let seq = event.seq, !event.sessionId.isEmpty else { return event }
++        if let own = event.replayEpoch {
++            // A new epoch counts from 1 again: the old cursor says nothing about it.
++            if let held = sessionEpochs[event.sessionId], held != own { cursors[event.sessionId] = nil }
++            sessionEpochs[event.sessionId] = own
++        }
+         if let last = cursors[event.sessionId], seq <= last { return nil }
+         cursors[event.sessionId] = seq
+         order.removeAll { $0 == event.sessionId }
+         order.append(event.sessionId)
+-        if order.count > Self.cursorBudget { cursors[order.removeFirst()] = nil }
++        if order.count > Self.cursorBudget { truncated(order[0]) }
+         return event
+     }
+ 
+@@ -371,12 +379,13 @@ nonisolated struct ReplayBook: Sendable {
+     /// `session.events.since` answered with another epoch: the gateway restarted under us.
+     mutating func epochChanged(to newEpoch: String) {
+         epoch = newEpoch
+-        cursors.removeAll(); order.removeAll()
++        _ = forgetCursors()
+     }
+ 
+     /// The gap could not be replayed (`truncated: true`): forget this session's cursor.
+     mutating func truncated(_ session: String) {
+         cursors[session] = nil
++        sessionEpochs[session] = nil
+         order.removeAll { $0 == session }
+     }
+ 
+@@ -384,7 +393,7 @@ nonisolated struct ReplayBook: Sendable {
+     /// that had one, so their chats can re-read their transcripts.
+     mutating func forgetCursors() -> [String] {
+         let sessions = Array(order.reversed())
+-        cursors.removeAll(); order.removeAll()
++        cursors.removeAll(); sessionEpochs.removeAll(); order.removeAll()
+         return sessions
+     }
+ 
+diff --git a/HermesKit/Net/GatewayConnection.swift b/HermesKit/Net/GatewayConnection.swift
+index 31f80ae..990213a 100644
+--- a/HermesKit/Net/GatewayConnection.swift
++++ b/HermesKit/Net/GatewayConnection.swift
+@@ -1081,7 +1081,7 @@ actor GatewayConnection {
+             var profiles: [String: String] = [:]
+             for s in sessions {
+                 if let seq = book.cursors[s] { watermarks[s] = seq }
+-                if let ep = book.epoch { sessionEpochs[s] = ep }
++                if let ep = book.sessionEpochs[s] ?? book.epoch { sessionEpochs[s] = ep }   // [reconnect-replay] the chat's own
+                 if let prof = sessionProfiles.value(for: s) { profiles[s] = prof }
+             }
+             let id = nextId
+@@ -1167,9 +1167,11 @@ actor GatewayConnection {
+         do {
+             var params: [String: JSONValue] = ["session_id": .string(session), "last_seen": .number(Double(last))]
+             if let profile = sessionProfiles.value(for: session) { params["profile"] = .string(profile) }
++            if let own = book.sessionEpochs[session] { params["replay_epoch"] = .string(own) }   // [reconnect-replay]
+             let result = try await send("session.events.since", .object(params), timeout: .seconds(10), epoch: epoch)
+             guard epoch == socketEpoch else { return }
+-            if let answered = result["epoch"]?.string, let held = book.epoch, answered != held {
++            // [reconnect-replay] With `replay_epoch` the answer's epoch is this chat's own, never the gateway's.
++            if result["replay_epoch"]?.string == nil, let answered = result["epoch"]?.string, let held = book.epoch, answered != held {
+                 AppLog.trace("stream", "replay \(AppLog.tag(session)) from seq \(last): epoch changed, cursors dropped")
+                 book.epochChanged(to: answered)
+                 return
+@@ -1205,6 +1207,11 @@ actor GatewayConnection {
+     }
+ 
+     private func deliverLive(_ event: GatewayEvent, size: Int) {
++        var event = event
++        // [reconnect-replay] What a chat did between its replay and its first resume on this socket: the authority writes
++        // it just before that resume's answer. Catch-up like the replay itself.
++        if event.replayEpoch != nil, replayedFrom[event.sessionId] != nil,
++           approvalSocket?.subscriptions.keys.contains(where: { $0.session == event.sessionId }) == false { event.replayed = true }
+         if published, book.hasGap(event) {
+             // Lossless: hold this session and fetch what it missed from the gateway's ring, as on a reconnect.
+             AppLog.trace("stream", "gap \(AppLog.tag(event.sessionId)): seq \(event.seq ?? -1) after \(book.cursors[event.sessionId] ?? -1), replaying")
+diff --git a/HermesKit/Net/RPCFrame.swift b/HermesKit/Net/RPCFrame.swift
+index 8466730..3641e01 100644
+--- a/HermesKit/Net/RPCFrame.swift
++++ b/HermesKit/Net/RPCFrame.swift
+@@ -51,6 +51,7 @@ nonisolated enum RPCFrame: Sendable {
+         if let number = params["seq"] as? NSNumber, !number.isBool { seq = number.intValue }
+         var event = GatewayEvent(type: type, sessionId: session, seq: seq, payload: JSONValue(foundation: params["payload"] ?? NSNull()))
+         event.admissionId = params["admission_id"] as? String
++        event.replayEpoch = params["replay_epoch"] as? String
+         if let number = params["execution_generation"] as? NSNumber, !number.isBool { event.generation = number.intValue }   // [authority]
+         return event
+     }
+@@ -60,6 +61,7 @@ nonisolated enum RPCFrame: Sendable {
+         var event = GatewayEvent(type: type, sessionId: object["session_id"]?.string ?? "", seq: object["seq"]?.int,
+                                  payload: object["payload"] ?? .null)
+         event.admissionId = object["admission_id"]?.string
++        event.replayEpoch = object["replay_epoch"]?.string
+         event.generation = object["execution_generation"]?.int   // [authority]
+         return event
+     }
