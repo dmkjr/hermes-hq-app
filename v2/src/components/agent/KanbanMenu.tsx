@@ -50,7 +50,7 @@ export function useCardMenu({
               {
                 label: uiText(quick),
                 icon: quick === 'Unblock' ? Play : quick === 'Reopen' ? RotateCcw : ArrowRightCircle,
-                action: send({ status, lane: 'ready' }),
+                action: send(quick === 'Unblock' ? { status, action: 'unblock' } : { status, lane: 'ready' }),
               },
             ]
           : []),

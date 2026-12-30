@@ -48,7 +48,7 @@ export function menuLanes(status: string) {
 export type CardRequest = { status: string } & (
   | { lane: string }
   | { assign: string }
-  | { action: 'archive' | 'delete' }
+  | { action: 'archive' | 'delete' | 'unblock' }
 )
 export function requestedChange(task: TaskDetail, request: CardRequest): TaskChange | undefined {
   const { revision, status } = task
@@ -56,6 +56,8 @@ export function requestedChange(task: TaskDetail, request: CardRequest): TaskCha
   if ('lane' in request) return cardMove(task, request.lane)
   if ('assign' in request) return status === 'archived' ? undefined
     : { action: 'assign', revision, assignee: request.assign }
+  if (request.action === 'unblock')
+    return status === 'blocked' || status === 'scheduled' ? { action: 'unblock', revision } : undefined
   if (request.action === 'delete') return { action: 'delete', revision, ...(status !== 'archived' && { from: status }) }
   return status === 'running' || status === 'archived' ? undefined : { action: 'archive', revision, from: status }
 }
