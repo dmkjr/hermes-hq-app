@@ -1205,9 +1205,42 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
    const rows=new Map(chats.pending?seededRows:undefined)
    if(chats.pending&&fastRows?.owner===key)for(const [profile,list] of fastRows.rows)rows.set(profile,list)
    for(const [profile,page] of chats.value?.results??[])if(page.owner===key)rows.set(profile,page.rows)
+   if(selected&&group){
+     const allowed=new Set(chatProfiles)
+     for(const [threadKey,t] of Object.entries(threads)){
+       if(!t||t.branch||t.archived||t.readonly||t.error&&!t.rows.some(m=>m.delivery))continue
+       const profile=t.profile
+       if(!allowed.has(profile))continue
+       const sid=t.sid
+       if(!sid||pendingSet.has(pairKey(profile,sid)))continue
+       const existing=rows.get(profile)
+       if(existing?.some(r=>r.id===sid))continue
+       if(!t.running&&!chatWorking(cards,t)&&!t.prompts.length&&!draftInList(threadKey,t)&&!needs.has(threadKey)&&!t.rows.length)continue
+       const marks=sessionListMarks(profile)
+       const candidate:SessionRow={
+         id:sid,
+         session_id:sid,
+         title:t.title||'New chat',
+         started_at:t.rows[0]?.time??Date.now(),
+         last_active_at:t.rows.at(-1)?.time??Date.now(),
+         cwd:t.cwd??null,
+         project_id:t.projectId??null,
+         source:t.source||marks[sid]?.source||'gui',
+         message_count:t.rows.length,
+         running:t.running,
+         unread:t.unread,
+       }
+       const profileHolders=group.filter(h=>h.profile===profile)
+       const matched=home
+         ? homeConversations([candidate],[],marks,row=>findProject.current(profile,row))
+         : projectConversations(profile,key,projectRootsList,[candidate],[],marks,projectFolders,
+             {rows:[],member:id=>projectFolders.has(membership?.[JSON.stringify([profile,id])]??'')},profileHolders.map(h=>h.item.id))
+       if(matched.length)rows.set(profile,[...matched,...(existing??[])])
+     }
+   }
    for(const [profile,list] of rows)rows.set(profile,list.filter(r=>!pendingSet.has(pairKey(profile,r.id))))
    return rows
- },[chats.value,chats.pending,seededRows,fastRows,key,pendingSet])
+ },[chats.value,chats.pending,seededRows,fastRows,selected,group,chatProfiles,threads,cards,needs,home,key,projectRootsList,projectFolders,membership,pendingSet])
  const mergedProfiles=useMemo(()=>[...rowsByProfile.keys()],[rowsByProfile])
  const mergedRowsKey=useMemo(
    ()=>JSON.stringify([...rowsByProfile].map(([id,rows])=>[id,rows.filter(ordinaryChat).map(r=>r.id)])),
