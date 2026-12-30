@@ -7,7 +7,7 @@ import test, { type TestContext } from 'node:test'
 import { agentOperations } from '../electron/agent'
 import { Profiles } from '../electron/profiles'
 import { taskCalendar } from '../src/shared/taskSchedule'
-import { addonTask, hasTasks, prepareTasks } from './support/tasks'
+import { addonTask, hasTasks, keepsRepeatDay, prepareTasks } from './support/tasks'
 
 const profile = 'default'
 const timezone = 'America/Chicago'
@@ -65,7 +65,7 @@ async function fixture(t: TestContext) {
 test(
   'the gateway returns and stores the local clock immediately for old app and Bot completion requests',
   {
-    skip: !hasTasks,
+    skip: !keepsRepeatDay && 'The recurrence patch applies to HQ push 0.9.115 and later.',
   },
   async (t) => {
     const { ops, create, other, read, useUpdatedGateway } = await fixture(t)
@@ -78,6 +78,7 @@ test(
       ['weekdays', '2027-11-05T09:15:00-05:00', '2027-11-08T09:15:00-06:00'],
       ['weekly', '2027-03-07T09:15:00-06:00', '2027-03-14T09:15:00-05:00'],
       ['monthly', '2027-02-28T09:15:00-06:00', '2027-03-28T09:15:00-05:00'],
+      ['monthly', '2027-10-31T09:15:00-05:00', '2027-11-30T09:15:00-06:00'],
       ['yearly', '2026-03-10T09:15:00-05:00', '2027-03-10T09:15:00-06:00'],
       ['daily', '2027-03-13', '2027-03-14'],
     ]) {
@@ -98,6 +99,9 @@ test(
         )
       }
     }
+    const lastDay = await create('2027-01-31T09:15:00-06:00', 'monthly')
+    assert.equal(other(lastDay.id, { status: 'done' }).task.due, '2027-02-28T09:15:00-06:00')
+    assert.equal(other(lastDay.id, { status: 'done' }).task.due, '2027-03-31T09:15:00-05:00')
     const gap = await create('2027-03-13T02:30:00-06:00')
     assert.equal(other(gap.id, { status: 'done' }, 2).task.due, '2027-03-15T02:30:00-05:00')
     const moved = await create('2027-03-13T09:15:00-06:00')
@@ -129,7 +133,7 @@ test(
       ['weekdays', '2027-11-05T09:15:00-05:00', '2027-11-08T09:15:00-06:00', 1],
       ['daily', '2027-02-12T09:15:00-06:00', '2027-03-14T09:15:00-05:00', 30],
       ['weekly', '2027-03-07T09:15:00-06:00', '2027-03-14T09:15:00-05:00', 1],
-      ['monthly', '2027-01-31T09:15:00-06:00', '2027-03-28T09:15:00-05:00', 2],
+      ['monthly', '2027-01-31T09:15:00-06:00', `2027-03-${keepsRepeatDay ? 31 : 28}T09:15:00-05:00`, 2],
       ['yearly', '2026-03-10T09:15:00-05:00', '2027-03-10T09:15:00-06:00', 1],
     ] as const) {
       const task = await create(due, repeat)
@@ -321,7 +325,7 @@ from typing import Callable
 import re
 CUSTOM_REPEAT = re.compile(r"(every|after):([1-9][0-9]{0,2}):(day|week|month|year)s?")
 REPEATS = {"daily"}
-def roll_forward(due, repeat, now=None):
+def roll_forward(due, repeat, now=None, day=None):
     return (datetime.fromisoformat(due) + timedelta(days=1)).isoformat()
 ${helpers}
 task = dict(rev=3, who="me", due="2027-03-10T09:15:00-06:00", repeat="daily",

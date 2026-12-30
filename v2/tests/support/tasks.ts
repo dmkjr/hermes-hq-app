@@ -1,6 +1,6 @@
 import type { ElectronApplication, Page } from '@playwright/test'
 import { execFileSync } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { copyFile, mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { HQTask, TaskFields } from '../../src/shared/tasks'
@@ -10,6 +10,8 @@ const local = localSource()
 const plugin = 'hermes-hq-push'
 const source = join(local?.base ?? '', 'plugins', plugin)
 export const hasTasks = Boolean(local && existsSync(join(source, 'tasks.py')))
+// From 0.9.115 a monthly task due on the 31st goes back to the 31st after February. Older add-ons leave it on the 28th.
+export const keepsRepeatDay = hasTasks && readFileSync(join(source, 'tasks.py'), 'utf8').includes('repeat_day')
 
 // Run the real add-on against a disposable store. No configuration, database,
 // messaging hooks or model calls from the development machine participate.

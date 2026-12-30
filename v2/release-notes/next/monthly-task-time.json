@@ -1,0 +1,9 @@
+{
+  "for": [
+    "mac",
+    "windows"
+  ],
+  "kind": "fixed",
+  "title": "Monthly tasks on the 31st",
+  "detail": "With HQ push add-on 0.9.115, a monthly task due on the 31st keeps its time of day when you tick it off on another device."
+}

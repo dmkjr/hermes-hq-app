@@ -1,7 +1,8 @@
 diff --git a/hermes-hq-push/tasks.py b/hermes-hq-push/tasks.py
+index 299a266..d5c961a 100644
 --- a/hermes-hq-push/tasks.py
 +++ b/hermes-hq-push/tasks.py
-@@ -51,6 +51,7 @@
+@@ -52,6 +52,7 @@ log = logging.getLogger("hermes-hq-push")
  WHO = ("me", "bot", "together")
  STATUSES = ("open", "working", "ready", "needs_you", "done")
  OPEN_STATUSES = ("open", "working")
@@ -9,7 +10,7 @@ diff --git a/hermes-hq-push/tasks.py b/hermes-hq-push/tasks.py
  REPEATS = ("daily", "weekdays", "weekly", "monthly", "yearly")
  MADE_KINDS = ("file", "link", "note")
  LOG_CAP = 50
-@@ -540,7 +541,18 @@
+@@ -564,7 +565,18 @@ def roll_forward(due, repeat: str, now: Callable[[], float] = time.time, day: in
      week/month/year. An unparsable or missing due date rolls from now instead of blocking the reopen."""
      parsed = _parse_due(due)
      base, has_time = parsed if parsed else (datetime.fromtimestamp(now(), tz=timezone.utc), False)
@@ -29,12 +30,10 @@ diff --git a/hermes-hq-push/tasks.py b/hermes-hq-push/tasks.py
          nxt = base + timedelta(days=1)
      elif repeat == "weekly":
          nxt = base + timedelta(days=7)
-@@ -555,6 +567,100 @@
-     else:
-         return due
+@@ -581,6 +593,100 @@ def roll_forward(due, repeat: str, now: Callable[[], float] = time.time, day: in
      return nxt.isoformat() if has_time else nxt.strftime("%Y-%m-%d")
-+
-+
+ 
+ 
 +def _edited_calendar(task: dict, updated: dict, patch: dict) -> None:
 +    """Keep provenance server-owned. Only accept a calendar for this exact edit."""
 +    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -64,14 +63,14 @@ diff --git a/hermes-hq-push/tasks.py b/hermes-hq-push/tasks.py
 +        pass
 +
 +
-+def _calendar_roll(task: dict, now: Callable[[], float]) -> str | None:
-+    """Honor the named calendar saved by the editor. Never infer a zone from a UTC offset."""
++def _calendar_roll(task: dict, now: Callable[[], float], day: int | None = None) -> str | None:
++    """Honor the named calendar saved by the editor. Never infer a zone from a UTC offset. ``day`` as in roll_forward."""
 +    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 +    due, repeat = task.get("due"), task["repeat"]
 +    source = task.get("source")
 +    saved = source.get("hq_recurrence") if isinstance(source, dict) else None
 +    custom = CUSTOM_REPEAT.fullmatch(repeat)
-+    following = roll_forward(due, repeat, now)
++    following = roll_forward(due, repeat, now, day)
 +    if not isinstance(saved, dict) or saved.get("repeat") != repeat or (repeat not in REPEATS and not custom):
 +        return following
 +    zone, rev, start = saved.get("zone"), saved.get("rev"), saved.get("due")
@@ -95,7 +94,7 @@ diff --git a/hermes-hq-push/tasks.py b/hermes-hq-push/tasks.py
 +            following = roll_forward(local_clock.isoformat(), "every:" + repeat.split(":", 1)[1], now)
 +        if due != start:
 +            later, pending = None, {}
-+            initial = roll_forward(start, repeat)
++            initial = roll_forward(start, repeat, day=day)
 +            for entry in reversed(task.get("log") or []):
 +                if not isinstance(entry, dict):
 +                    return following
@@ -106,7 +105,7 @@ diff --git a/hermes-hq-push/tasks.py b/hermes-hq-push/tasks.py
 +                    pending.setdefault((at, by), text[len("repeats: due "):])
 +                elif text == "Done" and (at, by) in pending:
 +                    current = pending.pop((at, by))
-+                    if (current != due if later is None else roll_forward(current, repeat) != later):
++                    if (current != due if later is None else roll_forward(current, repeat, day=day) != later):
 +                        return following
 +                    if current == initial:
 +                        break
@@ -127,10 +126,12 @@ diff --git a/hermes-hq-push/tasks.py b/hermes-hq-push/tasks.py
 +        return value
 +    except (ValueError, ZoneInfoNotFoundError, OverflowError, OSError):
 +        return following
- 
- 
++
++
  _FILLER = {"a", "an", "the", "to", "my", "our", "for", "of", "and", "on", "in", "at", "with", "some", "this",
-@@ -1100,7 +1206,7 @@
+            "that", "it", "me", "up"}
+ 
+@@ -1121,7 +1227,7 @@ class Store:
          # batch of tasks wait here for the person's tap (POST /tasks/offers/{id}).
          # goals (0.9.65): every goal, by position. The key being here says this add-on keeps goals.
          # goal_bots (0.9.66, goals.py): a goal's lead and helpers, its check-in and Goal Page; goal offers in `offers`.
@@ -139,7 +140,7 @@ diff --git a/hermes-hq-push/tasks.py b/hermes-hq-push/tasks.py
                  "sections": self.get_sections(), "pages": True, "ideas": self.new_ideas_count(),
                  "fields": True, "files": True, "lists": True, "offers": self.shown_offers(),
                  "goals": self.list_goals(), "goal_bots": True}
-@@ -1217,9 +1323,16 @@
+@@ -1238,9 +1344,16 @@ class Store:
              bot = None
          elif not bot:
              bot = _text(source.get("profile"), 64) or "default"
@@ -157,7 +158,7 @@ diff --git a/hermes-hq-push/tasks.py b/hermes-hq-push/tasks.py
          prep = bool(fields.get("prep")) and who in ("bot", "together")
          now = _iso(self.clock)
          row = {
-@@ -1618,6 +1731,9 @@
+@@ -1641,6 +1754,9 @@ class Store:
              updated["offer"] = dict(updated["offer"], kept=True)
          if updated.get("who") == "bot":
              updated["repeat"] = None   # bot work that repeats stays a Job
@@ -167,12 +168,12 @@ diff --git a/hermes-hq-push/tasks.py b/hermes-hq-push/tasks.py
          log_entries = list(updated.get("log") or [])
          status = patch.get("status")
          if status and status != task["status"]:
-@@ -1640,7 +1756,7 @@
-         if updated["status"] == "done" and updated["who"] in ("me", "together") and updated.get("repeat"):
-             # 0.9.53: a task they share with a bot repeats too. It opens again with every step unticked (the bot's
+@@ -1665,7 +1781,7 @@ class Store:
              # as well: its part is to do again), its status line cleared, and a start day moved on with its date.
--            next_due = roll_forward(updated.get("due"), updated["repeat"], self.clock)
-+            next_due = _calendar_roll(updated, self.clock)
              old_due, old_start = _parse_due(updated.get("due")), _parse_due(updated.get("starts"))
+             day = updated.get("repeat_day") or (old_due[0].day if old_due else None)
+-            next_due = roll_forward(updated.get("due"), updated["repeat"], self.clock, day)
++            next_due = _calendar_roll(updated, self.clock, day)
              new_due = _parse_due(next_due)
-             if old_due and old_start and new_due:
+             # Due on the 31st: Feb 28 keeps the 31 here, so March goes back to it.
+             short = updated["repeat"] in ("monthly", "yearly") and new_due and new_due[0].day != day

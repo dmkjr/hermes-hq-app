@@ -1852,6 +1852,17 @@ def repeat_entries(task):
     return entries[::-1]
 
 
+def intended_day(task, addon):
+    """The day a monthly or yearly task goes back to after a short month. Add-ons before 0.9.115 have no such rule."""
+    import inspect
+    try:
+        if "day" not in inspect.signature(addon.roll_forward).parameters:
+            return {}
+        return {"day": task.get("repeat_day") or int(task["due"][8:10])}
+    except (ValueError, TypeError, KeyError):
+        return {}
+
+
 def recorded_roll(task, anchor, addon):
     """A later explicit edit can leave the original source and activity log intact."""
     forward = getattr(addon, "roll_forward", None)
@@ -1860,15 +1871,16 @@ def recorded_roll(task, anchor, addon):
     if (not callable(forward) or task.get("status") == "done" or not entries
             or entries[-1]["text"] != REPEAT_DUE + str(due)):
         return False
+    day = intended_day(task, addon)
     # A reschedule followed by another completion must not revive the old
     # zone. Check the add-on's own calendar steps, including short months.
     try:
-        first = forward(anchor["due"], anchor["repeat"])
+        first = forward(anchor["due"], anchor["repeat"], **day)
         for entry in reversed(entries[:-1]):
             if due == first:
                 return True
             previous = entry["text"][len(REPEAT_DUE):]
-            if forward(previous, anchor["repeat"]) != due:
+            if forward(previous, anchor["repeat"], **day) != due:
                 return False
             due = previous
         if due == first:
@@ -1889,7 +1901,7 @@ def recorded_roll(task, anchor, addon):
         for _ in range(missing):
             if first >= due:
                 return False
-            first = forward(first, anchor["repeat"])
+            first = forward(first, anchor["repeat"], **day)
         return due == first
     except (ValueError, TypeError, OverflowError):
         return False

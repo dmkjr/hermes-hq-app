@@ -28,8 +28,8 @@ These are source patches for separate components. Installing the Mac app leaves 
 | --- | --- | --- |
 | Hermes `3158e0779a` | [Provider key](../../native/hermes-provider-key.patch) | Clear the active model’s matching key and the endpoint’s key together. The gateway preserves independent references. |
 | Hermes `3158e0779a` | [Compact history](../../native/hermes-compact-history.patch) | Supply the missing public fields even when no stored snapshot is available. |
-| Hermes HQ push add-on at `26db15d` | [Recurrence](../../native/hermes-hq-recurrence.patch) and [task API](../../native/hermes-hq-task-api.patch) | Apply both together. Accept custom intervals and a verified calendar on create and edit, then persist the next occurrence in that calendar. |
-| Same add-on | [Mac push](../../native/hermes-hq-mac-push.patch) | Deliver sealed Mac alerts to a configured topic. The existing v1 topic stays separate. |
+| Hermes HQ push add-on 0.9.115 | [Recurrence](../../native/hermes-hq-recurrence.patch) and [task API](../../native/hermes-hq-task-api.patch) | Apply both together. Accept custom intervals and a verified calendar on create and edit, then persist the next occurrence in that calendar. |
+| Hermes HQ push add-on at `26db15d` | [Mac push](../../native/hermes-hq-mac-push.patch) | Deliver sealed Mac alerts to a configured topic. The existing v1 topic stays separate. |
 | Same add-on | [Draft and action cards](../../native/hermes-hq-rich-cards.patch) | Remind bots in HQ chats how to find enabled draft and action tools. A draft lets the user review the message. Delivery and file uploads still require a connected service with the appropriate access. |
 
 After applying the card patch, run `python -m pytest -q test_show_cards.py test_drafts.py` in the add-on directory. On iPhone and iPad, run `npm run test:ios-regressions -- CardDiscoveryTests DraftCardsTests PushRegistrarTests`. With notifications off, a writable gateway should receive card acknowledgements without a device token. On Mac, `tests/result-cards.spec.ts` checks the same acknowledgements when the user opens a chat with result cards enabled.
