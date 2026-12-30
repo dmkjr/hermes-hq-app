@@ -21,7 +21,7 @@ import {
   type ProfileResults,
 } from '../sessionReads'
 import { reconcileSideReads, type SessionRow } from '../sessionActions'
-import { addProjectUnreads, sessionPage } from '../sessionPage'
+import { addProjectUnreads, archivedPage, sessionPage } from '../sessionPage'
 import { sessionListMarks } from '../sessionMetadata'
 import { useSessionChanges } from '../sessionChanges'
 import { keyFor, millis, storedId } from '../shared/identity'
@@ -160,7 +160,8 @@ export function useDirectory() {
 }
 
 export const PROJECTS_TTL_MS = 60_000
-export const SESSIONS_TTL_MS = 8_000
+export const SESSIONS_TTL_MS = 15_000
+export const ARCHIVED_TTL_MS = 30_000
 
 export function fetchProjectsList(scope: string, profile: string, force = false) {
   return fetchShared(
@@ -191,7 +192,7 @@ export function fetchSessionsPage(
       kind === 'live'
         ? window.hq.call('sessions', { profile, scope: 'live' })
         : sessionPage({ profile, scope: 'stored' }, includeRuns),
-    { ttlMs: 0, profile, domain: 'sessions', force: options?.force },
+    { ttlMs: SESSIONS_TTL_MS, profile, domain: 'sessions', force: options?.force },
   )
   const signal = options?.signal
   return shared.then((value) => {
@@ -199,6 +200,42 @@ export function fetchSessionsPage(
     if (kind === 'stored' && isCacheEpochValid(scope, epoch, profile, 'sessions')) {
       void reconcileSideReads(profile, scope, value, snapshot, signal).catch(() => {})
     }
+    return value
+  })
+}
+
+export function fetchArchivedSessions(
+  scope: string,
+  profile: string,
+  limit: number,
+  options?: { force?: boolean; signal?: AbortSignal },
+): Promise<{ rows: SessionRow[]; more: boolean; failed: boolean }> {
+  const maxPages = Math.max(1, Math.ceil(limit / 50))
+  const shared = fetchShared(
+    scope,
+    'sessions.archived:' + profile + ':' + maxPages,
+    async () => {
+      const rows: SessionRow[] = []
+      let cursor: string | undefined,
+        failed = false
+      try {
+        for (let page = 0; page < maxPages; page++) {
+          const next = await archivedPage(profile, '', cursor, false)
+          rows.push(...next.sessions)
+          failed ||= next.partial
+          cursor = next.next_cursor || undefined
+          if (!cursor) break
+        }
+      } catch {
+        failed = true
+      }
+      return { rows, more: !!cursor, failed }
+    },
+    { ttlMs: ARCHIVED_TTL_MS, profile, domain: 'sessions', force: options?.force },
+  )
+  const signal = options?.signal
+  return shared.then((value) => {
+    signal?.throwIfAborted()
     return value
   })
 }
