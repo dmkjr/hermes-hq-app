@@ -1,0 +1,16 @@
+{
+  "for": [
+    "mac",
+    "windows"
+  ],
+  "kind": "fixed",
+  "title": "New project chats show right away",
+  "detail": "Start a chat in a project and it is in the project's list at once, instead of after 20 seconds or more on a busy gateway.",
+  "test": "Start a chat from a project's page, send a message, then go back to the project.",
+  "prs": [
+    {
+      "number": 1594,
+      "by": "dmkjr"
+    }
+  ]
+}

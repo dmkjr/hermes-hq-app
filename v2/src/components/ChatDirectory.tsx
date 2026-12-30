@@ -13,6 +13,7 @@ import { groupSummary, ProjectGroupTitle, projectTarget, useProjectGroupActions,
 import { folderKeys, homeProject, placedProjects, projectCount, projectFinder, savedProjects, type ProjectRowStatus, type SavedProject } from '../shared/sessionProjects'
 import { useProjectSearch } from './projectSearch'
 import { matchesInProject } from '../shared/projectMatches'
+import { openProjectChats } from '../shared/openProjectChats'
 import { chatWorking } from '../shared/kanbanCards'
 import { threadMeta } from '../threadViews'
 import { MutedBot } from './BotMute'
@@ -1048,6 +1049,7 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
  findProject.current=finder
  const {publish,rows:previewRows}=useProjectPreview(signature,key,holderKey)
  const loadProjectChats=useCallback(async (profile:string,signal:AbortSignal,force:boolean)=>{
+   const readAt=Date.now()
    const listed: SessionRow[] = []
    const tree: ReturnType<typeof treeChats> = []
    let hasMore = false, partial = false
@@ -1140,7 +1142,7 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
    const members=home?homeConversations(listed,archive.rows,marks,row=>findProject.current(profile,row)):projectConversations(profile,key,projectRootsList,listed,tree,marks,projectFolders,
      {rows:archive.rows,member:id=>projectFolders.has(known?.[JSON.stringify([profile,id])]??'')},profileHolders.map(h=>h.item.id))
    const rows=claw?members:await projectDetailUnreads(profile,members,signal)
-   return {rows,more:hasMore||archive.more,partial,donePartial:archive.failed,owner:key,limit,marks}
+   return {rows,more:hasMore||archive.more,partial,donePartial:archive.failed,owner:key,limit,marks,readAt}
  },[group,key,home,limit,owner,projectRootsList,projectFolders,claw,publish])
  const chats=useProfileResults(
    chatProfiles,
@@ -1200,7 +1202,7 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
    }
    return seeded.size?seeded:undefined
  },[selected,group,chats.pending,chatProfiles,owner,home,key,projectRootsList,projectFolders])
- const rowsByProfile=useMemo(()=>{
+ const loadedRows=useMemo(()=>{
    const rows=new Map(chats.pending?seededRows:undefined)
    // The project's own rows can arrive before the chats matched by folder. Add to what is shown, never shorten it.
    if(chats.pending)for(const [profile,list] of previewRows??[]){
@@ -1211,6 +1213,31 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
    for(const [profile,list] of rows)rows.set(profile,list.filter(r=>!pendingSet.has(pairKey(profile,r.id))))
    return rows
  },[chats.value,chats.pending,seededRows,previewRows,key,pendingSet])
+ // A chat started or written in here shows at once, not only when the gateway next lists the project.
+ // Nothing to add keeps the same rows, so other chats' activity doesn't rebuild the page.
+ const rowsByProfile=useMemo(()=>{
+   if(!selected||!group)return loadedRows
+   const open=openProjectChats(threads,{
+     profiles:chatProfiles,
+     listed:profile=>loadedRows.get(profile),
+     readAt:profile=>{const page=chats.value?.results.get(profile);return page?.owner===key?page.readAt:undefined},
+     active:(chat,t)=>!!t.running||!!t.prompts.length||needs.has(chat)||chatWorking(cards,t)||draftInList(chat,t),
+     marks:sessionListMarks,
+   })
+   let rows=loadedRows
+   for(const [profile,found] of open){
+     const listed=found.filter(row=>!pendingSet.has(pairKey(profile,row.session_id)))
+     const marks=sessionListMarks(profile)
+     const mine=home
+       ? homeConversations(listed,[],marks,row=>finder(profile,row))
+       : projectConversations(profile,key,projectRootsList,listed,[],marks,projectFolders,undefined,
+           group.filter(h=>h.profile===profile).map(h=>h.item.id))
+     if(!mine.length)continue
+     if(rows===loadedRows)rows=new Map(loadedRows)
+     rows.set(profile,[...mine,...(loadedRows.get(profile)??[])])
+   }
+   return rows
+ },[loadedRows,selected,group,chatProfiles,threads,cards,needs,chats.value,home,finder,key,projectRootsList,projectFolders,pendingSet])
  const mergedProfiles=useMemo(()=>[...rowsByProfile.keys()],[rowsByProfile])
  const mergedRowsKey=useMemo(
    ()=>JSON.stringify([...rowsByProfile].map(([id,rows])=>[id,rows.filter(ordinaryChat).map(r=>r.id)])),

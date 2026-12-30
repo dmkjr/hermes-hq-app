@@ -91,6 +91,27 @@ test('a project whose own chats load slowly still shows them while another chat 
     clearInterval(busy)
   }
 })
+test('a new project chat is listed at once while the gateway is slow to list the project', async ({ hq: { page, server } }) => {
+  seed(server)
+  await jasper(page)
+  const main = await openProjects(page)
+  await main.locator('.project-directory .row').filter({ hasText: 'Bookmark designs' }).click()
+  const chats = main.locator('.project-conversation')
+  await expect(chats.filter({ hasText: 'Bookmark designs notes' })).toBeVisible()
+  await expect(chats).toHaveCount(1)
+  // Every list asked for from here on takes longer than this test looks.
+  server.answer = slow(server.answer.bind(server), 60_000)
+  await main.getByRole('button', { name: 'New chat in Bookmark designs' }).click()
+  const prompt = page.locator('#composer')
+  await prompt.fill('Try a linen texture')
+  await prompt.press('Enter')
+  await expect.poll(() => server.calls.filter((c) => c.method === 'prompt.submit').length).toBe(1)
+  const back = page.getByRole('button', { name: 'Expand Sessions' })
+  if (await back.isVisible()) await back.click()
+  await page.screenshot({ path: 'test-results/new-project-chat.png' })
+  await expect(chats).toHaveCount(2, { timeout: 5_000 })
+  await expect(chats.filter({ hasText: 'Bookmark designs notes' })).toHaveCount(1)
+})
 function slow(answer: Fixture['answer'], ms = 2500): Fixture['answer'] {
   return ((profile: string, method: string, params: never) => {
     const result = answer(profile, method, params)
