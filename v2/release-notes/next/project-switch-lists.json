@@ -1,0 +1,16 @@
+{
+  "for": [
+    "mac",
+    "windows"
+  ],
+  "kind": "improved",
+  "title": "Faster switching between projects",
+  "detail": "Going from one project to the next reuses the chat lists HQ read a few seconds ago instead of asking every bot again. New activity and Refresh still update them.",
+  "test": "Open several projects one after another. Each should fill in quickly, and Refresh should still pick up new chats.",
+  "prs": [
+    {
+      "number": 1604,
+      "by": "dmkjr"
+    }
+  ]
+}

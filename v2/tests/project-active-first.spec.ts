@@ -118,3 +118,24 @@ function slow(answer: Fixture['answer'], ms = 2500): Fixture['answer'] {
     return method === 'session.list' || method === 'projects.project_sessions' ? new Promise((done) => setTimeout(() => done(result), ms)) : result
   }) as Fixture['answer']
 }
+
+test('the next project reuses the chat lists of the one before, and Refresh reads them again', async ({ hq: { page, server } }) => {
+  seed(server)
+  await jasper(page)
+  const main = await openProjects(page)
+  const lists = () => server.calls.filter(c => c.method === 'session.list').length
+  const open = async (name: string) => {
+    await main.locator('.project-directory .row').filter({ hasText: name }).click()
+    await expect(main.locator('.project-conversation').filter({ hasText: name + ' notes' })).toBeVisible()
+  }
+  await open('Catalog refresh')
+  await page.waitForTimeout(1000)
+  await main.getByRole('button', { name: /^(All projects|Projects|Back)/ }).first().click()
+  await page.waitForTimeout(1000)
+  const before = lists()
+  await open('Label prints')
+  await page.waitForTimeout(1000)
+  expect(lists()).toBe(before)
+  await main.getByRole('button', { name: 'Refresh list' }).click()
+  await expect.poll(lists).toBeGreaterThan(before)
+})

@@ -76,7 +76,9 @@ import {shortcutAction,useAttention} from './BotChats'
 import {fileSpring} from '../fileSpring'
 import {
   PROJECTS_TTL_MS,
+  PROJECT_SWITCH_MS,
   SESSIONS_TTL_MS,
+  fetchArchivedSessions,
   fetchProjectsList,
   fetchSessionsPage,
   projectBotChoice,
@@ -1064,10 +1066,14 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
    return {filtered:all,starred:all.filter(item=>item.favorite),others:all.filter(item=>!item.favorite)}
  },[placed,current,term])
  const [limit,more]=useState(32)
- const chatProfiles=useMemo(
-   ()=>!selected||!group?[]:absoluteFolder(key)||home?home?profiles.filter(profile=>list.value?.results.has(profile)):profiles:[...new Set(group.map(h=>h.profile))],
-   [selected?.profile,group,key,profiles,home,list.value],
- )
+ const chatProfiles=useMemo(()=>{
+   if(!selected||!group)return []
+   const base=absoluteFolder(key)||home?home?profiles.filter(profile=>list.value?.results.has(profile)):profiles:[...new Set(group.map(h=>h.profile))]
+   if(home||!group.length)return base
+   // The project's own Bots answer first.
+   const owners=new Set(group.map(h=>h.profile))
+   return [...base.filter(p=>owners.has(p)),...base.filter(p=>!owners.has(p))]
+ },[selected?.profile,group,key,profiles,home,list.value])
  const chatProfilesSignature=useMemo(()=>JSON.stringify([owner,chatProfiles]),[owner,chatProfiles])
  const activity=useProfileActivity(chatProfiles,chatProfilesSignature,visible&&!!selected)
  const {roots:projectRootsList,own:projectFolders}=useMemo(()=>{
@@ -1089,7 +1095,7 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
            owner,
            JSON.stringify(['project.tree',profile,id,limit]),
            ()=>loadProjectPage(profile,id,limit,undefined,force),
-           {ttlMs:3000,profile,domain:'sessions',force},
+           {ttlMs:PROJECT_SWITCH_MS,profile,domain:'sessions',force},
          )
          signal.throwIfAborted()
          return {chats,more,failed:false}
@@ -1135,7 +1141,7 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
          const rows:SessionRow[]=[]
          let moreRows=false,failed=false
          try {
-           const first=await fetchSessionsPage(owner,profile,'stored',{force,signal})
+           const first=await fetchSessionsPage(owner,profile,'stored',{force,signal,reuseMs:PROJECT_SWITCH_MS})
            rows.push(...first.sessions)
            let cursor=first.next_cursor||undefined
            const seen=new Set<string>()
@@ -1154,7 +1160,7 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
        })()
      : Promise.resolve(undefined)
    const liveTask=absoluteFolder(key)||home
-     ? fetchSessionsPage(owner,profile,'live',{force}).then(
+     ? fetchSessionsPage(owner,profile,'live',{force,reuseMs:PROJECT_SWITCH_MS}).then(
          res=>({rows:res.sessions,failed:false}),
          ()=>({rows:[] as SessionRow[],failed:true}),
        )
@@ -1179,20 +1185,10 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
    return {rows,listed,tree:treeRes.chats,holderIds:treeRes.holderIds,more:hasMore,partial,owner:key,limit,marks,readAt,provisional:false as const}
  },[loadProfileTree,key,home,limit,owner,projectRootsList,projectFolders,claw])
  // Phase 2b (non-blocking archive wave): Done list hydrates independently without delaying primary paint.
- const loadProjectArchived=useCallback(async (profile:string,signal:AbortSignal)=>{
-   const rows:SessionRow[]=[]
-   let cursor:string|undefined,failed=false
-   try {
-     for(let page=0;page<Math.ceil(limit/50);page++){
-       const next=await archivedPage(profile,'',cursor,false,signal)
-       rows.push(...next.sessions)
-       failed||=next.partial
-       cursor=next.next_cursor||undefined
-       if(!cursor)break
-     }
-   } catch { failed=true }
-   return {rows,more:!!cursor,failed,owner:key,limit}
- },[key,limit])
+ const loadProjectArchived=useCallback(async (profile:string,signal:AbortSignal,force:boolean)=>{
+   const {rows,more,failed}=await fetchArchivedSessions(owner,profile,limit,{force,signal})
+   return {rows,more,failed,owner:key,limit}
+ },[owner,key,limit])
  // Scope holder & chatProfiles updates per-profile so arriving projects.list profiles
  // (including Home bots with 0 projects) load cleanly without aborting other bots,
  // and remain idempotent under React StrictMode double-invocation.

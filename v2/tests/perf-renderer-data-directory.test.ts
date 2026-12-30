@@ -1406,3 +1406,57 @@ test('R-9c: ChatDirectory useDayKey pauses its 60s interval while hidden and res
   assert.ok(ticks >= 1, 'expected useDayKey interval to resume after unhiding')
   hookHost.cleanupAll()
 })
+
+test('project pages reuse a Bot’s lists for a moment, while Sessions and Refresh always read them again', async (t: TestContext) => {
+  hookHost.cleanupAll()
+  sessionReads.invalidateSessionCache()
+  t.mock.timers.enable({ apis: ['Date'], now: BASE_NOW })
+  const old = callHandler
+  t.after(() => { callHandler = old; sessionReads.invalidateSessionCache() })
+  let reads = 0
+  callHandler = async (name) => {
+    if (name === 'sessions') reads++
+    return { sessions: [{ id: 'chat-' + reads, source: 'gui' }], next_cursor: null }
+  }
+  const project = (force = false) => sessionDirectory.fetchSessionsPage('scope-switch', 'atlas', 'stored',
+    { force, reuseMs: sessionDirectory.PROJECT_SWITCH_MS })
+  const first = await project()
+  assert.equal((await project()).sessions[0].id, first.sessions[0].id)
+  assert.equal(reads, 1, 'the next project uses the same list')
+  t.mock.timers.tick(1)
+  await sessionDirectory.fetchSessionsPage('scope-switch', 'atlas', 'stored')
+  assert.equal(reads, 2, 'Sessions reads its list each time it opens')
+  await project(true)
+  assert.equal(reads, 3, 'Refresh reads again')
+  sessionReads.invalidateSessionCache({ scope: 'scope-switch', profile: 'atlas', domain: 'sessions' })
+  await project()
+  assert.equal(reads, 4, 'a change on the gateway drops the kept list')
+  t.mock.timers.tick(sessionDirectory.PROJECT_SWITCH_MS + 1)
+  await project()
+  assert.equal(reads, 5, 'an old list is read again')
+})
+
+test('archived chats are shared between projects, but a failed read is tried again', async (t: TestContext) => {
+  sessionReads.invalidateSessionCache()
+  const old = callHandler
+  t.after(() => { callHandler = old; sessionReads.invalidateSessionCache() })
+  let reads = 0
+  let offline = true
+  callHandler = async (_name, q) => {
+    assert.equal(q.scope, 'archived')
+    reads++
+    if (offline) throw Error('offline')
+    return { sessions: [{ id: 'finished', source: 'gui' }], next_cursor: null }
+  }
+  const read = (force = false) => sessionDirectory.fetchArchivedSessions('scope-archive', 'atlas', 32, { force })
+  assert.equal((await read()).failed, true)
+  offline = false
+  const next = await read()
+  assert.equal(next.failed, false)
+  assert.deepEqual(next.rows.map((row) => row.id), ['finished'])
+  const before = reads
+  await read()
+  assert.equal(reads, before, 'the next project uses the same list')
+  await read(true)
+  assert.equal(reads, before + 1, 'Refresh reads again')
+})
