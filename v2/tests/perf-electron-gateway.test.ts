@@ -445,6 +445,11 @@ test('E-3: cache TTLs, projects-meta isolation from sessions.changed, scoped wri
   assert.equal(count('provider.auth.status', 'jasper'), 1, 'provider.auth.status should hit TTL cache')
   assert.equal(count('inbox.list', 'jasper'), 2, 'inbox.list MUST stay ttl=0 for cross-device read receipts')
 
+  // A chat started on another device shows the next time its list is read, even with no event from the gateway.
+  title = 'Started elsewhere'
+  assert.equal((await service.sessions({ profile: 'jasper' })).sessions[0].title, 'Started elsewhere')
+  title = 'Side chat'
+
   // hermes.project() routes through ReadCache instead of raw client.request.
   await service.project('jasper', 'book')
   await service.project('jasper', 'book')
@@ -468,9 +473,10 @@ test('E-3: cache TTLs, projects-meta isolation from sessions.changed, scoped wri
   )
 
   // rename on jasper must NOT wipe atlas's sessions or projects.list caches.
-  await service.sessions({ profile: 'atlas' })
+  await service.preview('atlas')
   await service.rpc('atlas', 'projects.list', {})
-  const atlasSessionsBefore = count('session.list', 'atlas')
+  const atlasSessionsBefore = count('session.transcript', 'atlas')
+  assert.ok(atlasSessionsBefore)
   const atlasProjectsBefore = count('projects.list', 'atlas')
   await service.rename({
     profile: 'jasper',
@@ -478,9 +484,9 @@ test('E-3: cache TTLs, projects-meta isolation from sessions.changed, scoped wri
     title: 'Updated brief',
     listed: { title: 'Side chat', source: 'gui', count: 1 },
   })
-  await service.sessions({ profile: 'atlas' })
+  await service.preview('atlas')
   await service.rpc('atlas', 'projects.list', {})
-  assert.equal(count('session.list', 'atlas'), atlasSessionsBefore, 'writeTitle must NOT wipe atlas sessions')
+  assert.equal(count('session.transcript', 'atlas'), atlasSessionsBefore, 'writeTitle must NOT wipe atlas sessions')
   assert.equal(count('projects.list', 'atlas'), atlasProjectsBefore, 'writeTitle must NOT wipe atlas projects')
 
   // provider.auth.changed must immediately invalidate 'misc' (provider.auth.status & model.options).

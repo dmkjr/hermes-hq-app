@@ -1,0 +1,7 @@
+{
+  "for": ["mac", "windows"],
+  "kind": "fixed",
+  "title": "Sessions always opens up to date",
+  "detail": "A chat you started on another device shows as soon as you open Sessions or press Refresh, instead of being missed for a few seconds.",
+  "test": "Start a chat on your phone, then open Sessions on your computer right away. The chat should be in the list."
+}
