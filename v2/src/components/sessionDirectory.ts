@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { get, stableGatewayScope, useHQ, type State } from '../store'
+import { offVisibilityChange, onVisibilityChange, windowHidden } from '../windowVisibility'
 import {
   DIRECTORY_CONCURRENCY,
   collect,
@@ -486,20 +487,32 @@ export function useProfileActivity(profiles: string[], signature: string, enable
     if (!enabled) return
     let timer: number | undefined
     const pending = new Set<string>()
+    const flush = () => {
+      if (!pending.size || windowHidden()) return
+      const dirty = new Set(pending)
+      pending.clear()
+      setState((old) => ({ revision: old.revision + 1, profiles: dirty }))
+    }
+    const onVisible = () => {
+      if (!windowHidden() && pending.size) {
+        window.clearTimeout(timer)
+        timer = undefined
+        flush()
+      }
+    }
     const off = window.hq.listen(event => {
-      const changed = event.kind === 'refresh' && !event.rooms && !event.jobs
+      const changed = event.kind === 'refresh' && !event.rooms && !event.jobs && !event.tasks && !event.projects
       const turn = event.kind === 'chat' && ['message.start', 'message.complete', 'turn.interrupted', 'error'].includes(event.type)
       if ((!changed && !turn) || !profileSet.has(event.profile)) return
       pending.add(event.profile)
-      if (timer !== undefined) return
+      if (windowHidden() || timer !== undefined) return
       timer = window.setTimeout(() => {
         timer = undefined
-        const dirty = new Set(pending)
-        pending.clear()
-        setState((old) => ({ revision: old.revision + 1, profiles: dirty }))
+        flush()
       }, 1500)
     })
-    return () => { off(); window.clearTimeout(timer) }
+    onVisibilityChange(onVisible)
+    return () => { off(); offVisibilityChange(onVisible); window.clearTimeout(timer) }
   }, [signature, enabled, profileSet])
   return state
 }

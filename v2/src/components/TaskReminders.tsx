@@ -34,6 +34,8 @@ export function useTaskReminders() {
     let closed = false,
       version = 0,
       queued = false,
+      needFetch = true,
+      lastFetchAt = 0,
       timer: number | undefined
     function save(receipts: TaskReceipt[]) {
       localStorage.setItem(key, JSON.stringify(receipts))
@@ -45,11 +47,25 @@ export function useTaskReminders() {
       let delay = 60000
       const stale = () => closed || ticket !== version
       try {
-        const tasks = !enabled ? [] : await window.hq.call('taskReminders', { profile, previews }).catch((e) => {
-          // A deadline still counts while the gateway is away. Use the last list it sent.
-          if (remote && known.current?.key === key) return known.current.tasks
-          throw e
-        })
+        const shouldFetch =
+          enabled &&
+          (needFetch || !known.current || known.current.key !== key || Date.now() - lastFetchAt >= 300_000)
+        needFetch = false
+        const tasks = !enabled
+          ? []
+          : shouldFetch
+            ? await window.hq.call('taskReminders', { profile, previews }).then(
+                (rows) => {
+                  lastFetchAt = Date.now()
+                  return rows
+                },
+                (e) => {
+                  // A deadline still counts while the gateway is away. Use the last list it sent.
+                  if (remote && known.current?.key === key) return known.current.tasks
+                  throw e
+                },
+              )
+            : known.current!.tasks
         if (enabled) known.current = { key, tasks }
         if (stale()) return
         const now = Date.now()
@@ -96,19 +112,23 @@ export function useTaskReminders() {
       queued = true
       previous.current = previous.current.then(run, run)
     }
-    refresh()
+    function fetchAndRefresh() {
+      needFetch = true
+      refresh()
+    }
+    fetchAndRefresh()
     if (enabled) {
-      window.addEventListener('focus', refresh)
-      window.addEventListener(event, refresh)
+      window.addEventListener('focus', fetchAndRefresh)
+      window.addEventListener(event, fetchAndRefresh)
     }
     const stop = window.hq.listen((ev) => {
-      if (enabled && ev.kind === 'awake') refresh()
+      if (enabled && ev.kind === 'awake') fetchAndRefresh()
     })
     return () => {
       closed = true
       window.clearTimeout(timer)
-      window.removeEventListener('focus', refresh)
-      window.removeEventListener(event, refresh)
+      window.removeEventListener('focus', fetchAndRefresh)
+      window.removeEventListener(event, fetchAndRefresh)
       stop()
     }
   }, [system,receiptKey, available, zone, active, previews])

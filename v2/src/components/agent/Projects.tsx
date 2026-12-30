@@ -65,7 +65,7 @@ export function Inbox({ bot, leave, openJobs }: FeatureProps & { openJobs?: () =
     window.addEventListener('focus',refresh)
     onVisibilityChange(refresh)
     const stop = window.hq.listen((ev) => {
-      if (ev.kind === 'refresh' && ev.profile === profile && !ev.rooms) {
+      if (ev.kind === 'refresh' && ev.profile === profile && !ev.rooms && !ev.tasks && !ev.projects && !windowHidden()) {
         window.clearTimeout(timer)
         timer = window.setTimeout(list.reload, 700)
       }
