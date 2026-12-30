@@ -1,0 +1,28 @@
+{
+  "build": "2.0.55",
+  "platform": "mac",
+  "version": "2.0.55",
+  "summary": "Projects show their chats right away, and projects at work can stay at the top.",
+  "new": [
+    {
+      "title": "Keep active projects at top",
+      "detail": "A new button above the Projects list moves projects with a chat at work to the top. It starts off."
+    }
+  ],
+  "improved": [
+    {
+      "title": "Faster with many busy chats",
+      "detail": "HQ asks for much less while many chats are at work, to keep lists responsive. Deleting an open chat also finishes reliably."
+    }
+  ],
+  "fixed": [
+    {
+      "title": "Projects no longer stay blank",
+      "detail": "A project shows its chats right away, even while other chats are busy or the history is slow to load."
+    }
+  ],
+  "test": [
+    "In Sessions, open Projects and press Keep active projects at top while a Bot works in a project.",
+    "With a Bot working in one chat, open a project with a long history. Its chats should appear within a second or two."
+  ]
+}

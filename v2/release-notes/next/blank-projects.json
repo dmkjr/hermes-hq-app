@@ -1,5 +1,7 @@
 {
-  "for": ["mac", "windows"],
+  "for": [
+    "windows"
+  ],
   "kind": "fixed",
   "title": "Projects no longer stay blank",
   "detail": "A project shows its chats right away, even while other chats are busy or the history is slow to load.",
