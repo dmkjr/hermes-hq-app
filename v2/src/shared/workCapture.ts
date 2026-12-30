@@ -33,6 +33,17 @@ export function cardMove(task: TaskDetail, lane: string): TaskChange | undefined
     return { action: 'move', lane, revision }
 }
 
+export const INITIAL_DONE_CAP = 15
+export const DONE_PAGE_STEP = 20
+
+/** Cap completed/archived Kanban columns initially unless searching, with Load more pagination. */
+export function visibleColumnRows<T>(status: string, rows: T[], limit: number, searching: boolean) {
+  if (searching || (status !== 'done' && status !== 'archived') || rows.length <= limit) {
+    return { rows, remaining: 0 }
+  }
+  return { rows: rows.slice(0, limit), remaining: rows.length - limit }
+}
+
 /** The step a card's menu offers first. The board or a Bot sets Running, Review and Scheduled. */
 export function quickMove(status: string) {
   return ({ blocked: 'Unblock', triage: 'Mark Ready', todo: 'Mark Ready', done: 'Reopen' } as Record<string, string>)[status]
