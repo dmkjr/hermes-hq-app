@@ -2203,7 +2203,7 @@ async function previews(bots: Bot[], version: number) {
     .sort((a, b) => Number(b.id === active) - Number(a.id === active))
   const initialSeen: Record<string, number> = {}
   await Promise.all(
-    [0, 1].map(async () => {
+    [0, 1, 2].map(async () => {
       while (pool.length && version === rosterVersion) {
         await hydrate(pool.shift()!, version, initialSeen)
       }
