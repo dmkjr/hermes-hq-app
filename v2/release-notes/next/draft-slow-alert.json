@@ -1,8 +1,0 @@
-{
-  "for": [
-    "ios"
-  ],
-  "kind": "fixed",
-  "title": "Drafts no longer reported as failed",
-  "detail": "When a Bot writes a text or email for you to send and the alert is slow to appear, the Bot now hears that the draft is waiting instead of that it failed."
-}

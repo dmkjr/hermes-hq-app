@@ -1,0 +1,25 @@
+{
+  "build": "1769",
+  "platform": "ios",
+  "version": "2.0.2",
+  "summary": "Come back in the middle of a reply and see every word.",
+  "fixed": [
+    {
+      "title": "Coming back in the middle of a reply",
+      "detail": "Return to a chat while its Bot is still writing and the words you missed are there, instead of a gap until the reply ends.",
+      "prs": [
+        {
+          "number": 1585,
+          "by": "PHDFumanchu"
+        }
+      ]
+    },
+    {
+      "title": "Drafts no longer reported as failed",
+      "detail": "When a Bot writes a text or email for you to send and the alert is slow to appear, the Bot now hears that the draft is waiting instead of that it failed."
+    }
+  ],
+  "test": [
+    "Ask for a long reply, leave HQ for half a minute and come back before it ends. The words you missed should be there, only once."
+  ]
+}
