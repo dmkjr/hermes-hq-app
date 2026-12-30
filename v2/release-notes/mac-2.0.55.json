@@ -7,19 +7,37 @@
   "new": [
     {
       "title": "Keep active projects at top",
-      "detail": "A new button above the Projects list moves projects with a chat at work to the top. It starts off."
+      "detail": "A new button above the Projects list moves projects with a chat at work to the top. It starts off.",
+      "prs": [
+        {
+          "number": 1584,
+          "by": "dmkjr"
+        }
+      ]
     }
   ],
   "improved": [
     {
       "title": "Faster with many busy chats",
-      "detail": "HQ asks for much less while many chats are at work, to keep lists responsive. Deleting an open chat also finishes reliably."
+      "detail": "HQ asks for much less while many chats are at work, to keep lists responsive. Deleting an open chat also finishes reliably.",
+      "prs": [
+        {
+          "number": 1584,
+          "by": "dmkjr"
+        }
+      ]
     }
   ],
   "fixed": [
     {
       "title": "Projects no longer stay blank",
-      "detail": "A project shows its chats right away, even while other chats are busy or the history is slow to load."
+      "detail": "A project shows its chats right away, even while other chats are busy or the history is slow to load.",
+      "prs": [
+        {
+          "number": 1541,
+          "by": "dmkjr"
+        }
+      ]
     }
   ],
   "test": [
