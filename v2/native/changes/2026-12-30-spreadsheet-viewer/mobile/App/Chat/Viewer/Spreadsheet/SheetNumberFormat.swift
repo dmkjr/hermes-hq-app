@@ -101,10 +101,10 @@ nonisolated enum SheetNumberFormat {
     }
 
     private static let colors: [String: SheetColor] = [
-        "red": SheetColor(red: 0.84, green: 0.1, blue: 0.1), "blue": SheetColor(red: 0.1, green: 0.3, blue: 0.85),
-        "green": SheetColor(red: 0.05, green: 0.5, blue: 0.2), "black": .black, "white": .white,
-        "yellow": SheetColor(red: 0.75, green: 0.6, blue: 0), "cyan": SheetColor(red: 0, green: 0.55, blue: 0.65),
-        "magenta": SheetColor(red: 0.75, green: 0.1, blue: 0.65),
+        "red": SheetColor(red: 0.84, green: 0.1, blue: 0.1), "blue": SheetColor(red: 0.1, green: 0.3, blue: 0.85),   // token-ok: workbook RGB color
+        "green": SheetColor(red: 0.05, green: 0.5, blue: 0.2), "black": .black, "white": .white,   // token-ok: workbook RGB color
+        "yellow": SheetColor(red: 0.75, green: 0.6, blue: 0), "cyan": SheetColor(red: 0, green: 0.55, blue: 0.65),   // token-ok: workbook RGB color
+        "magenta": SheetColor(red: 0.75, green: 0.1, blue: 0.65),   // token-ok: workbook RGB color
     ]
 
     private static func condition(_ words: String) -> ((Double) -> Bool)? {

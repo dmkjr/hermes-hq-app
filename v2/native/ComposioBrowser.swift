@@ -1,4 +1,5 @@
 import SwiftUI
+#if !targetEnvironment(macCatalyst)
 import Synchronization
 
 /// Shared single-parse cache for `composioDirectory.json` so `ComposioFilters` and `ConnectAppsList`
@@ -53,6 +54,7 @@ nonisolated enum ComposioDirectoryCache {
         return Snapshot(index: names, slugs: AppDirectory.slugs(names), directory: featured + extra)
     }
 }
+#endif
 
 nonisolated struct ComposioFilters: Hashable, Sendable {
     enum Order: String, CaseIterable, Sendable {

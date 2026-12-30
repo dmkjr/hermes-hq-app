@@ -56,11 +56,11 @@ final class SheetGridView: UIView, UIScrollViewDelegate {
         scroll.addSubview(leftRule)
         mark.isUserInteractionEnabled = false
         mark.layer.borderWidth = 2
-        mark.layer.cornerRadius = 5
+        mark.layer.cornerRadius = HQRadius.chip
         mark.layer.cornerCurve = .continuous
         addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tapped(_:))))
         addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(pinched(_:))))
-        registerForTraitChanges([UITraitUserInterfaceStyle.self, UITraitAccessibilityContrast.self, ThemeGenerationTrait.self]) { (grid: SheetGridView, _) in
+        registerForTraitChanges([UITraitUserInterfaceStyle.self, ThemeGenerationTrait.self, UITraitAccessibilityContrast.self]) { (grid: SheetGridView, _) in
             grid.redraw()
         }
     }
@@ -131,7 +131,7 @@ final class SheetGridView: UIView, UIScrollViewDelegate {
         func color(_ color: UIColor) -> SheetColor {
             var (r, g, b, a): (CGFloat, CGFloat, CGFloat, CGFloat) = (0, 0, 0, 0)
             color.resolvedColor(with: traitCollection).getRed(&r, green: &g, blue: &b, alpha: &a)
-            return SheetColor(red: r, green: g, blue: b)
+            return SheetColor(red: r, green: g, blue: b)   // token-ok: workbook RGB color
         }
         look = Look(ground: color(ChatPalette.page), ink: color(ChatPalette.label), tint: color(ChatPalette.tint),
                     line: ChatPalette.separator.resolvedColor(with: traitCollection), band: ChatPalette.fill3.resolvedColor(with: traitCollection))
@@ -139,7 +139,7 @@ final class SheetGridView: UIView, UIScrollViewDelegate {
         for layer in [left, head, corner] { layer.backgroundColor = ChatPalette.page }
         headRule.backgroundColor = ChatPalette.separator
         leftRule.backgroundColor = ChatPalette.separator
-        strip.backgroundColor = ChatPalette.tint.withAlphaComponent(0.09)
+        strip.backgroundColor = ChatPalette.tint.withAlphaComponent(HQAlpha.selected)
         mark.layer.borderColor = ChatPalette.tint.resolvedColor(with: traitCollection).cgColor
         for tile in tiles.values { tile.removeFromSuperview(); spare.append(tile) }
         tiles = [:]
@@ -292,7 +292,7 @@ final class SheetGridView: UIView, UIScrollViewDelegate {
 
     // MARK: Drawing
 
-    private func uiColor(_ color: SheetColor) -> UIColor { UIColor(red: color.red, green: color.green, blue: color.blue, alpha: 1) }
+    private func uiColor(_ color: SheetColor) -> UIColor { UIColor(red: color.red, green: color.green, blue: color.blue, alpha: 1) }   // token-ok: workbook RGB color
     private var isDark: Bool { look.ground.luminance < 0.2 }
 
     /// A cell's fill as it shows: a pale one becomes a quiet shade of itself on a dark page.
@@ -309,7 +309,7 @@ final class SheetGridView: UIView, UIScrollViewDelegate {
         guard high - low > 0.02 else { return color }
         let part = min(1, (high - low) * 3.2)
         func pull(_ c: Double) -> Double { let full = (c - low) / (high - low); return c * (1 - part) + full * part }
-        return SheetColor(red: pull(color.red), green: pull(color.green), blue: pull(color.blue))
+        return SheetColor(red: pull(color.red), green: pull(color.green), blue: pull(color.blue))   // token-ok: workbook RGB color
     }
 
     private func ground(_ style: SheetCellStyle, header: Bool) -> SheetColor { fill(style) ?? look.ground }

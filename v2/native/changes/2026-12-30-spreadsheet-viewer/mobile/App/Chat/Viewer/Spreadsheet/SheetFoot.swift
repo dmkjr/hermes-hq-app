@@ -121,7 +121,7 @@ final class SheetCellCard: UIView {
         value.textContainerInset = .zero
         value.textContainer.lineFragmentPadding = 0
         value.accessibilityIdentifier = "sheet.card.value"
-        formula.font = UIFontMetrics(forTextStyle: .footnote).scaledFont(for: .monospacedSystemFont(ofSize: 13, weight: .regular))
+        formula.font = HQFont.mono(13, like: .footnote)
         formula.textColor = ChatPalette.label2
         formula.adjustsFontForContentSizeCategory = true
         formula.numberOfLines = 2

@@ -28,7 +28,7 @@ nonisolated struct SheetColor: Hashable, Sendable {
     }
 
     func mixed(with other: SheetColor, _ part: Double) -> SheetColor {
-        SheetColor(red: red + (other.red - red) * part, green: green + (other.green - green) * part, blue: blue + (other.blue - blue) * part)
+        SheetColor(red: red + (other.red - red) * part, green: green + (other.green - green) * part, blue: blue + (other.blue - blue) * part)   // token-ok: workbook RGB color
     }
 
     /// Excel's tint: toward white above zero, toward black below.
@@ -47,8 +47,8 @@ nonisolated struct SheetColor: Hashable, Sendable {
         return end
     }
 
-    static let white = SheetColor(red: 1, green: 1, blue: 1)
-    static let black = SheetColor(red: 0, green: 0, blue: 0)
+    static let white = SheetColor(red: 1, green: 1, blue: 1)   // token-ok: workbook RGB color
+    static let black = SheetColor(red: 0, green: 0, blue: 0)   // token-ok: workbook RGB color
 }
 
 nonisolated struct SheetCellStyle: Hashable, Sendable {

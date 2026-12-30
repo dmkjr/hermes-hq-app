@@ -27,7 +27,7 @@ struct RemoteMediaAndBrowserPerfTests {
             return ["93.184.216.34"]
         }
 
-        await withTaskGroup(of: Bool?.self) { group in
+        await withChildTasks(of: Bool?.self) { group in
             for i in 0..<16 {
                 let url = URL(string: "https://host-\(i).example.com/pic.png")!
                 group.addTask {
@@ -35,7 +35,9 @@ struct RemoteMediaAndBrowserPerfTests {
                 }
             }
             var ok = 0
-            for await result in group where result == true { ok += 1 }
+            while let result = await group.next() {
+                if result == true { ok += 1 }
+            }
             #expect(ok == 16)
         }
 

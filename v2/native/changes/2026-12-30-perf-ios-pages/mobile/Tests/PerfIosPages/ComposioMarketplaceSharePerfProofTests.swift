@@ -345,11 +345,11 @@ private nonisolated final class ComposioPagesStub: URLProtocol, @unchecked Senda
 
         let slugOK = "perfok\(UUID().uuidString.prefix(6))"
         let slugMissing = "perfmissing\(UUID().uuidString.prefix(6))"
-        await withTaskGroup(of: UIImage?.self) { group in
+        await withChildTasks(of: UIImage?.self) { group in
             for _ in 0..<8 {
                 group.addTask { await ComposioLogoStore.shared.image(slug: slugOK, logo: "") }
             }
-            for await img in group { #expect(img != nil) }
+            while let img = await group.next() { #expect(img != nil) }
         }
         let composioHits = server.hits(for: slugOK)
         #expect(composioHits == 1, "I-36 ComposioLogoStore must singleflight 8 concurrent fetches to 1 HTTP hit (got \(composioHits))")
@@ -361,11 +361,11 @@ private nonisolated final class ComposioPagesStub: URLProtocol, @unchecked Senda
 
         let managedURL = server.baseURL.appendingPathComponent("managed-\(slugOK).svg").absoluteString
         let managedMissingURL = server.baseURL.appendingPathComponent("managed-\(slugMissing).svg").absoluteString
-        await withTaskGroup(of: UIImage?.self) { group in
+        await withChildTasks(of: UIImage?.self) { group in
             for _ in 0..<8 {
                 group.addTask { await ManagedLogoStore.shared.image(managedURL) }
             }
-            for await img in group { #expect(img != nil) }
+            while let img = await group.next() { #expect(img != nil) }
         }
         let managedHits = server.hits(for: "managed-\(slugOK)")
         #expect(managedHits == 1, "I-36 ManagedLogoStore must singleflight 8 concurrent fetches to 1 HTTP hit (got \(managedHits))")

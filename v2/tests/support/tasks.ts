@@ -21,7 +21,7 @@ export async function prepareTasks(home: string, proposals: boolean | 'cards' | 
   const data = join(home, 'plugin-data', plugin)
   await mkdir(target, { recursive: true })
   await mkdir(data, { recursive: true })
-  for (const file of ['tasks.py', 'task_titles.py', 'ideas.py', 'goals.py', 'task_page.py']) {
+  for (const file of ['tasks.py', 'task_titles.py', 'ideas.py', 'goals.py', 'task_page.py', 'config_yaml.py']) {
     if (existsSync(join(source, file))) await copyFile(join(source, file), join(target, file))
   }
   execFileSync(

@@ -153,14 +153,17 @@ nonisolated enum BoundedParallel {
         guard !items.isEmpty else { return [] }
         let cap = max(1, min(limit, items.count))
         var results = Array<Output?>(repeating: nil, count: items.count)
-        await withTaskGroup(of: (Int, Output).self) { group in
+        await withChildTasks(of: (Int, Output).self) { group in
             var nextIndex = 0
             func enqueue() {
                 guard !Task.isCancelled, nextIndex < items.count else { return }
                 let idx = nextIndex
                 let item = items[idx]
                 nextIndex += 1
-                group.addTask { (idx, await operation(item)) }
+                group.addTask {
+                    let value = await operation(item)
+                    return (idx, value)
+                }
             }
             for _ in 0..<cap { enqueue() }
             while let (idx, value) = await group.next() {

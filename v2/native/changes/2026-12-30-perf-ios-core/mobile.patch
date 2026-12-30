@@ -452,7 +452,7 @@ index da8b246..cf5c6c4 100644
              let stores = app.signedInHermesGateways.compactMap { app.chatsUnderStore(accountId: $0.id) }
              Task { [weak self] in
 -                for store in stores { await store.refresh() }
-+                await withTaskGroup(of: Void.self) { group in
++                await withChildTasks(of: Void.self) { group in
 +                    for store in stores {
 +                        group.addTask { await store.refresh() }
 +                    }
@@ -2033,7 +2033,7 @@ index 9022e49..ade7ac9 100644
 -                                case .session(let json): if let row = ParkedChatLive(json: json, id: chat.id) { live.append(row) }
 -                                case .refused: refused = true
 +                        let probeOffMain = probe is AccountProbe
-+                        await withTaskGroup(of: ProbeOutcome.self) { group in
++                        await withChildTasks(of: ProbeOutcome.self) { group in
 +                            var iter = chats.makeIterator()
 +                            func enqueue() {
 +                                guard !Task.isCancelled, !refused, !unreachable, let chat = iter.next() else { return }

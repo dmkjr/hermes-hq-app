@@ -681,7 +681,7 @@ struct PerfIosCoreTests {
 
         // 3. Per-profile singleflight: 5 concurrent projects(for:refresh:true) -> 1 RPC.
         treeCalls.withLock { $0 = 0 }
-        await withTaskGroup(of: Void.self) { group in
+        await withChildTasks(of: Void.self) { group in
             for _ in 0..<5 {
                 group.addTask { _ = try? await store.projects(for: "bot-3", refresh: true) }
             }
@@ -770,7 +770,7 @@ struct PerfIosCoreTests {
 
         // 2. Concurrent refresh() calls must singleflight (peak concurrency == 1).
         await refreshTracker.reset()
-        await withTaskGroup(of: Void.self) { group in
+        await withChildTasks(of: Void.self) { group in
             for _ in 0..<4 {
                 group.addTask { await store.refresh(silent: true) }
             }
