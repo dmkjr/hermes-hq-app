@@ -1065,10 +1065,13 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
    return {filtered:all,starred:all.filter(item=>item.favorite),others:all.filter(item=>!item.favorite)}
  },[placed,current,term])
  const [limit,more]=useState(32)
- const chatProfiles=useMemo(
-   ()=>!selected||!group?[]:absoluteFolder(key)||home?home?profiles.filter(profile=>list.value?.results.has(profile)):profiles:[...new Set(group.map(h=>h.profile))],
-   [selected?.profile,group,key,profiles,home,list.value],
- )
+ const chatProfiles=useMemo(()=>{
+   if(!selected||!group)return []
+   const base=absoluteFolder(key)||home?home?profiles.filter(profile=>list.value?.results.has(profile)):profiles:[...new Set(group.map(h=>h.profile))]
+   if(home||!group.length)return base
+   const owners=new Set(group.map(h=>h.profile))
+   return [...base.filter(p=>owners.has(p)),...base.filter(p=>!owners.has(p))]
+ },[selected?.profile,group,key,profiles,home,list.value])
  const chatProfilesSignature=useMemo(()=>JSON.stringify([owner,chatProfiles]),[owner,chatProfiles])
  const activity=useProfileActivity(chatProfiles,chatProfilesSignature,visible&&!!selected)
  const {roots:projectRootsList,own:projectFolders}=useMemo(()=>{
@@ -1262,7 +1265,7 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
    [signature,key],
    [limit,version],
    visible&&!!selected&&!!group&&chatProfiles.length>0,
-   {id:'project.archived:'+key+':'+limit,domain:'sessions',ttlMs:SESSIONS_TTL_MS,dirty:chatsDirty,deferActivity:true},
+   {id:'project.archived:'+key+':'+limit,domain:'sessions',ttlMs:30_000,deferActivity:true},
  )
  const holders=useMemo(()=>new Set(group?.map(r=>r.profile)),[group])
  const choice=projectBotChoice(defaultBot,holders,selected?.profile??'ask')

@@ -928,14 +928,14 @@ export class Hermes {
     const entry = this.sessionsChangedCooldown.get(profile)
     if (!entry || now >= entry.until) {
       if (entry?.timer) clearTimeout(entry.timer)
-      this.sessionsChangedCooldown.set(profile, { until: now + 4000 })
+      this.sessionsChangedCooldown.set(profile, { until: now + 10_000 })
       apply()
       return
     }
     if (!entry.timer) {
       entry.timer = setTimeout(() => {
         entry.timer = undefined
-        entry.until = Date.now() + 4000
+        entry.until = Date.now() + 10_000
         apply()
       }, Math.max(50, entry.until - now))
       entry.timer.unref?.()
@@ -2627,7 +2627,7 @@ export class Hermes {
     }
   }
   preview(profile: string): Promise<Partial<Bot>> {
-    return this.readCache.get('sessions', profile, 'preview', 4000, async () => {
+    return this.readCache.get('sessions', profile, 'preview', 20_000, async () => {
       const version = this.previewVersion.get(profile) ?? 0
       const row = await this.registry(profile, false, false),
         sid = storedId(row)
