@@ -17,7 +17,7 @@ import { pretty, type TaskInfo } from '../../shared/agent'
 import { useHQ } from '../../store'
 import { Face } from '../Face'
 import { keyboardContext, Select } from '../ui'
-import type { CardRequest } from '../../shared/workCapture'
+import { DONE_PAGE_STEP, INITIAL_DONE_CAP, latestFirst, visibleColumnRows, type CardRequest } from '../../shared/workCapture'
 import { useCardMenu } from './KanbanMenu'
 import { cardLine } from '../../shared/kanbanCare'
 import { AgentSearch } from './Config'
@@ -64,6 +64,9 @@ type Props = {
   filter: (id: string) => void
   reset: () => void
   open: (id: string) => void
+  /** Cards shown in Done and Archived. The board keeps it while a card is open. */
+  limits: Record<string, number>
+  setLimits: (limits: Record<string, number>) => void
 }
 
 export function KanbanColumns({
@@ -77,6 +80,8 @@ export function KanbanColumns({
   filter,
   reset,
   open,
+  limits,
+  setLimits,
 }: Props) {
   const now = useMinute(tasks.some((row) => row.status === 'running'))
   const list = layout === 'list'
@@ -101,6 +106,10 @@ export function KanbanColumns({
       const column = cols.get(task.status)
       if (column) column.push(task)
       else cols.set(task.status, [task])
+    }
+    for (const status of ['done', 'archived']) {
+      const column = cols.get(status)
+      if (column) cols.set(status, latestFirst(column))
     }
     const visible = archived
       ? ['archived']
@@ -151,6 +160,8 @@ export function KanbanColumns({
           {statuses.filter(s => !list || columns.has(s)).map((status) => {
             const Icon = stages.get(status) || Circle
             const rows = columns.get(status) || []
+            const limit = limits[status] ?? INITIAL_DONE_CAP
+            const { rows: shown, remaining } = visibleColumnRows(status, rows, limit, searching)
             return (
               <section className="kanban-column" key={status} data-status={status}
                 onDragOver={e => {
@@ -169,7 +180,7 @@ export function KanbanColumns({
                   <span>{rows.length}</span>
                 </h3>
                 {!rows.length && <p>{dragged ? 'Drop to review' : searching ? uiText("No matches") : empty.get(status)}</p>}
-                {rows.map((row) => {
+                {shown.map((row) => {
                   const bot = row.assignee && byID.get(row.assignee)
                   const line = cardLine({ ...row, fallback }, now)
                   const name = bot ? bot.name : row.assignee ? '@' + row.assignee : 'Unassigned'
@@ -203,6 +214,15 @@ export function KanbanColumns({
                     </button>
                   )
                 })}
+                {remaining > 0 && (
+                  <button
+                    type="button"
+                    className="secondary kanban-show-more"
+                    onClick={() => setLimits({ ...limits, [status]: limit + DONE_PAGE_STEP })}
+                  >
+                    {uiText('Show more')} ({remaining})
+                  </button>
+                )}
               </section>
             )
           })}

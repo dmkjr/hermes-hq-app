@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process'
 import { remoteKanban } from '../electron/remoteKanban'
 import { GatewayHttpError, type GatewayHttp } from '../electron/gatewayHttp'
 import type { BoardCreate, TaskChange, TaskDetail } from '../src/shared/agent'
-import { menuLanes, quickMove, requestedChange } from '../src/shared/workCapture'
+import { DONE_PAGE_STEP, INITIAL_DONE_CAP, latestFirst, menuLanes, quickMove, requestedChange, visibleColumnRows } from '../src/shared/workCapture'
 
 const scope = { profile: 'default', board: 'default', id: 'shelf' }
 function gateway(more: Record<string, unknown> = {}) {
@@ -143,6 +143,31 @@ test('the menu offers only the steps a card can take, and each opens as a review
   assert.equal(ask('todo', { assign: 'ivy' }, { writable: false }), undefined)
   // The card moved on while the menu was open.
   assert.equal(requestedChange(task('ready'), { status: 'todo', action: 'delete' }), undefined)
+})
+
+test('completed and archived columns cap initial cards and expand with show more', () => {
+  const fifty = Array.from({ length: 50 }, (_, i) => i)
+  const initial = visibleColumnRows('done', fifty, INITIAL_DONE_CAP, false)
+  assert.equal(initial.rows.length, INITIAL_DONE_CAP)
+  assert.equal(initial.remaining, 50 - INITIAL_DONE_CAP)
+  const next = visibleColumnRows('done', fifty, INITIAL_DONE_CAP + DONE_PAGE_STEP, false)
+  assert.equal(next.rows.length, INITIAL_DONE_CAP + DONE_PAGE_STEP)
+  assert.equal(next.remaining, 50 - INITIAL_DONE_CAP - DONE_PAGE_STEP)
+  assert.equal(visibleColumnRows('archived', fifty, INITIAL_DONE_CAP, false).remaining, 50 - INITIAL_DONE_CAP)
+  // Searching shows all matching rows; active columns are never capped.
+  assert.equal(visibleColumnRows('done', fifty, INITIAL_DONE_CAP, true).rows.length, 50)
+  assert.equal(visibleColumnRows('ready', fifty, INITIAL_DONE_CAP, false).rows.length, 50)
+})
+
+test('finished cards list the latest first, so the cap hides the oldest', () => {
+  const cards = [
+    { id: 'old', createdAt: 1, completedAt: 10 },
+    { id: 'dropped', createdAt: 20 },
+    { id: 'new', createdAt: 2, completedAt: 30 },
+    { id: 'unknown' },
+  ]
+  assert.deepEqual(latestFirst(cards).map(c => c.id), ['new', 'dropped', 'old', 'unknown'])
+  assert.equal(cards[0].id, 'old')
 })
 
 test('a running card on a gateway can be handed over, moved, blocked and finished', async () => {

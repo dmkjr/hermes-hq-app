@@ -337,6 +337,7 @@ export function TaskBoard({ bot, go, protect, workspace = false }: FeatureProps 
   const [newBoard, createBoard] = useState<{ name: string; slug: string }>()
   const [query, type] = useState(destination.current?.column||'')
   const [assignee, filter] = useState('')
+  const [limits, setLimits] = useState<Record<string, number>>({})
   const restoreCard = useRef('')
   const detail = useRef<HTMLDivElement>(null)
   const [task, edit] = useState<BoardCreate>()
@@ -355,6 +356,7 @@ export function TaskBoard({ bot, go, protect, workspace = false }: FeatureProps 
   function resetFilters() {
     type('')
     filter('')
+    setLimits({})
     showArchive(false)
     page(0)
   }
@@ -790,6 +792,8 @@ export function TaskBoard({ bot, go, protect, workspace = false }: FeatureProps 
                 filter('')
               }}
               open={view}
+              limits={limits}
+              setLimits={setLimits}
             />
             <PageActionField page="kanban" query={query} search={type}
               create={!current.writable || archived ? undefined : { label: 'Quick add card', text: quick, write: capture,

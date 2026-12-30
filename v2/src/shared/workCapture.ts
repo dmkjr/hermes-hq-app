@@ -1,4 +1,4 @@
-import type { TaskChange, TaskDetail } from './agent'
+import type { TaskChange, TaskDetail, TaskInfo } from './agent'
 import type { JobFields } from './jobs'
 import { recurrence, wordsSchedule, type JobWords } from './jobSchedule'
 
@@ -31,6 +31,23 @@ export function cardMove(task: TaskDetail, lane: string): TaskChange | undefined
   if (lane === 'ready' && task.parents.some(p => !['done', 'archived'].includes(p.status))) return
   if (lane === 'ready' || lane === 'triage' || lane === 'todo' || lane === 'review')
     return { action: 'move', lane, revision }
+}
+
+export const INITIAL_DONE_CAP = 15
+export const DONE_PAGE_STEP = 20
+
+/** Hermes lists cards by priority, then oldest first. Finished cards read better with the latest on top. */
+export function latestFirst<T extends Pick<TaskInfo, 'createdAt' | 'completedAt'>>(rows: T[]) {
+  const at = (row: T) => row.completedAt ?? row.createdAt ?? 0
+  return [...rows].sort((a, b) => at(b) - at(a))
+}
+
+/** Cap completed/archived Kanban columns initially unless searching, with Show more pagination. */
+export function visibleColumnRows<T>(status: string, rows: T[], limit: number, searching: boolean) {
+  if (searching || (status !== 'done' && status !== 'archived') || rows.length <= limit) {
+    return { rows, remaining: 0 }
+  }
+  return { rows: rows.slice(0, limit), remaining: rows.length - limit }
 }
 
 /** The step a card's menu offers first. The board or a Bot sets Running, Review and Scheduled. */

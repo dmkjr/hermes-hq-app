@@ -1,0 +1,16 @@
+{
+  "for": [
+    "mac",
+    "windows"
+  ],
+  "kind": "improved",
+  "title": "Shorter Done and Archived columns in Kanban",
+  "detail": "Done and Archived now start with the 15 most recently finished cards, newest first. Choose Show more for 20 older ones at a time. The count and search still cover every card.",
+  "test": "Open a board with more than 15 finished cards, choose Show more, open one of the older cards and go back.",
+  "prs": [
+    {
+      "number": 1602,
+      "by": "dmkjr"
+    }
+  ]
+}

@@ -87,6 +87,10 @@
   border-radius: var(--radius-field);
   font-size: var(--type-control);
 }
+.kanban-show-more {
+  width: 100%;
+  justify-content: center;
+}
 .kanban-card {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
