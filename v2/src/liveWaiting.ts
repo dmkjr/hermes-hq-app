@@ -47,7 +47,7 @@ export function useFreshWaiting(open: boolean) {
 
 const changeGap = 3000,
   confirmGap = 2000,
-  busyGap = 10_000,
+  busyGap = 15_000,
   idleGap = 30_000
 /** Keeps that list current while the window can be seen, at the iPhone's pace. */
 export function useWaitingReads(active: boolean, scope: string) {
@@ -103,7 +103,7 @@ export function useWaitingReads(active: boolean, scope: string) {
       plan()
     }
     const off = window.hq.listen((event) => {
-      if (event.kind !== 'refresh' || event.rooms || event.jobs || event.tasks) return
+      if (event.kind !== 'refresh' || event.rooms || event.jobs || event.tasks || event.projects) return
       dirty = true
       plan()
     })
@@ -113,7 +113,7 @@ export function useWaitingReads(active: boolean, scope: string) {
     }
     onVisibilityChange(visible)
     ask = visible
-    void read()
+    timer = setTimeout(read, 2500)
     return () => {
       stopped = true
       if (ask === visible) ask = undefined

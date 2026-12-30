@@ -105,6 +105,7 @@ function previewStamp(row: W.CanonicalSessionListRow) {
   ])
 }
 const CACHED_RPC_TTL: Partial<Record<RpcName, { domain: string; ttl: number }>> = {
+  // Lists only join reads under way, so Refresh and Try again always show the gateway as it is.
   'projects.list': { domain: 'projects', ttl: 0 },
   'projects.tree': { domain: 'projects', ttl: 0 },
   'projects.project_sessions': { domain: 'projects', ttl: 0 },
@@ -114,6 +115,8 @@ const CACHED_RPC_TTL: Partial<Record<RpcName, { domain: string; ttl: number }>> 
   'inbox.list': { domain: 'sessions', ttl: 0 },
   'commands.catalog': { domain: 'misc', ttl: 15000 },
   'model.options': { domain: 'misc', ttl: 0 },
+  'usage.bars': { domain: 'misc', ttl: 0 },
+  'provider.auth.status': { domain: 'misc', ttl: 15000 },
 }
 const PROJECT_WRITES = new Set<RpcName>([
   'projects.create',
@@ -502,6 +505,10 @@ export class Hermes {
     return { ...q, expiresAt: this.deadline(profile, sid, p.prompt_id, record(p)) }
   }
   private creating = new Map<string, Promise<string>>()
+  private visibleUnreadCache = new Map<string, { stamp: string; quiet: boolean }>()
+  private mixedPreviewCache = new Map<string, { stamp: string; preview: string | null | undefined }>()
+  private preparedDeletes = new Map<string, number>()
+  private sessionsChangedCooldown = new Map<string, { until: number; timer?: ReturnType<typeof setTimeout> }>()
   private previewCache = new Map<
     string,
     {
@@ -612,6 +619,13 @@ export class Hermes {
     for (const key of this.promptDeadlines.keys())
       if (JSON.parse(key)[0] === profile) this.promptDeadlines.delete(key)
     this.previewCache.delete(profile)
+    const cool = this.sessionsChangedCooldown.get(profile)
+    if (cool?.timer) clearTimeout(cool.timer)
+    this.sessionsChangedCooldown.delete(profile)
+    for (const key of this.visibleUnreadCache.keys())
+      if (key.startsWith(profile + '\0')) this.visibleUnreadCache.delete(key)
+    for (const key of this.mixedPreviewCache.keys())
+      if (key.startsWith(profile + '\0')) this.mixedPreviewCache.delete(key)
     this.projectRoots.delete(profile)
     this.profiles.rows.delete(profile)
     this.profiles.local.delete(profile)
@@ -653,6 +667,11 @@ export class Hermes {
     this.promptDeadlines.clear()
     this.creating.clear()
     this.previewCache.clear()
+    this.visibleUnreadCache.clear()
+    this.mixedPreviewCache.clear()
+    this.preparedDeletes.clear()
+    for (const cool of this.sessionsChangedCooldown.values()) if (cool.timer) clearTimeout(cool.timer)
+    this.sessionsChangedCooldown.clear()
   }
   wakeReads() {
     for (const client of this.clients.values()) reachability(client).wake()
@@ -777,14 +796,37 @@ export class Hermes {
       if (client === this.clients.get(profile)) this.finishedProcesses.delete(key)
     }
   }
+  private noteSessionsChanged(profile: string) {
+    // Drop what is now old at once, so opening a chat never shows it. Only the
+    // refresh that makes every list read again waits for a burst to settle.
+    this.readCache.invalidateDomain('sessions', profile)
+    this.readCache.invalidateDomain('sessions', '*')
+    this.readCache.invalidateDomain('projects', profile)
+    this.previewVersion.set(profile, (this.previewVersion.get(profile) ?? 0) + 1)
+    this.invalidateHistory(profile)
+    const apply = () => this.emit({ kind: 'refresh', profile, rooms: false })
+    const now = Date.now()
+    const entry = this.sessionsChangedCooldown.get(profile)
+    if (!entry || now >= entry.until) {
+      if (entry?.timer) clearTimeout(entry.timer)
+      this.sessionsChangedCooldown.set(profile, { until: now + 4000 })
+      apply()
+      return
+    }
+    if (!entry.timer) {
+      entry.timer = setTimeout(() => {
+        entry.timer = undefined
+        entry.until = Date.now() + 4000
+        apply()
+      }, Math.max(50, entry.until - now))
+      entry.timer.unref?.()
+    }
+  }
   private onEvent(profile: string, e: GatewayEvent, wasReconnecting = false) {
     const { type, session_id: sid } = e
     if (type === 'sessions.changed') {
-      this.readCache.invalidateDomain('sessions', profile)
-      this.readCache.invalidateDomain('sessions', '*')
-      this.readCache.invalidateDomain('projects', profile)
-      this.previewVersion.set(profile, (this.previewVersion.get(profile) ?? 0) + 1)
-      this.invalidateHistory(profile)
+      this.noteSessionsChanged(profile)
+      return
     } else if (type.startsWith('gateway.')) {
       const client = this.clients.get(profile)
       const initialReady = type === 'gateway.ready' && !!client && !this.readyClients.has(client)
@@ -886,7 +928,7 @@ export class Hermes {
           if (typeof item === 'string' && validProfile(item))
             this.readCache.invalidateDomain('projects', item)
       } else this.readCache.invalidateDomain('projects')
-      this.emit({ kind: 'refresh', profile })
+      this.emit({ kind: 'refresh', profile, projects: true })
       return
     }
     if (sid && !e.replayed && (type === 'preview.open' || type === 'preview.close')) {
@@ -915,13 +957,11 @@ export class Hermes {
       this.readCache.invalidateDomain('misc', profile)
       return this.emit({ kind: 'refresh', profile, jobs: true })
     }
-    if (type === 'groups.changed' || type === 'sessions.changed') {
-      if (type === 'groups.changed') {
-        this.readCache.invalidateDomain('sessions', profile)
-        this.readCache.invalidateDomain('sessions', '*')
-        this.readCache.invalidateDomain('misc', profile)
-      }
-      this.emit({ kind: 'refresh', profile, rooms: type === 'groups.changed' })
+    if (type === 'groups.changed') {
+      this.readCache.invalidateDomain('sessions', profile)
+      this.readCache.invalidateDomain('sessions', '*')
+      this.readCache.invalidateDomain('misc', profile)
+      this.emit({ kind: 'refresh', profile, rooms: true })
       return
     }
     if (!sid || !chatEvents.has(type)) return
@@ -1716,6 +1756,7 @@ export class Hermes {
       try {
         return await this.client(profile).request(method, params)
       } finally {
+        this.readCache.invalidateDomain('older', profile)
         this.readCache.invalidateDomain('sessions', profile)
       }
     }
@@ -1907,17 +1948,45 @@ export class Hermes {
   async visibleSessions(profile: string, list: W.CanonicalListResult, unreadOnly = true) {
     const queue = list.sessions.filter((row) => record(row).unread && millis(record(row).last_read_at) > 0)
     const quiet = new Set<string>()
+    const pending: { row: W.CanonicalSessionListRow; sid: string; since: number; cacheKey: string; stamp: string }[] = []
+    for (const row of queue) {
+      const since = millis(record(row).last_read_at)
+      const sid = storedId(row)
+      if (!sid) continue
+      const cacheKey = profile + '\0' + sid
+      const stamp = JSON.stringify([row.message_count ?? null, millis(row.last_active_at), since, !!row.running])
+      const cached = this.visibleUnreadCache.get(cacheKey)
+      if (cached && cached.stamp === stamp) {
+        // Refresh LRU order.
+        this.visibleUnreadCache.delete(cacheKey)
+        this.visibleUnreadCache.set(cacheKey, cached)
+        if (cached.quiet) quiet.add(sid)
+        continue
+      }
+      pending.push({ row, sid, since, cacheKey, stamp })
+    }
+    // Every dot is checked before the list is shown. An answer is kept until its chat changes.
+    const maxPages = 10
+    const work = pending
+    const remember = (cacheKey: string, stamp: string, isQuiet: boolean) => {
+      this.visibleUnreadCache.delete(cacheKey)
+      this.visibleUnreadCache.set(cacheKey, { stamp, quiet: isQuiet })
+      while (this.visibleUnreadCache.size > 500) {
+        const oldest = this.visibleUnreadCache.keys().next().value
+        if (oldest === undefined) break
+        this.visibleUnreadCache.delete(oldest)
+      }
+    }
     await Promise.all(
-      Array.from({ length: 3 }, async () => {
-        while (queue.length) {
-          const row = queue.shift()!
-          const since = millis(record(row).last_read_at)
-          const sid = storedId(row)
-          if (!sid) continue
+      Array.from({ length: Math.min(3, work.length) }, async () => {
+        while (work.length) {
+          const { sid, since, cacheKey, stamp } = work.shift()!
           try {
             let cursor: string | undefined
             const history: W.StoredTranscriptRow[] = []
             const seen = new Set<string>()
+            let verified = false
+            let isQuiet = false
             for (;;) {
               const { source: page } = await this.storedPage(profile, sid, 200, cursor)
               if (page.reset || !page.rows.length) break
@@ -1931,13 +2000,21 @@ export class Hermes {
                 )
               ) {
                 const at = unreadTime(toMessages(history), false)
-                if (at !== undefined && at <= since) quiet.add(sid)
+                verified = true
+                if (at !== undefined && at <= since) {
+                  isQuiet = true
+                  quiet.add(sid)
+                }
                 break
               }
-              // Preserve the dot if pagination stalls or history keeps growing.
-              if (seen.has(cursor) || seen.size >= 100) break
+              // Preserve the dot if pagination stalls or history is very deep.
+              if (seen.has(cursor) || seen.size >= maxPages) {
+                verified = true
+                break
+              }
               seen.add(cursor)
             }
+            if (verified) remember(cacheKey, stamp, isQuiet)
           } catch {
             /* Keep the server dot when history cannot be verified. */
           }
@@ -1969,16 +2046,35 @@ export class Hermes {
     )
     return recentChats([...page.sessions, ...older.flat()], main, new Set(pins))
   }
+  /** A chat with news moves to the top, so what lies far down the unread index changes only when someone marks an
+   * old chat. Keep that part longer, and a long history costs a few reads a minute instead of one for every change. */
+  scopedRead<T>({ profile, scope, cursor, query }: Ops['sessions'][0], load: () => Promise<T>): Promise<T> {
+    const deep = scope === 'unread' && !query?.trim() && Number(cursor) >= 600
+    const key = JSON.stringify(['scoped', scope, cursor ?? '', query ?? ''])
+    return this.readCache.get(deep ? 'older' : 'sessions', profile, key, deep ? 60_000 : 0, load)
+  }
   async sessions(q: Ops['sessions'][0]): Promise<W.CanonicalListResult> {
     const list = await this.readSessions(q, false)
     this.waiting.note(q.profile, list.sessions)
     // Preserve the HTTP-only roster path: ordinary previews must not attach a
     // websocket (or consume a second reachability admission) just to list chats.
     if (!list.sessions.some((row) => /^\[User message\](?:\s|$)/.test(row.preview ?? ''))) return list
+    let needsFetch = false
+    const preResolved = list.sessions.map((row) => {
+      if (!/^\[User message\](?:\s|$)/.test(row.preview ?? '')) return row
+      const sid = storedId(row)
+      if (!sid) return row
+      const stamp = JSON.stringify([row.message_count ?? null, millis(row.last_active_at), row.preview ?? ''])
+      const cached = this.mixedPreviewCache.get(q.profile + '\0' + sid)
+      if (cached && cached.stamp === stamp) return { ...row, preview: cached.preview }
+      needsFetch = true
+      return row
+    })
+    if (!needsFetch) return { ...list, sessions: preResolved }
     const client = this.client(q.profile)
     const current = this.currentConnection(q.profile, client)
     const shown = await mixedQueuePreviews(
-      list,
+      { ...list, sessions: preResolved },
       async (sid) => {
         const { source } = await this.storedPage(q.profile, sid, 18)
         return source.reset ? [] : source.rows
@@ -1986,6 +2082,22 @@ export class Hermes {
       (sid) => ({ submitted: (id, text) => this.conversation.matches(q.profile, sid, id, text) }),
     )
     if (!current()) throw Error('The connection changed. Reopen the chat list.')
+    for (let i = 0; i < shown.sessions.length; i++) {
+      const orig = list.sessions[i]
+      const updated = shown.sessions[i]
+      if (!orig || !/^\[User message\](?:\s|$)/.test(orig.preview ?? '')) continue
+      const sid = storedId(orig)
+      if (!sid) continue
+      const key = q.profile + '\0' + sid
+      const stamp = JSON.stringify([orig.message_count ?? null, millis(orig.last_active_at), orig.preview ?? ''])
+      this.mixedPreviewCache.delete(key)
+      this.mixedPreviewCache.set(key, { stamp, preview: updated.preview })
+      while (this.mixedPreviewCache.size > 500) {
+        const oldest = this.mixedPreviewCache.keys().next().value
+        if (oldest === undefined) break
+        this.mixedPreviewCache.delete(oldest)
+      }
+    }
     return shown
   }
   private async readSessions(
@@ -2037,7 +2149,9 @@ export class Hermes {
       () => undefined,
     )
     // An older Hermes has no archive list. Its own record of the chat, read next, then has to say that it is archived.
-    return page ? page.sessions.find((row) => storedId(row) === sid) : ('unlisted' as const)
+    const matches = (row: W.CanonicalSessionListRow) =>
+      storedId(row) === sid || row.id === sid || row.session_id === sid || row.resolved_id === sid
+    return page ? page.sessions.find(matches) : ('unlisted' as const)
   }
   // The user's row may come from the stored search, the live list or a remote
   // host's combined list, which count one chat differently. Compare like with
@@ -2081,26 +2195,51 @@ export class Hermes {
       throw new Error('Open the matching conversation first.')
     const primary = action === 'rewind' ? undefined : await this.registry(profile)
     let unlisted = false
+    const matchesSid = (row: W.CanonicalSessionListRow) =>
+      storedId(row) === sid || row.id === sid || row.session_id === sid || row.resolved_id === sid
+    const deleteToken =
+      action === 'delete' && q.revision !== undefined && q.generation !== undefined
+        ? JSON.stringify([profile, sid, q.revision, q.generation])
+        : undefined
+    const preparedAt = deleteToken ? this.preparedDeletes.get(deleteToken) : undefined
+    const preparedValid = preparedAt !== undefined && Date.now() - preparedAt < 30_000
     if (action !== 'rewind' && action !== 'restore') {
       // Never promote a hidden task-owned chat to an ordinary side chat. Check
       // visibility again after the Undo interval, even for a cached picker row.
       const candidates = await this.readSessions({ profile, query: sid }, true)
-      let listed = candidates.sessions.find((row) => storedId(row) === sid)
+      let listed = candidates.sessions.find(matchesSid)
       if (!listed) {
         const live = await this.readSessions({ profile, scope: 'live' }, true)
-        listed = live.sessions.find((row) => storedId(row) === sid)
+        listed = live.sessions.find(matchesSid)
+      }
+      if (!listed) {
+        const recent = await this.readSessions({ profile, scope: 'stored' }, false).catch(() => undefined)
+        listed = recent?.sessions.find(matchesSid)
       }
       const found = listed ?? (await this.archivedRow(q))
-      if (!found) throw new Error('This chat is hidden or no longer available. Refresh the list.')
+      if (!found && !preparedValid)
+        throw new Error('This chat is hidden or no longer available. Refresh the list.')
       if (found === 'unlisted') unlisted = true
-      else await this.checkShown(profile, sid, found, q.listed, action)
+      else if (found) await this.checkShown(profile, sid, found, q.listed, action)
     }
     const snap = await this.subscribe(profile, sid, action === 'rewind' && !!q.replay)
     if (unlisted && !snap.info.archived)
       throw new Error('This chat is hidden or no longer available. Refresh the list.')
     const change = actionPayload(q, snap, primary)
     if (!current()) throw new Error('The gateway changed. Refresh the conversation.')
-    if (!change) return { revision: snap.revision, generation: snap.execution_generation }
+    if (!change) {
+      if (action === 'prepareDelete') {
+        const token = JSON.stringify([profile, sid, snap.revision, snap.execution_generation])
+        this.preparedDeletes.set(token, Date.now())
+        while (this.preparedDeletes.size > 100) {
+          const oldest = this.preparedDeletes.keys().next().value
+          if (oldest === undefined) break
+          this.preparedDeletes.delete(oldest)
+        }
+      }
+      return { revision: snap.revision, generation: snap.execution_generation }
+    }
+    if (deleteToken) this.preparedDeletes.delete(deleteToken)
     const result = await client.request<W.SessionMutateResult>('session.mutate', {
       session_id: sid,
       request_id: crypto.randomUUID(),
@@ -2124,6 +2263,7 @@ export class Hermes {
       this.editCache.clear(profile, sid)
     }
     if (action === 'rewind') this.previewCache.delete(profile)
+    this.readCache.invalidateDomain('older', profile)
     this.readCache.invalidateDomain('sessions', profile)
     this.readCache.invalidateDomain('sessions', '*')
     if (['delete', 'archive', 'restore'].includes(action))
@@ -2201,7 +2341,13 @@ export class Hermes {
         const opening = recent.length
           ? { rows: recent, version: historyVersion, until: Date.now() + 60_000 }
           : undefined
+        this.previewCache.delete(profile)
         this.previewCache.set(profile, { stamp, preview, opening })
+        while (this.previewCache.size > 200) {
+          const oldest = this.previewCache.keys().next().value
+          if (oldest === undefined) break
+          this.previewCache.delete(oldest)
+        }
       }
       return preview
     })

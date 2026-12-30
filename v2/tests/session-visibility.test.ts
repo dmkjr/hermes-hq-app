@@ -93,6 +93,22 @@ test('project unread index keeps picker metadata and includes older chats once',
   }
 })
 
+test('project unread index bounds pagination to avoid scanning thousands of sessions', async () => {
+  const { addProjectUnreads } = await import('../src/sessionPage')
+  const root = globalThis as unknown as { window?: unknown }
+  const old = root.window
+  let page = 0
+  root.window = { hq: { call: async () => ({ sessions: [], next_cursor: 'c' + (++page) }) } }
+  try {
+    const rows = new Map<string, import('../src/sessionActions').SessionRow>()
+    await addProjectUnreads('jasper', rows, new AbortController().signal)
+    assert.equal(page, 10)
+  } finally {
+    if (old === undefined) delete root.window
+    else root.window = old
+  }
+})
+
 test('project membership uses profile and project identity when the gateway omits paths',async()=>{
  const {projectAlertKey,projectInRecent,projectEmoji}=await import('../src/shared/projectChats')
  const prefs={projectRoots:{'id:bot/p':'/studio'},projectMembership:{'["bot","s"]':'id:bot/q'}}
@@ -257,4 +273,17 @@ test('a gateway from before project paging is asked again the old way', async ()
     if (old === undefined) delete root.window
     else root.window = old
   }
+})
+
+test('active first lifts working projects under favorites and those waiting, and is off by default', async () => {
+  const { placedProjects, homeProject } = await import('../src/shared/sessionProjects')
+  const item = (key: string, more = {}) => ({ key, favorite: false, waiting: false, working: false, time: 0, ...more })
+  const items = [
+    item('a'), item('b', { working: true }), item('c', { waiting: true }), item('d', { favorite: true }),
+    item('e', { favorite: true, working: true }), item(homeProject),
+  ]
+  const keys = (options?: { activeFirst?: boolean }) =>
+    placedProjects(items, ['a', 'b', 'c'], ['d', 'e'], options).map((i) => i.key)
+  assert.deepEqual(keys(), ['d', 'e', 'c', 'a', 'b', homeProject])
+  assert.deepEqual(keys({ activeFirst: true }), ['e', 'd', 'c', 'b', 'a', homeProject])
 })

@@ -46,7 +46,8 @@ export async function hermesJobs(
       }
     }
   }
-  await Promise.all(Array.from({ length: 4 }, work))
+  // Two at a time leaves the shared connection free for chats, and one slow Bot can't hold up all the others.
+  await Promise.all([work(), work()])
   return results
 }
 

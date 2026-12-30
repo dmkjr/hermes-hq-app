@@ -34,7 +34,7 @@ export function useKanbanCards() {
         const next = indexCards(rows)
         if (JSON.stringify(get().chatCards.cards) !== JSON.stringify(next.cards)) set({ chatCards: next })
         watch([...new Set(next.cards.map((card) => card.board))].sort())
-        return 8000
+        return next.cards.some(cardRunning) ? 10000 : 20000
       },
       () => true,
     )

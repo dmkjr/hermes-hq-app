@@ -1,0 +1,6 @@
+{
+  "for": ["mac", "windows"],
+  "kind": "improved",
+  "title": "Faster with many busy chats",
+  "detail": "HQ asks for much less while many chats are at work, so lists no longer lock up. Deleting an open chat also finishes reliably."
+}

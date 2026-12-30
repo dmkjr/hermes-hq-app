@@ -63,6 +63,7 @@ export class WaitingReader {
   private live
   private owners = new Map<string, string>()
   private unknown = new Map<string, number>()
+  private inflight?: Promise<WaitingChats>
   constructor(private source: Source) {
     this.live = liveChats(source.client)
   }
@@ -81,8 +82,20 @@ export class WaitingReader {
     this.live.recheck()
     this.owners.clear()
     this.unknown.clear()
+    this.inflight = undefined
   }
   async read(): Promise<WaitingChats> {
+    // Share a read under way, but never repeat an old answer: a chat counts as waiting only after two reads agree.
+    if (this.inflight) return this.inflight
+    const run = this.readUncached()
+    this.inflight = run
+    try {
+      return await run
+    } finally {
+      if (this.inflight === run) this.inflight = undefined
+    }
+  }
+  private async readUncached(): Promise<WaitingChats> {
     const live = await this.live.read()
     const main = new Map<string, string>()
     for (const [profile, { canonical_session: own }] of this.source.rows())

@@ -2203,7 +2203,7 @@ async function previews(bots: Bot[], version: number) {
     .sort((a, b) => Number(b.id === active) - Number(a.id === active))
   const initialSeen: Record<string, number> = {}
   await Promise.all(
-    [0, 1, 2].map(async () => {
+    [0, 1].map(async () => {
       while (pool.length && version === rosterVersion) {
         await hydrate(pool.shift()!, version, initialSeen)
       }
@@ -5188,6 +5188,24 @@ export async function exportChat(
   }
 }
 let refreshTimer = 0
+let refreshDue = 0
+let lastRefresh = 0
+// The first change shows at once and a burst shares the next read. A hidden
+// window still keeps the Dock count right, only less often.
+function planPreviews() {
+  const now = Date.now()
+  const due = Math.max(now + 850, lastRefresh + (windowHidden() ? 30_000 : 6000))
+  if (refreshTimer && refreshDue <= due) return
+  clearTimeout(refreshTimer)
+  refreshDue = due
+  refreshTimer = window.setTimeout(() => {
+    refreshTimer = 0
+    lastRefresh = Date.now()
+    const profiles = [...changedProfiles]
+    changedProfiles.clear()
+    void refreshPreviews(profiles)
+  }, due - now)
+}
 const changedProfiles = new Set<string>()
 let groupTimer = 0
 // Listing a sequence is separate from successfully reading its preview.
@@ -5785,6 +5803,7 @@ export function receive(ev: DesktopEvent) {
   )
     return
   if (ev.kind === 'refresh') {
+    if (ev.tasks || ev.jobs || ev.projects) return
     if (ev.rooms) {
       if (ev.profile === 'default') {
         clearTimeout(groupTimer)
@@ -5795,13 +5814,7 @@ export function receive(ev: DesktopEvent) {
     previewEpochs.set(ev.profile, (previewEpochs.get(ev.profile) ?? 0) + 1)
     verifiedPreviews.delete(ev.profile)
     changedProfiles.add(ev.profile)
-    if (!refreshTimer)
-      refreshTimer = window.setTimeout(() => {
-        refreshTimer = 0
-        const profiles = [...changedProfiles]
-        changedProfiles.clear()
-        void refreshPreviews(profiles)
-      }, 850)
+    planPreviews()
     return
   }
   if (ev.kind === 'connection') {

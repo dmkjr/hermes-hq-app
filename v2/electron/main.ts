@@ -350,6 +350,8 @@ if (linuxKeyring) {
   app.commandLine.appendSwitch('password-store', linuxKeyring)
 }
 if (linux) app.setDesktopName('com.hqbot.linux')
+// Neither memory nor windows get a fixed limit here: a long chat past one would crash its window.
+if (!app.commandLine.hasSwitch('disk-cache-size')) app.commandLine.appendSwitch('disk-cache-size', String(100 * 1024 * 1024))
 protocol.registerSchemesAsPrivileged([{scheme:'hq-plugin',privileges:{standard:true,secure:true,supportFetchAPI:true,corsEnabled:true}},{scheme:'hq-media',privileges:{standard:true,secure:true,stream:true,corsEnabled:true}}])
 installSystemCACertificates()
 
@@ -1471,8 +1473,10 @@ function desktop(id: string) {
     existsSync(join(source ? join(root, 'gateways', source) : root, 'read-only'))
   const listSessions=async (q:Ops['sessions'][0])=>{
     if (!['archived','pinned','unread'].includes(q.scope??'')) return hermes.sessions(q)
-    const list = await (id ? scopedHistory(service,q) : hermes.sessions(q))
-    return hermes.visibleSessions(q.profile, list, q.scope === 'unread')
+    return hermes.scopedRead(q, async () => {
+      const list = await (id ? scopedHistory(service,q) : hermes.sessions(q))
+      return hermes.visibleSessions(q.profile, list, q.scope === 'unread')
+    })
   }
   const market=marketCatalog()
   const dashboard=new DashboardWindows(dashboardTransport(hermes,remoteRequest),()=>readOnly||deviceReadOnly,()=>win??undefined,

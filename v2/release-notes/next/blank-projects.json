@@ -1,0 +1,7 @@
+{
+  "for": ["mac", "windows"],
+  "kind": "fixed",
+  "title": "Projects no longer stay blank",
+  "detail": "A project shows its chats right away, even while other chats are busy or the history is slow to load.",
+  "test": "With a Bot working in one chat, open a project with a long history. Its chats should appear within a second or two."
+}

@@ -13,7 +13,7 @@ export function gatewayScope(host?: HostInfo, tab?: string) {
   ])
 }
 
-export const DIRECTORY_CONCURRENCY = 6
+export const DIRECTORY_CONCURRENCY = 3
 export type CollectOptions = { concurrency?: number; prioritize?: string }
 export type ProfileResults<T> = { results: Map<string, T>; failures: string[] }
 
@@ -101,7 +101,7 @@ type InflightEntry = {
   epoch: number
 }
 
-const MAX_CACHE_ENTRIES = 256
+const MAX_CACHE_ENTRIES = 128
 const MAX_INVALIDATION_KEYS = 512
 const DEFAULT_TTL_MS = 15_000
 const cache = new Map<string, CacheEntry>()

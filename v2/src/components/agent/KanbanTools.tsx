@@ -65,7 +65,7 @@ export function useBoardUpdates<T extends { writable: boolean; board?: string }>
       else void refresh()
     })
     watch()
-    const id = setInterval(refresh, 8000)
+    const id = setInterval(refresh, 20000)
     window.addEventListener('focus', focusRefresh)
     onVisibilityChange(focusRefresh)
     return () => {

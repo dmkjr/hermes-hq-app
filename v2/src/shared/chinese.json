@@ -8877,6 +8877,8 @@
   "Reopen the picker in the original chat.": ["请在原聊天中重新打开选择器。", "請在原始聊天中重新開啟選擇器。"],
   "Reopen this conversation first.": ["请先重新打开此对话。", "請先重新開啟此對話。"],
   "Reopen this chat and try again.": ["请重新打开此聊天后再试。", "請重新開啟此聊天後再試。"],
+  "Active projects pinned to top": ["进行中的项目已置顶", "進行中的專案已置頂"],
+  "Keep active projects at top": ["将进行中的项目置顶", "將進行中的專案置頂"],
   "Reorder projects": ["重新排序项目", "重新排列專案"],
   "Reorder projects…": ["重新排序项目…", "重新排列專案…"],
   "Repair a failed start": ["解决启动问题", "解決啟動問題"],

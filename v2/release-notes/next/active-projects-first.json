@@ -1,0 +1,7 @@
+{
+  "for": ["mac", "windows"],
+  "kind": "new",
+  "title": "Keep active projects at top",
+  "detail": "A new button above the Projects list moves projects with a chat at work to the top. It starts off.",
+  "test": "In Sessions, open Projects and press Keep active projects at top while a Bot works in a project."
+}

@@ -1,7 +1,7 @@
 type Entry = { value: unknown; until: number; globalEpoch: number; domainEpoch: number }
 type Flight = { promise: Promise<unknown>; globalEpoch: number; domainEpoch: number }
 
-const MAX_ENTRIES = 512
+const MAX_ENTRIES = 256
 
 /**
  * Generation-fenced in-flight deduplication (singleflight) and short-TTL read cache.

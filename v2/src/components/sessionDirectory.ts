@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { get, stableGatewayScope, useHQ, type State } from '../store'
+import { offVisibilityChange, onVisibilityChange, windowHidden } from '../windowVisibility'
 import {
   DIRECTORY_CONCURRENCY,
   collect,
@@ -52,8 +53,10 @@ function retainCacheBridge(scope: string) {
         invalidateSessionCache({ scope: bridgeScope, domain: 'search' })
       } else if (event.kind === 'refresh' && event.jobs) {
         invalidateSessionCache({ scope: bridgeScope, profile: event.profile, domain: 'jobs' })
-      } else if (event.kind === 'refresh' && !event.rooms && !event.jobs) {
-        invalidateSessionCache({ scope: bridgeScope, profile: event.profile })
+      } else if (event.kind === 'refresh' && event.projects) {
+        invalidateSessionCache({ scope: bridgeScope, domain: 'projects' })
+      } else if (event.kind === 'refresh' && !event.rooms && !event.jobs && !event.tasks && !event.projects) {
+        invalidateSessionCache({ scope: bridgeScope, profile: event.profile, domain: 'sessions' })
         invalidateSessionCache({ scope: bridgeScope, domain: 'search' })
       }
     })
@@ -85,7 +88,7 @@ export function useDirectory() {
   return { bots, profiles, signature, owner }
 }
 
-export const PROJECTS_TTL_MS = 15_000
+export const PROJECTS_TTL_MS = 60_000
 export const SESSIONS_TTL_MS = 8_000
 
 export function fetchProjectsList(scope: string, profile: string, force = false) {
@@ -527,20 +530,32 @@ export function useProfileActivity(profiles: string[], signature: string, enable
     if (!enabled) return
     let timer: number | undefined
     const pending = new Set<string>()
+    const flush = () => {
+      if (!pending.size || windowHidden()) return
+      const dirty = new Set(pending)
+      pending.clear()
+      setState((old) => ({ revision: old.revision + 1, profiles: dirty }))
+    }
+    const onVisible = () => {
+      if (!windowHidden() && pending.size) {
+        window.clearTimeout(timer)
+        timer = undefined
+        flush()
+      }
+    }
     const off = window.hq.listen(event => {
-      const changed = event.kind === 'refresh' && !event.rooms && !event.jobs
+      const changed = event.kind === 'refresh' && !event.rooms && !event.jobs && !event.tasks && !event.projects
       const turn = event.kind === 'chat' && ['message.start', 'message.complete', 'turn.interrupted', 'error'].includes(event.type)
       if ((!changed && !turn) || !profileSet.has(event.profile)) return
       pending.add(event.profile)
-      if (timer !== undefined) return
+      if (windowHidden() || timer !== undefined) return
       timer = window.setTimeout(() => {
         timer = undefined
-        const dirty = new Set(pending)
-        pending.clear()
-        setState((old) => ({ revision: old.revision + 1, profiles: dirty }))
-      }, 500)
+        flush()
+      }, 1500)
     })
-    return () => { off(); window.clearTimeout(timer) }
+    onVisibilityChange(onVisible)
+    return () => { off(); offVisibilityChange(onVisible); window.clearTimeout(timer) }
   }, [signature, enabled, profileSet])
   return state
 }
@@ -652,7 +667,8 @@ export function useProjectStatus(
         gwScope,
         JSON.stringify(['working.owners', profile, ids, version]),
         () => projectOwners(profile, new Set(ids)),
-        { profile, domain: 'projects', ttlMs: PROJECTS_TTL_MS, force },
+        // A new chat may join its project a moment later.
+        { profile, domain: 'projects', ttlMs: 15_000, force },
       )
     },
     [signature],
