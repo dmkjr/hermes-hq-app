@@ -1109,3 +1109,111 @@ test('M-66, M-46, M-65, M-68: real BrowserPane, Composer & useChatMenu handlers 
   menuApi = useChatMenu()
   assert.equal(menuApi.view, undefined)
 })
+
+test('project activity lets slow reads publish and batches each changed bot once', async () => {
+  hookHost.cleanupAll()
+  const gate = deferred<string[]>()
+  const requested: string[] = []
+  const request = (profile: string, signal: AbortSignal) => {
+    requested.push(profile)
+    return gate.promise.then(rows => { signal.throwIfAborted(); return rows })
+  }
+  const render = (revision: number, changed: string[]) => {
+    hookHost.reset()
+    const page = useProfileResults(['otto', 'herald', 'ivy'], request, ['slow-project'], [0], true, {
+      id: 'slow-project', domain: 'sessions', deferActivity: true,
+      dirty: {revision, profiles: new Set(changed)},
+    })
+    hookHost.flush()
+    return page
+  }
+  try {
+    render(0, [])
+    render(1, ['otto'])
+    render(2, ['herald'])
+    render(3, ['herald'])
+    assert.deepEqual(requested, ['otto', 'herald', 'ivy'])
+    gate.resolve(['chat'])
+    await new Promise(r => setImmediate(r))
+    assert.deepEqual(render(3, ['herald']).value?.results.get('otto'), ['chat'])
+    render(3, ['herald'])
+    assert.deepEqual(requested, ['otto', 'herald', 'ivy', 'otto', 'herald'])
+  } finally {
+    hookHost.cleanupAll()
+  }
+})
+
+test('project rows appear before history and cannot follow a project switch or cancelled read', async () => {
+  const { useProjectPreview } = await import('../src/components/sessionDirectory')
+  hookHost.cleanupAll()
+  const render = (key: string) => {
+    hookHost.reset()
+    const preview = useProjectPreview('directory', key, 'holders')
+    hookHost.flush()
+    return preview
+  }
+  try {
+    const first = render('one')
+    const controller = new AbortController()
+    first.publish('otto', [{id:'chat'}], controller.signal)
+    assert.equal(render('one').rows?.get('otto')?.[0].id, 'chat')
+    controller.abort()
+    first.publish('otto', [{id:'late'}], controller.signal)
+    assert.equal(render('one').rows?.get('otto')?.[0].id, 'chat')
+    assert.equal(render('two').rows, undefined)
+    assert.equal(render('one').rows, undefined)
+  } finally {
+    hookHost.cleanupAll()
+  }
+})
+
+test('returning to a hidden project refreshes every changed bot and the interrupted read', async () => {
+  hookHost.cleanupAll()
+  deferRaf = true
+  const slow = deferred<string[]>()
+  const requested: string[] = []
+  const request = async (profile: string, signal: AbortSignal) => {
+    requested.push(profile)
+    if (profile === 'ivy' && requested.length === 3) {
+      await slow.promise
+      signal.throwIfAborted()
+    }
+    return [profile + requested.length]
+  }
+  const render = (revision: number, changed: string[], enabled = true) => {
+    hookHost.reset()
+    const page = useProfileResults(['otto', 'herald', 'ivy', 'wren'], request, ['hidden-project'], [0], enabled, {
+      id: 'hidden-project', domain: 'sessions', deferActivity: true,
+      dirty: { revision, profiles: new Set(changed) },
+    })
+    hookHost.flush()
+    return page
+  }
+  try {
+    render(0, [])
+    await new Promise(r => setImmediate(r))
+    for (const flush of rafQueue.values()) flush()
+    rafQueue.clear()
+    const first = render(1, ['otto'])
+    assert.deepEqual(first.value?.results.get('otto'), ['otto1'])
+    render(2, ['herald'])
+    render(2, ['herald'], false)
+    render(3, ['herald'], false)
+    render(3, ['herald'], false)
+    assert.equal(requested.length, 4)
+    render(3, ['herald'])
+    assert.deepEqual(requested.slice(4), ['otto', 'herald', 'ivy'])
+    slow.resolve([])
+    await new Promise(r => setImmediate(r))
+    const returned = render(3, ['herald'])
+    assert.deepEqual(returned.value?.results.get('otto'), ['otto5'])
+    assert.deepEqual(returned.value?.results.get('ivy'), ['ivy7'])
+    assert.deepEqual(returned.value?.results.get('wren'), ['wren4'])
+    assert.equal(returned.pending, false)
+  } finally {
+    slow.resolve([])
+    deferRaf = false
+    rafQueue.clear()
+    hookHost.cleanupAll()
+  }
+})
