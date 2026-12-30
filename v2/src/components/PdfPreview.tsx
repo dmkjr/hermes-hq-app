@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Search, ZoomIn, ZoomOut } from 'lucide-react'
 import { errorText } from '../shared/identity'
 import { linkTarget } from '../shared/linkTarget'
@@ -24,12 +24,14 @@ type Link = { box: number[]; url?: string; dest?: unknown }
 // A page is drawn while it is near the view. Its place stays the same size when it is not.
 const near = '900px 0px'
 const maxPixels = 16_000_000
+const PINCH_DEBOUNCE_MS = 120
 
-function PdfPage({
+const PdfPage = memo(function PdfPage({
   doc,
   index,
   size,
   scale,
+  pinchRatio,
   root,
   text,
   matches,
@@ -42,6 +44,7 @@ function PdfPage({
   index: number
   size: Size
   scale: number
+  pinchRatio: number
   root: HTMLElement
   text?: PageText
   matches: PDFMatch[]
@@ -200,7 +203,16 @@ function PdfPage({
       data-page={index + 1}
       role="group"
       aria-label={uiText('Page') + ' ' + (index + 1)}
-      style={{ width: size.width * scale, height: size.height * scale }}
+      style={
+        pinchRatio !== 1
+          ? {
+              width: size.width * scale,
+              height: size.height * scale,
+              transform: `scale(${pinchRatio})`,
+              transformOrigin: 'top center',
+            }
+          : { width: size.width * scale, height: size.height * scale }
+      }
     >
       <div
         className="pdf-words"
@@ -233,7 +245,7 @@ function PdfPage({
       {error && <p role="alert">{errorWords(error)}</p>}
     </div>
   )
-}
+})
 function highlight(name: string) {
   let value = CSS.highlights.get(name)
   if (!value) CSS.highlights.set(name, (value = new Highlight()))
@@ -249,8 +261,9 @@ export default function PdfPreview({ data, name }: { data: string; name: string 
   const [lock, ask] = useState<{ answer: (password: string) => void; wrong: boolean }>()
   const [password, type] = useState('')
   const [sizes, setSizes] = useState<Size[]>([])
-  const [width, setWidth] = useState(0)
+  const [metrics, setMetrics] = useState({ width: 0, padTop: 12, gap: 12 })
   const [zoom, setZoom] = useState(1)
+  const [previewZoom, setPreviewZoom] = useState<number | undefined>(undefined)
   const [page, setPage] = useState(1)
   const [typed, typePage] = useState<string>()
   const [query, search] = useState('')
@@ -298,7 +311,18 @@ export default function PdfPreview({ data, name }: { data: string; name: string 
 
   useLayoutEffect(() => {
     if (!stage) return
-    const measure = () => setWidth(stage.clientWidth)
+    const measure = () => {
+      const style = getComputedStyle(stage)
+      const padTop = parseFloat(style.paddingTop)
+      const gap = parseFloat(style.rowGap || style.gap)
+      const nextPad = Number.isFinite(padTop) ? padTop : 12
+      const nextGap = Number.isFinite(gap) ? gap : 12
+      setMetrics((old) =>
+        old.width === stage.clientWidth && old.padTop === nextPad && old.gap === nextGap
+          ? old
+          : { width: stage.clientWidth, padTop: nextPad, gap: nextGap },
+      )
+    }
     measure()
     const watcher = new ResizeObserver(measure)
     watcher.observe(stage)
@@ -314,7 +338,22 @@ export default function PdfPreview({ data, name }: { data: string; name: string 
   )
   // At Fit, the widest page fills the view, up to a comfortable reading width.
   const widest = Math.max(1, ...sizes.map((s) => s.width))
+  const width = metrics.width
   const scale = (Math.min(Math.max(120, width - 32), 1000) / widest) * zoom
+  const shownZoom = previewZoom ?? zoom
+  const pinchRatio = previewZoom !== undefined && zoom > 0 ? previewZoom / zoom : 1
+
+  const pageTops = useMemo(() => {
+    const tops = new Array<number>(sizes.length)
+    let y = metrics.padTop
+    for (let i = 0; i < sizes.length; i++) {
+      tops[i] = y
+      y += sizes[i].height * scale + metrics.gap
+    }
+    return tops
+  }, [sizes, scale, metrics.padTop, metrics.gap])
+  const pageTopsRef = useRef(pageTops)
+  pageTopsRef.current = pageTops
 
   const place = useCallback(
     (n: number) => stage?.querySelector<HTMLElement>('[data-page="' + n + '"]'),
@@ -337,28 +376,66 @@ export default function PdfPreview({ data, name }: { data: string; name: string 
     },
     [doc, show],
   )
-  function onScroll() {
+  const scrollRaf = useRef(0)
+  useEffect(
+    () => () => {
+      if (scrollRaf.current) cancelAnimationFrame(scrollRaf.current)
+    },
+    [],
+  )
+  const updatePageFromScroll = useCallback(() => {
+    scrollRaf.current = 0
     if (!stage) return
-    const line = stage.getBoundingClientRect().top + stage.clientHeight / 3
-    const all = [...stage.querySelectorAll<HTMLElement>('.pdf-page')]
+    const tops = pageTopsRef.current
+    if (!tops.length) return
+    const line = stage.scrollTop + stage.clientHeight / 3
     let low = 0,
-      high = all.length - 1
+      high = tops.length - 1
     while (low < high) {
       const middle = (low + high + 1) >> 1
-      if (all[middle].getBoundingClientRect().top <= line) low = middle
+      if (tops[middle] <= line) low = middle
       else high = middle - 1
     }
     const end = stage.scrollTop > 0 && stage.scrollTop + stage.clientHeight >= stage.scrollHeight - 2
-    setPage((end ? all.length - 1 : low) + 1)
-  }
+    setPage((end ? tops.length - 1 : low) + 1)
+  }, [stage])
+  const onScroll = useCallback(() => {
+    if (!scrollRaf.current) scrollRaf.current = requestAnimationFrame(updatePageFromScroll)
+  }, [updatePageFromScroll])
+
+  const pinchTarget = useRef<number | undefined>(undefined)
+  const pinchTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const zoomRef = useRef(zoom)
+  zoomRef.current = zoom
+  const pinchRatioRef = useRef(pinchRatio)
+  pinchRatioRef.current = pinchRatio
+  useEffect(
+    () => () => {
+      if (pinchTimer.current !== undefined) clearTimeout(pinchTimer.current)
+    },
+    [],
+  )
   function resize(next: number) {
+    if (pinchTimer.current !== undefined) {
+      clearTimeout(pinchTimer.current)
+      pinchTimer.current = undefined
+    }
+    const activePinchRatio = pinchRatioRef.current
+    pinchTarget.current = undefined
+    setPreviewZoom(undefined)
     const target = place(page)
     if (target && stage) {
       const box = target.getBoundingClientRect()
-      anchor.current = { page, part: (stage.getBoundingClientRect().top - box.top) / box.height }
+      const unscaledHeight =
+        target.offsetHeight || (activePinchRatio > 0 ? box.height / activePinchRatio : box.height)
+      if (unscaledHeight > 0) {
+        anchor.current = { page, part: (stage.getBoundingClientRect().top - box.top) / unscaledHeight }
+      }
     }
     setZoom(zoomTo(next))
   }
+  const resizeRef = useRef(resize)
+  resizeRef.current = resize
   // The same part of the page stays in view while its size changes.
   useLayoutEffect(() => {
     const held = anchor.current
@@ -368,8 +445,23 @@ export default function PdfPreview({ data, name }: { data: string; name: string 
     const box = target.getBoundingClientRect()
     stage.scrollTop += box.top - stage.getBoundingClientRect().top + held.part * box.height
   }, [zoom])
-  const pinch = useRef(resize)
-  pinch.current = (delta) => resize(zoom * Math.exp(-delta / 200))
+  const pinch = useRef<(delta: number) => void>(() => {})
+  pinch.current = (delta) => {
+    const base = pinchTarget.current ?? zoomRef.current
+    const next = zoomTo(base * Math.exp(-delta / 200))
+    pinchTarget.current = next
+    setPreviewZoom(next)
+    if (pinchTimer.current !== undefined) clearTimeout(pinchTimer.current)
+    pinchTimer.current = setTimeout(() => {
+      pinchTimer.current = undefined
+      const committed = pinchTarget.current
+      pinchTarget.current = undefined
+      setPreviewZoom(undefined)
+      if (committed !== undefined && committed !== zoomRef.current) {
+        resizeRef.current(committed)
+      }
+    }, PINCH_DEBOUNCE_MS)
+  }
   useEffect(() => {
     const wheel = (event: WheelEvent) => {
       if (!event.ctrlKey) return
@@ -509,8 +601,8 @@ export default function PdfPreview({ data, name }: { data: string; name: string 
           plain
           icon={ZoomOut}
           label={uiText('Zoom out')}
-          disabled={zoom <= pdfZoom.min}
-          onClick={() => resize(zoom - pdfZoom.step)}
+          disabled={shownZoom <= pdfZoom.min}
+          onClick={() => resize(shownZoom - pdfZoom.step)}
         />
         <button
           className="secondary"
@@ -518,14 +610,14 @@ export default function PdfPreview({ data, name }: { data: string; name: string 
           aria-label={uiText('Fit to window')}
           onClick={() => resize(1)}
         >
-          {zoom === 1 ? uiText('Fit') : Math.round(zoom * 100) + '%'}
+          {shownZoom === 1 ? uiText('Fit') : Math.round(shownZoom * 100) + '%'}
         </button>
         <Button
           plain
           icon={ZoomIn}
           label={uiText('Zoom in')}
-          disabled={zoom >= pdfZoom.max}
-          onClick={() => resize(zoom + pdfZoom.step)}
+          disabled={shownZoom >= pdfZoom.max}
+          onClick={() => resize(shownZoom + pdfZoom.step)}
         />
         <label className="search-field pdf-find">
           <Search size={15} />
@@ -590,6 +682,7 @@ export default function PdfPreview({ data, name }: { data: string; name: string 
               index={i}
               size={size}
               scale={scale}
+              pinchRatio={pinchRatio}
               root={stage}
               text={texts[i]}
               matches={byPage.get(i) ?? none}

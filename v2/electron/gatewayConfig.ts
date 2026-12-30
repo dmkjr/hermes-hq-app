@@ -331,16 +331,22 @@ export function configPatch(config: Row, fields: AgentField[], input: unknown) {
   return patch
 }
 
+const staticTtlMs = 5 * 60_000
+const maxStaticCache = 8
+
 export function gatewayConfig(
   http: GatewayHttp,
   owner: (profile: string) => string | undefined,
   busy: (profile: string) => boolean = () => false,
+  version: () => string | undefined = () => undefined,
 ): Pick<
   { [K in keyof AgentOps]: (q: AgentOps[K][0]) => Promise<AgentOps[K][1]> },
   'agentConfig' | 'agentUpdate'
 > {
   const salt = randomBytes(32)
   const writing = new Set<string>()
+  const staticCache = new Map<string, { at: number; schema: Row; defaults: Row }>()
+  const staticFlights = new Map<string, Promise<{ schema: Row; defaults: Row }>>()
   function session(profile: string) {
     const target = validProfile(profile) && profile !== 'all' ? owner(profile) : undefined
     ensure(target, 'Choose a connected Bot.')
@@ -358,17 +364,47 @@ export function gatewayConfig(
       check()
       return data
     }
+    const optional = (path: string) =>
+      send(path, undefined, 12000).catch(() => {
+        check()
+        return {} as Row
+      })
+    const readStatic = async () => {
+      const key = JSON.stringify([target, version() ?? ''])
+      const cached = staticCache.get(key)
+      if (cached && Date.now() - cached.at < staticTtlMs) {
+        staticCache.delete(key)
+        staticCache.set(key, cached)
+        return { schema: cached.schema, defaults: cached.defaults }
+      }
+      const inFlight = staticFlights.get(key)
+      if (inFlight) {
+        const res = await inFlight
+        check()
+        return res
+      }
+      const flight = Promise.all([send('/api/config/schema'), optional('/api/config/defaults')])
+        .then(([schema, defaults]) => {
+          if (owner(profile) === target) {
+            staticCache.delete(key)
+            staticCache.set(key, { at: Date.now(), schema, defaults })
+            while (staticCache.size > maxStaticCache) {
+              staticCache.delete(staticCache.keys().next().value!)
+            }
+          }
+          return { schema, defaults }
+        })
+        .finally(() => {
+          if (staticFlights.get(key) === flight) staticFlights.delete(key)
+        })
+      staticFlights.set(key, flight)
+      return flight
+    }
     const read = async () => {
       // The defaults, notices and browser check are extras. Older gateways work without them.
-      const optional = (path: string) =>
-        send(path, undefined, 12000).catch(() => {
-          check()
-          return {} as Row
-        })
-      const [config, schema, defaults, notices] = await Promise.all([
+      const [config, { schema, defaults }, notices] = await Promise.all([
         send('/api/config'),
-        send('/api/config/schema'),
-        optional('/api/config/defaults'),
+        readStatic(),
         optional('/api/config/issues'),
       ])
       checkConfig(config)

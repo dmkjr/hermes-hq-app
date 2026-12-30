@@ -24,13 +24,20 @@ internal data class GatewayEvent(val name: String, val session: String, val payl
                                  val sampleWork: List<com.hqbot.android.offers.ReplyOffer> = emptyList(),
                                  val sampleDecision: com.hqbot.android.communications.CommunicationSample? = null)
 
+private val envelopeFields = arrayOf(
+    "execution_generation", "authority_epoch", "replay_epoch",
+    "admission_id", "subscription_id", "input_id", "run_id"
+)
+
 /** Authority epochs and admission IDs live in the event envelope on current gateways. */
 internal fun gatewayFrame(params: JSONObject): GatewayEvent? {
     val name = params.text("type")
-    val data = params.child("payload").copyObject()
-    val sid = params.text("session_id").ifEmpty { data.text("session_id") }
-    if (name.isBlank() || data.text("session_id").let { it.isNotEmpty() && it != sid }) return null
-    for (field in listOf("execution_generation", "authority_epoch", "replay_epoch", "admission_id", "subscription_id", "input_id", "run_id")) {
+    if (name.isBlank()) return null
+    val rawPayload = params.optJSONObject("payload")
+    val sid = params.text("session_id").ifEmpty { rawPayload?.text("session_id").orEmpty() }
+    if (rawPayload != null && rawPayload.text("session_id").let { it.isNotEmpty() && it != sid }) return null
+    val data = rawPayload?.shallowCopyObject() ?: JSONObject()
+    for (field in envelopeFields) {
         if (params.isNull(field)) continue
         if (!data.isNull(field) && data.text(field) != params.text(field)) return null
         data.put(field, params.get(field))
@@ -186,5 +193,5 @@ internal fun scopedParams(profile: String, method: String, params: JSONObject): 
         method in setOf("reload.mcp", "learning.frames", "learning.edit", "learning.delete", "learning.detail", "prompt.cancel", "prompt.receipt",
             "session.mutate", "prompt.recheck_detached_hold", "prompt.resolve_unknown", "plugins.list", "ping", "model.save_key", "model.disconnect")) return params
     if (params.has("profile") && params.text("profile") != profile) throw GatewayError("The selected Bot changed.")
-    return params.copyObject().put("profile", profile)
+    return params.shallowCopyObject().put("profile", profile)
 }

@@ -1,5 +1,6 @@
-import { BrowserWindow, session } from 'electron'
-import { randomUUID, X509Certificate } from 'node:crypto'
+import { BrowserWindow } from 'electron'
+import { X509Certificate } from 'node:crypto'
+import { clawFetchPool, clawWindowPool } from './partitionPool'
 import { widgetDocument, widgetWindow } from './widgetWindow'
 import { clawFrameURL } from '../inlinePage'
 import type { WidgetView } from './widget'
@@ -27,6 +28,7 @@ function verify(site: Electron.Session, url: URL, pin?: string, other = false) {
       } catch {}
       reply(verified ? 0 : other ? -3 : -2)
     })
+  else site.setCertificateVerifyProc(null)
 }
 // A separate memory-only session per gateway surface. No preload, Node API,
 // saved cookies, automatic downloads or reuse of the WebSocket device token.
@@ -56,11 +58,18 @@ export class ClawWindows {
     const { base, device, access } = this.account()
     const url = resolveFrame(base, view.url)
     if (!url || !view.valid()) throw Error('Refresh the dashboard before opening a widget.')
-    const site = session.fromPartition('hq-claw-view-' + randomUUID(), { cache: false })
-    verify(site, url, device.tlsFingerprint)
+    const fetchSignal = AbortSignal.any([view.signal, AbortSignal.timeout(20000)])
+    let lease
     try {
+      lease = await clawFetchPool.acquire(fetchSignal)
+    } catch {
+      throw Error('The widget is unavailable or its ticket expired. Refresh the dashboard to try again.')
+    }
+    const { site } = lease
+    try {
+      verify(site, url, device.tlsFingerprint)
       const result = await site.fetch(url.href, {
-        signal: AbortSignal.any([view.signal, AbortSignal.timeout(20000)]),
+        signal: fetchSignal,
         credentials: 'omit',
         redirect: 'error',
         cache: 'no-store',
@@ -75,8 +84,7 @@ export class ClawWindows {
     } catch {
       throw Error('The widget is unavailable or its ticket expired. Refresh the dashboard to try again.')
     } finally {
-      void site.clearData().catch(() => {})
-      void site.closeAllConnections().catch(() => {})
+      await lease.release()
     }
   }
   async widget(view: WidgetView) {
@@ -94,21 +102,28 @@ export class ClawWindows {
         throw Error('The file could not be downloaded. Check its size and access on the gateway.')
       }
     }
-    const site = session.fromPartition('hq-claw-file-' + randomUUID(), { cache: false })
-    verify(site, url, device.tlsFingerprint)
+    const fetchSignal = AbortSignal.any([signal, AbortSignal.timeout(30000)])
+    let lease
     try {
+      lease = await clawFetchPool.acquire(fetchSignal)
+    } catch {
+      throw Error('The file could not be downloaded. Check its size and access on the gateway.')
+    }
+    const { site } = lease
+    try {
+      verify(site, url, device.tlsFingerprint)
       const result = await site.fetch(url.href, {
-        signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]),
+        signal: fetchSignal,
         credentials: 'omit',
         redirect: 'error',
+        cache: 'no-store',
         headers: accessHeaders(access),
       })
       return await responseBytes(result, 32 * 1024 * 1024)
     } catch {
       throw Error('The file could not be downloaded. Check its size and access on the gateway.')
     } finally {
-      void site.clearData().catch(() => {})
-      void site.closeAllConnections().catch(() => {})
+      await lease.release()
     }
   }
   // Browser screenshots are saved on the gateway and returned as a path. Read
@@ -119,19 +134,21 @@ export class ClawWindows {
     const url = resolveFrame(base, address + '?' + new URLSearchParams({ source: path }))
     if (!url) throw Error('Check the gateway address.')
     const grant = device.deviceToken || device.token || device.password
-    const site = session.fromPartition('hq-claw-media-' + randomUUID(), { cache: false })
-    verify(site, url, device.tlsFingerprint)
+    const fetchSignal = AbortSignal.any([signal, AbortSignal.timeout(30000)])
+    const lease = await clawFetchPool.acquire(fetchSignal)
+    const { site } = lease
     try {
+      verify(site, url, device.tlsFingerprint)
       const result = await site.fetch(url.href, {
-        signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]),
+        signal: fetchSignal,
         credentials: 'omit',
         redirect: 'error',
+        cache: 'no-store',
         headers: { ...accessHeaders(access), ...(grant ? { Authorization: 'Bearer ' + grant } : {}) },
       })
       return await responseBytes(result, 8 * 1024 * 1024)
     } finally {
-      void site.clearData().catch(() => {})
-      void site.closeAllConnections().catch(() => {})
+      await lease.release()
     }
   }
   async nostr(accountId: string, fields: Data | undefined, signal: AbortSignal) {
@@ -142,15 +159,23 @@ export class ClawWindows {
       '/api/channels/nostr/' + encodeURIComponent(accountId) + '/profile' + (fields ? '' : '/import'),
     )
     if (!url) throw Error('Check the gateway address.')
-    const site = session.fromPartition('hq-claw-nostr-' + randomUUID(), { cache: false })
-    verify(site, url, device.tlsFingerprint)
+    const fetchSignal = AbortSignal.any([signal, AbortSignal.timeout(30000)])
+    let lease
     try {
+      lease = await clawFetchPool.acquire(fetchSignal)
+    } catch {
+      throw Error('The gateway did not confirm this Nostr profile request. Check access and try again.')
+    }
+    const { site } = lease
+    try {
+      verify(site, url, device.tlsFingerprint)
       const result = await site.fetch(url.href, {
         method: fields ? 'PUT' : 'POST',
         body: JSON.stringify(fields ?? { autoMerge: true }),
-        signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]),
+        signal: fetchSignal,
         credentials: 'omit',
         redirect: 'error',
+        cache: 'no-store',
         headers: { ...accessHeaders(access), 'Content-Type': 'application/json' },
       })
       const data = await responseBytes(result, 2 * 1024 * 1024)
@@ -160,8 +185,7 @@ export class ClawWindows {
     } catch {
       throw Error('The gateway did not confirm this Nostr profile request. Check access and try again.')
     } finally {
-      void site.clearData().catch(() => {})
-      void site.closeAllConnections().catch(() => {})
+      await lease.release()
     }
   }
   async qr(title: string, source: string): Promise<CodeWindow> {
@@ -189,80 +213,106 @@ export class ClawWindows {
         ? resolvePortal(base, raw)
         : resolveFrame(base, raw)
     if (!url) throw Error('Choose a page on this gateway.')
-    const site = session.fromPartition('hq-claw-' + randomUUID(), { cache: false })
-    site.setPermissionCheckHandler(() => false)
-    site.setPermissionRequestHandler((_web, _perm, done) => done(false))
-    site.setDevicePermissionHandler(() => false)
-    site.setDisplayMediaRequestHandler((_req, done) => done(null))
-    site.on('will-download', (e) => e.preventDefault())
-    if (inline)
-      site.protocol.handle('hq-plugin', (request) => {
-        if (request.method !== 'GET' || request.url !== url.href) return new Response(null, { status: 403 })
-        return new Response(hardenFrameHtml(inline), {
-          headers: isolatedHeaders(
-            "default-src 'none'; sandbox allow-scripts; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; connect-src 'none'; frame-src 'none'; worker-src 'none'; object-src 'none'",
-          ),
-        })
-      })
-    const pin = !inline && device.tlsFingerprint
-    if (pin) verify(site, url, pin, portal && hostName(url.hostname) !== hostName(new URL(webBase(base)).hostname))
-    const same = (raw: string, socket = false) => {
-      if (inline) return raw === url.href
-      const u = URL.parse(socket ? raw.replace(/^ws(s?):/, 'http$1:') : raw)
-      return !!u && !u.username && !u.password && u.protocol === url.protocol && u.origin === url.origin
+    const lease = await clawWindowPool.acquire()
+    const { site } = lease
+    const onDownload = (e: Electron.Event) => e.preventDefault()
+    let cleaned = false
+    const cleanup = () => {
+      if (cleaned) return
+      cleaned = true
+      if (inline) {
+        try {
+          site.protocol.unhandle('hq-plugin')
+        } catch {}
+      }
+      try {
+        site.webRequest.onBeforeRequest(null)
+        site.webRequest.onBeforeSendHeaders(null)
+        site.off?.('will-download', onDownload)
+      } catch {}
+      void lease.release()
     }
-    site.webRequest.onBeforeRequest((req, done) => {
-      const embedded = ['image', 'font', 'media'].includes(req.resourceType) && /^(data:|blob:)/.test(req.url)
-      done({ cancel: !embedded && !same(req.url, req.resourceType === 'webSocket') })
-    })
-    // The service token goes to the gateway itself, never to a portal on another address.
-    const home = new URL(webBase(base)).origin
-    if (access && !inline)
-      site.webRequest.onBeforeSendHeaders((req, done) => {
-        const own = URL.parse(req.url.replace(/^ws(s?):/, 'http$1:'))?.origin === home
-        done({ requestHeaders: own ? { ...req.requestHeaders, ...accessHeaders(access) } : req.requestHeaders })
+    let win: BrowserWindow | undefined
+    try {
+      site.setPermissionCheckHandler(() => false)
+      site.setPermissionRequestHandler((_web, _perm, done) => done(false))
+      site.setDevicePermissionHandler(() => false)
+      site.setDisplayMediaRequestHandler((_req, done) => done(null))
+      site.on('will-download', onDownload)
+      if (inline)
+        site.protocol.handle('hq-plugin', (request) => {
+          if (request.method !== 'GET' || request.url !== url.href) return new Response(null, { status: 403 })
+          return new Response(hardenFrameHtml(inline), {
+            headers: isolatedHeaders(
+              "default-src 'none'; sandbox allow-scripts; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; connect-src 'none'; frame-src 'none'; worker-src 'none'; object-src 'none'",
+            ),
+          })
+        })
+      const pin = !inline && device.tlsFingerprint
+      verify(site, url, pin || undefined, portal && hostName(url.hostname) !== hostName(new URL(webBase(base)).hostname))
+      const same = (raw: string, socket = false) => {
+        if (inline) return raw === url.href
+        const u = URL.parse(socket ? raw.replace(/^ws(s?):/, 'http$1:') : raw)
+        return !!u && !u.username && !u.password && u.protocol === url.protocol && u.origin === url.origin
+      }
+      site.webRequest.onBeforeRequest((req, done) => {
+        const embedded = ['image', 'font', 'media'].includes(req.resourceType) && /^(data:|blob:)/.test(req.url)
+        done({ cancel: !embedded && !same(req.url, req.resourceType === 'webSocket') })
       })
-    const win = new BrowserWindow({
-      title: safe(label, 90) + ' · ' + (inline ? 'OpenClaw' : url.host),
-      width: privateCode ? 500 : 1130,
-      height: privateCode ? 520 : 800,
-      minWidth: 440,
-      minHeight: 420,
-      show: false,
-      webPreferences: {
-        session: site,
-        sandbox: true,
-        contextIsolation: true,
-        nodeIntegration: false,
-        webviewTag: false,
-        disableDialogs: true,
-        devTools: false,
-      },
-    })
-    if (privateCode) win.setContentProtection(true)
-    this.windows.add(win)
-    win.on('page-title-updated', (event) => event.preventDefault())
-    const web = win.webContents
-    web.setWebRTCIPHandlingPolicy('disable_non_proxied_udp')
-    web.setWindowOpenHandler(() => ({ action: 'deny' }))
-    web.on('will-attach-webview', (e) => e.preventDefault())
-    web.on('will-navigate', (event) => {
-      if (!same(event.url)) event.preventDefault()
-    })
-    web.on('will-redirect', (event) => {
-      if (!same(event.url)) event.preventDefault()
-    })
-    web.on('will-frame-navigate', (event) => {
-      if (!event.isMainFrame && !same(event.url)) event.preventDefault()
-    })
-    win.once('closed', () => {
-      this.windows.delete(win)
-      if (inline) site.protocol.unhandle('hq-plugin')
-      site.webRequest.onBeforeRequest(null)
-      site.webRequest.onBeforeSendHeaders(null)
-      void site.clearData().catch(() => {})
-      void site.closeAllConnections().catch(() => {})
-    })
+      // The service token goes to the gateway itself, never to a portal on another address.
+      const home = new URL(webBase(base)).origin
+      if (access && !inline)
+        site.webRequest.onBeforeSendHeaders((req, done) => {
+          const own = URL.parse(req.url.replace(/^ws(s?):/, 'http$1:'))?.origin === home
+          done({ requestHeaders: own ? { ...req.requestHeaders, ...accessHeaders(access) } : req.requestHeaders })
+        })
+      else site.webRequest.onBeforeSendHeaders(null)
+      win = new BrowserWindow({
+        title: safe(label, 90) + ' · ' + (inline ? 'OpenClaw' : url.host),
+        width: privateCode ? 500 : 1130,
+        height: privateCode ? 520 : 800,
+        minWidth: 440,
+        minHeight: 420,
+        show: false,
+        webPreferences: {
+          session: site,
+          sandbox: true,
+          contextIsolation: true,
+          nodeIntegration: false,
+          webviewTag: false,
+          disableDialogs: true,
+          devTools: false,
+        },
+      })
+      if (privateCode) win.setContentProtection(true)
+      this.windows.add(win)
+      win.on('page-title-updated', (event) => event.preventDefault())
+      const web = win.webContents
+      web.setWebRTCIPHandlingPolicy('disable_non_proxied_udp')
+      web.setWindowOpenHandler(() => ({ action: 'deny' }))
+      web.on('will-attach-webview', (e) => e.preventDefault())
+      web.on('will-navigate', (event) => {
+        if (!same(event.url)) event.preventDefault()
+      })
+      web.on('will-redirect', (event) => {
+        if (!same(event.url)) event.preventDefault()
+      })
+      web.on('will-frame-navigate', (event) => {
+        if (!event.isMainFrame && !same(event.url)) event.preventDefault()
+      })
+      const ownedWin = win
+      win.once('closed', () => {
+        this.windows.delete(ownedWin)
+        cleanup()
+      })
+    } catch (error) {
+      if (win) {
+        this.windows.delete(win)
+        if (!win.isDestroyed()) win.destroy()
+      }
+      cleanup()
+      throw error
+    }
     const timer = setTimeout(() => {
       if (!win.isDestroyed()) win.destroy()
     }, 30000)
@@ -273,6 +323,7 @@ export class ClawWindows {
       return win
     } catch {
       if (!win.isDestroyed()) win.destroy()
+      cleanup()
       throw Error('Could not open the page on this gateway. Check the connection and certificate.')
     } finally {
       clearTimeout(timer)

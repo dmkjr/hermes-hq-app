@@ -77,7 +77,16 @@ export function useAttention(profile?:string, enabled = true){
    const id=++version
    if (windowHidden()) return
    const items=Object.entries(get().threads).filter(([,t])=>!profile||profile===t.profile)
-   void Promise.all(items.map(async([key,t])=>({key,until:await needsChoice(t)}))).then(results=>{
+   const results: {key:string;until:number}[] = []
+   let cursor = 0
+   const worker = async () => {
+     while (cursor < items.length && id === version) {
+       const [key, t] = items[cursor++]
+       results.push({ key, until: await needsChoice(t) })
+     }
+   }
+   const workers = Math.max(1, Math.min(3, items.length))
+   void Promise.all(Array.from({ length: items.length ? workers : 0 }, worker)).then(()=>{
      if(id!==version)return
      const set=new Set<string>()
      let next=Infinity

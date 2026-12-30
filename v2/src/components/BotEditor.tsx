@@ -670,7 +670,10 @@ export function DeleteBot({bot}:{bot:Bot}){
  </Dialog>
 }
 export function SectionEditor() {
-  const { sectionName: old, target, bots, prefs } = useHQ()
+  const old = useHQ((s) => s.sectionName)
+  const target = useHQ((s) => s.target)
+  const bots = useHQ((s) => s.bots)
+  const sections = useHQ((s) => s.prefs.sections)
   const [name, type] = useState(old || '')
   const [error, fail] = useState(''),
     [busy, saving] = useState(false)
@@ -681,7 +684,7 @@ export function SectionEditor() {
     if (!valid || busy) return
     const title = name.trim()
     const groups = [
-      ...new Set([...prefs.sections, ...bots.map((b) => b.section), 'Hidden Bots', 'Group chats']),
+      ...new Set([...sections, ...bots.map((b) => b.section), 'Hidden Bots', 'Group chats']),
     ]
     if (groups.some((x) => x.toLocaleLowerCase() === title.toLocaleLowerCase() && x !== old && x !== started.current))
       return fail('This section already exists.')

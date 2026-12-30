@@ -25,6 +25,9 @@ export class OfflinePages {
   private timer?: NodeJS.Timeout
   private generation = 0
   private work: Promise<unknown> = Promise.resolve()
+  private cachedSecret?: Buffer
+  private pictureTotal?: number
+  private pictureSaves = 0
   constructor(
     root: string,
     cipher: VaultCipher,
@@ -46,6 +49,9 @@ export class OfflinePages {
     clearTimeout(this.timer)
     this.timer = undefined
     this.pages = {}
+    this.cachedSecret = undefined
+    this.pictureTotal = undefined
+    this.pictureSaves = 0
     this.file.clear()
     this.keyFile.clear()
     await this.serial(() => rm(this.folder, { recursive: true, force: true }))
@@ -55,7 +61,9 @@ export class OfflinePages {
     const pages = this.load()
     for (const [key, page] of Object.entries(pages)) if (page.profile === profile) delete pages[key]
     this.generation++
-    this.write()
+    this.pictureTotal = undefined
+    this.pictureSaves = 0
+    this.writeSync()
     await this.serial(() => rm(this.folder, { recursive: true, force: true }))
   }
   private serial<T>(run: () => Promise<T>) {
@@ -81,10 +89,10 @@ export class OfflinePages {
     if (!this.on || !value || typeof value !== 'object') return
     if (JSON.stringify(value).length > pageBytes) return
     this.load()[key] = { savedAt: Date.now(), profile, value: structuredClone(value) }
-    // Lists refresh often. One write covers a burst.
+    // Lists refresh often. One async write covers a burst.
     this.timer ??= setTimeout(() => {
       this.timer = undefined
-      this.write()
+      void this.writeAsync()
     }, 1500)
     this.timer.unref?.()
   }
@@ -92,9 +100,9 @@ export class OfflinePages {
     if (!this.timer) return
     clearTimeout(this.timer)
     this.timer = undefined
-    this.write()
+    this.writeSync()
   }
-  private write() {
+  private prepareWrite(): boolean {
     const rows = Object.entries(this.load())
       .sort(([, a], [, b]) => b.savedAt - a.savedAt)
       .slice(0, 400)
@@ -102,8 +110,21 @@ export class OfflinePages {
     this.pages = Object.fromEntries(
       rows.filter(([key, page]) => (left -= key.length + JSON.stringify(page).length) > 0),
     )
+    return rows.length > 0
+  }
+  private writeSync() {
+    const hasRows = this.prepareWrite()
     try {
-      if (rows.length) this.file.save(this.pages)
+      if (hasRows) this.file.save(this.pages!)
+      else this.file.clear()
+    } catch {
+      /* Secure storage is locked. The live page is unaffected. */
+    }
+  }
+  private async writeAsync() {
+    const hasRows = this.prepareWrite()
+    try {
+      if (hasRows) await this.file.saveAsync(this.pages!)
       else this.file.clear()
     } catch {
       /* Secure storage is locked. The live page is unaffected. */
@@ -156,11 +177,17 @@ export class OfflinePages {
       .digest('hex')
   }
   private secret(make: boolean) {
-    const saved = this.keyFile.read()
-    if (typeof saved === 'string' && /^[a-f0-9]{64}$/.test(saved)) return Buffer.from(saved, 'hex')
+    this.keyFile.assertUnlocked()
+    if (this.cachedSecret) return this.cachedSecret
+    const saved = this.keyFile.peek()
+    if (typeof saved === 'string' && /^[a-f0-9]{64}$/.test(saved)) {
+      this.cachedSecret = Buffer.from(saved, 'hex')
+      return this.cachedSecret
+    }
     if (!make) return
     const secret = randomBytes(32)
     this.keyFile.save(secret.toString('hex'))
+    this.cachedSecret = secret
     return secret
   }
   /** Keep a picture that was just shown. Its place is its absolute path on the gateway. */
@@ -179,17 +206,21 @@ export class OfflinePages {
         seal.update(Buffer.from(match[2], 'base64')),
         seal.final(),
       ])
+      const payload = Buffer.concat([iv, seal.getAuthTag(), body])
       const temp = file + '.' + randomUUID()
       await mkdir(this.folder, { recursive: true, mode: 0o700 })
       try {
-        await writeFile(temp, Buffer.concat([iv, seal.getAuthTag(), body]), { flag: 'wx', mode: 0o600 })
+        await writeFile(temp, payload, { flag: 'wx', mode: 0o600 })
         if (generation !== this.generation) throw Error()
         await rename(temp, file)
       } catch (error) {
         await rm(temp, { force: true })
         throw error
       }
-      await this.trim()
+      if (this.pictureTotal !== undefined) this.pictureTotal += payload.length
+      if (this.pictureTotal === undefined || this.pictureTotal > this.budget || ++this.pictureSaves % 25 === 0) {
+        await this.trim()
+      }
     }).catch(() => {})
   }
   private async trim() {
@@ -205,7 +236,12 @@ export class OfflinePages {
       .flat()
       .sort((a, b) => b.used - a.used)
     let total = 0
-    for (const { path, size } of files) if ((total += size) > this.budget) await rm(path, { force: true })
+    let kept = 0
+    for (const { path, size } of files) {
+      if ((total += size) > this.budget) await rm(path, { force: true })
+      else kept += size
+    }
+    this.pictureTotal = kept
   }
   /** `id` is the label a saved chat keeps for a file. It opens only a picture that was already shown here. */
   async picture(id: unknown): Promise<string | undefined> {

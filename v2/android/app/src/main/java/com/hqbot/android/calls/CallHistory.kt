@@ -6,6 +6,7 @@ import android.security.keystore.KeyProperties
 import android.util.AtomicFile
 import java.io.File
 import java.nio.charset.StandardCharsets.UTF_8
+import java.security.InvalidKeyException
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.util.UUID
@@ -13,8 +14,11 @@ import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -121,15 +125,19 @@ internal class CallHistory(context: Context, private val owner: CallOwner) {
         return AtomicFile(File(accountDir(app, owner.account), name))
     }
 
-    private fun secret(): SecretKey {
-        val alias = "com.hqbot.android.calls.history.v1"
+    private fun secret(fresh: Boolean = false): SecretKey = synchronized(keyLock) {
+        val alias = HISTORY_KEY_ALIAS
+        if (!fresh) keyCache[alias]?.let { return it }
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (store.getKey(alias, null) as? SecretKey)?.let { return it }
+        (store.getKey(alias, null) as? SecretKey)?.let {
+            keyCache[alias] = it
+            return it
+        }
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
         generator.init(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
             .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
             .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).setKeySize(256).build())
-        return generator.generateKey()
+        generator.generateKey().also { keyCache[alias] = it }
     }
 
     private fun load(): List<CallRecord> {
@@ -143,7 +151,13 @@ internal class CallHistory(context: Context, private val owner: CallOwner) {
         } catch (_: java.io.FileNotFoundException) {
             return emptyList()
         }
-        return historyRecords(readHistory(data, secret(), owner))
+        val plain = try {
+            readHistory(data, secret(fresh = false), owner)
+        } catch (_: InvalidKeyException) {
+            synchronized(keyLock) { keyCache.remove(HISTORY_KEY_ALIAS) }
+            readHistory(data, secret(fresh = true), owner)
+        }
+        return historyRecords(plain)
     }
 
     private fun save(items: List<CallRecord>) {
@@ -157,7 +171,13 @@ internal class CallHistory(context: Context, private val owner: CallOwner) {
             check(!target.baseFile.exists())
             return
         }
-        val data = protectHistory(historyBytes(items), secret(), owner)
+        val encoded = historyBytes(items)
+        val data = try {
+            protectHistory(encoded, secret(fresh = false), owner)
+        } catch (_: InvalidKeyException) {
+            synchronized(keyLock) { keyCache.remove(HISTORY_KEY_ALIAS) }
+            protectHistory(encoded, secret(fresh = true), owner)
+        }
         val stream = target.startWrite()
         try {
             stream.write(data)
@@ -169,12 +189,14 @@ internal class CallHistory(context: Context, private val owner: CallOwner) {
     }
 
     fun ended(record: CallRecord) {
-        // The call page is disposed immediately by onClose. This job holds only the application
-        // context, owner and finished record. It has no API, microphone or callback references.
-        CoroutineScope(serial).launch {
+        // The call page is disposed immediately by onClose. Scoped per account so sign-out/forget cancels queued writes.
+        val accountScope = scopeFor(owner.account)
+        accountScope.launch {
             try {
                 save(listOf(record) + load())
                 failed.remove(owner)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (_: Exception) {
                 failed.add(owner) // Fail closed. No plaintext fallback.
             }
@@ -193,9 +215,23 @@ internal class CallHistory(context: Context, private val owner: CallOwner) {
     }
 
     internal companion object {
+        private const val HISTORY_KEY_ALIAS = "com.hqbot.android.calls.history.v1"
         private val serial = Dispatchers.IO.limitedParallelism(1)
+        private val keyLock = Any()
+        private val keyCache = HashMap<String, SecretKey>()
+        private val scopeLock = Any()
+        private val accountScopes = HashMap<String, CoroutineScope>()
         private val failed = mutableSetOf<CallOwner>()
         private val demo = mutableMapOf<CallOwner, List<CallRecord>>()
+
+        private fun scopeFor(account: String): CoroutineScope = synchronized(scopeLock) {
+            accountScopes.getOrPut(account) { CoroutineScope(SupervisorJob() + serial) }
+        }
+
+        internal fun cancelAccount(account: String) {
+            val active = synchronized(scopeLock) { accountScopes.remove(account) }
+            active?.cancel()
+        }
 
         private fun accountDir(app: Context, account: String): File {
             val folder = MessageDigest.getInstance("SHA-256").digest(account.toByteArray(UTF_8))
@@ -203,11 +239,14 @@ internal class CallHistory(context: Context, private val owner: CallOwner) {
             return File(app.noBackupFilesDir, "call-history-v1/$folder")
         }
 
-        suspend fun forget(app: Context, account: String) = withContext(serial) {
-            failed.removeAll { it.account == account }
-            demo.keys.removeAll { it.account == account }
-            val folder = accountDir(app, account)
-            check(!folder.exists() || folder.deleteRecursively())
+        suspend fun forget(app: Context, account: String) {
+            cancelAccount(account)
+            withContext(serial) {
+                failed.removeAll { it.account == account }
+                demo.keys.removeAll { it.account == account }
+                val folder = accountDir(app, account)
+                check(!folder.exists() || folder.deleteRecursively())
+            }
         }
     }
 }

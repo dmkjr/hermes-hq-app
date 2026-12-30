@@ -1,4 +1,4 @@
-import { label, parts, rows, safe, text } from './fields'
+import { label, parts, rows, safe, text, type Data } from './fields'
 import type { ClawRow } from '../../src/shared/clawTools'
 import { row, type Page } from './page'
 import { needRow, needs, nextJobs } from './attention'
@@ -7,10 +7,52 @@ import { clientCapabilities } from '../openClawTransport'
 import { activity, channelSummary, connection, host, warnings, type Reads } from './vitals'
 import { openClawLimits } from '../clawSections'
 
-export async function about(p: Page, reads?: Reads) {
+type Settled<T> = { ok: true; value: T } | { ok: false; error: unknown }
+const settle = <T,>(fn: () => Promise<T>): Promise<Settled<T>> =>
+  fn().then(
+    (value) => ({ ok: true as const, value }),
+    (error: unknown) => ({ ok: false as const, error }),
+  )
+
+type IdentityState = { epoch: string; settled: boolean; value?: Data; inFlight?: Promise<Data | undefined> }
+const identityCache = new WeakMap<object, IdentityState>()
+
+function gatewayIdentity(p: Page): Promise<Data | undefined> {
+  if (!p.can('gateway.identity.get')) return Promise.resolve(undefined)
+  const scope = p.wire.scope ?? p.scope ?? p.wire
+  let state = identityCache.get(scope)
+  if (!state || state.epoch !== p.wire.epoch) {
+    state = { epoch: p.wire.epoch, settled: false }
+    identityCache.set(scope, state)
+  }
+  if (state.settled) return Promise.resolve(state.value)
+  if (state.inFlight) return state.inFlight
+  const owned = state
+  const epoch = p.wire.epoch
+  const pending = p
+    .optional('gateway.identity.get')
+    .then((res) => {
+      if (owned.epoch === epoch) {
+        owned.value = res
+        owned.settled = true
+        owned.inFlight = undefined
+      }
+      return res
+    })
+    .catch(() => {
+      if (owned.epoch === epoch && owned.inFlight === pending) owned.inFlight = undefined
+      return undefined
+    })
+  owned.inFlight = pending
+  return pending
+}
+
+export async function about(p: Page, reads?: Reads, prefetchedIdentity?: { value: Data | undefined }) {
   const optional = (method: string) => p.optional(method).catch(() => undefined)
   const [identity, status, system] = await Promise.all([
-    optional('gateway.identity.get'), reads ? reads.status : optional('status'), reads ? reads.system : optional('system.info'),
+    prefetchedIdentity ? prefetchedIdentity.value : gatewayIdentity(p),
+    reads ? reads.status : optional('status'),
+    reads ? reads.system : optional('system.info'),
   ])
   const scopes = p.wire.scopes?.filter(s=>/^operator\.[a-z.]+$/.test(s)).sort()
   const summary = [
@@ -61,33 +103,52 @@ async function glance(p: Page) {
 export async function status(p: Page) {
   p.refreshAfter = 5000
   const reads: Reads = {}
-  const read = (key: keyof Reads, method: string, params = {}) =>
-    p.part(key === 'system' ? 'System information' : 'Status', async () => { reads[key] = await p.optional(method, params) })
-  const [{ waiting, jobs, limits }] = await Promise.all([
-    glance(p), read('status', 'status', { includeChannelSummary: true }), read('system', 'system.info'),
+  const canHealth = p.can('health')
+  // Check also asks each connected channel, once. The five-second reads don't.
+  const probe = canHealth && p.visit.get('probe') === true
+  if (canHealth) p.visit.delete('probe')
+  const [glanced, statusRes, systemRes, healthRes, lanesRes, identity] = await Promise.all([
+    glance(p),
+    settle(() => p.optional('status', { includeChannelSummary: true })),
+    settle(() => p.optional('system.info')),
+    canHealth
+      ? settle(async () => {
+          const start = performance.now()
+          const data = await p.call('health', { probe }, 'read', probe ? 25000 : 20000)
+          return { data, rttMs: Math.round(performance.now() - start) }
+        })
+      : Promise.resolve<Settled<{ data: Data; rttMs: number } | undefined>>({ ok: true, value: undefined }),
+    settle(() => p.optional('diagnostics.lanes')),
+    gatewayIdentity(p),
   ])
+  await p.part('Status', async () => {
+    if (!statusRes.ok) throw statusRes.error
+    reads.status = statusRes.value
+  })
+  await p.part('System information', async () => {
+    if (!systemRes.ok) throw systemRes.error
+    reads.system = systemRes.value
+  })
+  const { waiting, jobs, limits } = glanced
   let details: ClawRow[] = []
-  await p.part('Health',async()=>{
-    if (!p.can('health')) return
-    // Check also asks each connected channel, once. The five-second reads don't.
-    const probe = p.visit.get('probe') === true
-    p.visit.delete('probe')
-    const start = performance.now()
+  await p.part('Health', async () => {
+    if (!canHealth) return
     const check = p.here('Check', () => p.visit.set('probe', true), 'Ask the gateway to check its channels now.')
-    const data = await p.call('health',{probe},'read',probe ? 25000 : 20000).catch((error: unknown) => {
-      p.group('Gateway', [{...row('Unavailable', 'Refreshes every 5 seconds', check), tone:'bad'}])
-      throw error
-    })
+    if (!healthRes.ok) {
+      p.group('Gateway', [{ ...row('Unavailable', 'Refreshes every 5 seconds', check), tone: 'bad' }])
+      throw healthRes.error
+    }
+    const { data, rttMs } = healthRes.value!
     reads.health = data
     p.group('Gateway', [
       {
-        ...row(data.ok === true ? 'Healthy' : 'Check gateway', parts(data.version,'Refreshes every 5 seconds'), check),
+        ...row(data.ok === true ? 'Healthy' : 'Check gateway', parts(data.version, 'Refreshes every 5 seconds'), check),
         tone: data.ok === true ? 'good' : 'bad',
       },
     ])
     details = [
-      ...(probe ? [] : sample(p,'Round trip (ms)',Math.round(performance.now()-start))),
-      ...rows(data.agents).map(a=>row(label(a,'name','agentId'), a.isDefault ? 'Default agent' : '')),
+      ...(probe ? [] : sample(p, 'Round trip (ms)', rttMs)),
+      ...rows(data.agents).map((a) => row(label(a, 'name', 'agentId'), a.isDefault ? 'Default agent' : '')),
     ]
   })
   warnings(p, reads.status)
@@ -98,13 +159,15 @@ export async function status(p: Page) {
   activity(p, reads)
   host(p, reads.system)
   p.group('Connection', details)
-  await p.part('Activity',async()=>{
-    const lanes = await p.optional('diagnostics.lanes')
-    if (lanes) p.group('Activity',[
-      ...sample(p,'Active tasks',lanes.activeTasks),
-      ...sample(p,'Queued',lanes.totalQueued),
-    ])
+  await p.part('Activity', async () => {
+    if (!lanesRes.ok) throw lanesRes.error
+    const lanes = lanesRes.value
+    if (lanes)
+      p.group('Activity', [
+        ...sample(p, 'Active tasks', lanes.activeTasks),
+        ...sample(p, 'Queued', lanes.totalQueued),
+      ])
   })
   channelSummary(p, reads.status)
-  await about(p, reads)
+  await about(p, reads, { value: identity })
 }

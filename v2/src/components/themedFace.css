@@ -22,9 +22,6 @@
 .themed-face .dh-body {
   transform-origin: 50% 78%;
 }
-.themed-face.working:not(.still) .dh-body {
-  will-change: transform;
-}
 .themed-face .dh-drift {
   transform-origin: center;
 }
@@ -110,6 +107,12 @@
 /* Each activity has its own rhythm. The gaze and body can move independently.
    Completion and failure play once, then hold until the transient pose clears. */
 @media (prefers-reduced-motion: no-preference) {
+  :root:not([data-window-hidden]) .themed-face.working:not(.still):not([data-paused]) .dh-body {
+    will-change: transform;
+  }
+  :root:not([data-window-hidden]) .themed-face[data-theme='hq'][data-blink]:not(.still):not([data-paused]) .dh-face {
+    will-change: transform;
+  }
   .themed-face[data-theme='hq'][data-blink] .dh-face {
     animation: blink 357ms max(0ms, calc(4743ms + var(--blink)));
   }
@@ -182,6 +185,9 @@
   .themed-face[data-paused] *,
   [inert] .themed-face * {
     animation-play-state: paused !important;
+  }
+  [inert] .themed-face :is(.dh-body, .dh-face) {
+    will-change: auto;
   }
 }
 @keyframes dh-pulse { 50% { transform: scale(1.25); } }

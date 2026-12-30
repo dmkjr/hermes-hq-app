@@ -12,9 +12,71 @@ function pose(element: Element) {
   return { transform, opacity }
 }
 
+type FaceRecord = {
+  face: SVGSVGElement
+  visible: boolean
+  sync: () => void
+}
+
+const activeFaces = new Map<SVGSVGElement, FaceRecord>()
+let sharedIO: IntersectionObserver | undefined
+let sharedMO: MutationObserver | undefined
+let sharedMotion: MediaQueryList | undefined
+
+function syncAllFaces() {
+  for (const record of activeFaces.values()) record.sync()
+}
+
+function handleIntersection(entries: IntersectionObserverEntry[]) {
+  for (const entry of entries) {
+    if (entry.target) {
+      const record = activeFaces.get(entry.target as SVGSVGElement)
+      if (!record) continue
+      record.visible = entry.isIntersecting
+      record.sync()
+    } else {
+      for (const record of activeFaces.values()) {
+        record.visible = entry.isIntersecting
+        record.sync()
+      }
+    }
+  }
+}
+
+function registerFace(record: FaceRecord) {
+  if (activeFaces.size === 0) {
+    sharedIO = new IntersectionObserver(handleIntersection)
+    sharedMO = new MutationObserver(syncAllFaces)
+    sharedMO.observe(document.documentElement ?? (document as unknown as Node), {
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['inert', 'hidden'],
+    })
+    onVisibilityChange(syncAllFaces)
+    sharedMotion = matchMedia('(prefers-reduced-motion: reduce)')
+    sharedMotion.addEventListener('change', syncAllFaces)
+  }
+  activeFaces.set(record.face, record)
+  sharedIO!.observe(record.face)
+}
+
+function unregisterFace(face: SVGSVGElement) {
+  if (!activeFaces.delete(face)) return
+  sharedIO?.unobserve?.(face)
+  if (activeFaces.size === 0) {
+    sharedIO?.disconnect()
+    sharedIO = undefined
+    sharedMO?.disconnect()
+    sharedMO = undefined
+    offVisibilityChange(syncAllFaces)
+    sharedMotion?.removeEventListener('change', syncAllFaces)
+    sharedMotion = undefined
+  }
+}
+
 export function playHQFace(face: SVGSVGElement, activity: FaceActivity | undefined, seed: number, theme: HeadTheme) {
   const parts = Array.from(face.querySelectorAll(theme === 'hq' ? '.dh-body, .dh-face > rect' : '.dh-body, .dh-face, .dh-slits'))
-  const motion = matchMedia('(prefers-reduced-motion: reduce)')
+  const motion = sharedMotion ?? matchMedia('(prefers-reduced-motion: reduce)')
   const previous = outgoing.get(face)
   const from = previous?.seed === seed && previous.theme === theme && previous.frames.length === parts.length ? previous.frames : undefined
   outgoing.delete(face)
@@ -26,12 +88,16 @@ export function playHQFace(face: SVGSVGElement, activity: FaceActivity | undefin
     }
     playing = []
   }
-  function stop() {
-    if (!motion.matches && face.isConnected) outgoing.set(face, { seed, theme, frames: parts.map(pose) })
+  const presented = (visible: boolean) =>
+    visible && face.isConnected && !windowHidden() && !face.closest('[inert],[hidden]')
+  function stop(visible: boolean) {
+    if (!motion.matches && playing.length > 0 && presented(visible)) {
+      outgoing.set(face, { seed, theme, frames: parts.map(pose) })
+    }
     cancel()
   }
   if (!activity) {
-    if (from && !motion.matches) {
+    if (from && !motion.matches && presented(true)) {
       const idle = parts.map(pose)
       playing = parts.map((part, i) => part.animate([from[i], idle[i]], { duration: 240, easing: 'ease-in-out' }))
       motion.addEventListener('change', cancel, { once: true })
@@ -39,7 +105,7 @@ export function playHQFace(face: SVGSVGElement, activity: FaceActivity | undefin
     }
     return () => {
       motion.removeEventListener('change', cancel)
-      stop()
+      stop(true)
     }
   }
 
@@ -64,10 +130,14 @@ export function playHQFace(face: SVGSVGElement, activity: FaceActivity | undefin
   }
 
   let disposed = false
-  let visible = false
+  const record: FaceRecord = {
+    face,
+    visible: false,
+    sync,
+  }
   function sync() {
-    if (disposed || motion.matches) return cancel()
-    const paused = !visible || windowHidden() || !!face.closest('[inert],[hidden]')
+    if (disposed || (sharedMotion ?? motion).matches) return cancel()
+    const paused = !record.visible || windowHidden() || !!face.closest('[inert],[hidden]')
     face.toggleAttribute('data-paused', paused)
     if (!paused && (!playing.length || (!once && playing[0].playState === 'finished'))) play()
     for (const animation of playing) {
@@ -81,24 +151,12 @@ export function playHQFace(face: SVGSVGElement, activity: FaceActivity | undefin
     play(from)
     sync()
   }
-  const observer = new IntersectionObserver(([entry]) => {
-    visible = entry.isIntersecting
-    sync()
-  })
-  observer.observe(face)
-  const hidden = new MutationObserver(sync)
-  for (let node: Element | null = face; node; node = node.parentElement) {
-    hidden.observe(node, { attributeFilter: ['inert', 'hidden'] })
-  }
-  motion.addEventListener('change', sync)
-  onVisibilityChange(sync)
+  registerFace(record)
   return () => {
     disposed = true
+    const wasVisible = record.visible
     face.removeAttribute('data-paused')
-    observer.disconnect()
-    hidden.disconnect()
-    offVisibilityChange(sync)
-    motion.removeEventListener('change', sync)
-    stop()
+    unregisterFace(face)
+    stop(wasVisible)
   }
 }

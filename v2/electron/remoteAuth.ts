@@ -601,18 +601,22 @@ export function createRemoteSession(
   let cookieFlight:Promise<unknown>=Promise.resolve()
   let cookieSave:Promise<unknown>=Promise.resolve()
   let cookieRenewal:Promise<boolean>|undefined
+  let renewalEpoch=0
   function hasRefreshCookie(cookies:Record<string,string>){
     return Object.keys(cookies).some(k=>/hermes_session_rt(?:_|$)/.test(k))
   }
-  function persistCookies(result:Response,sent:Record<string,string>):Promise<boolean>{
+  function persistCookies(result:Response,sentEpoch:number,isRenewal=false):Promise<boolean>{
+    if (!result.ok || !result.headers.getSetCookie().length) return Promise.resolve(false)
     const task=cookieSave.then(async()=>{
-      if(current.cookies!==sent) return false
+      // Reject stale pre-renewal Set-Cookie headers while merging concurrent same-epoch rotations.
+      if(sentEpoch!==renewalEpoch) return false
       const cookies=rotatedCookies(result,current.base,current.cookies)
-      if (result.ok && JSON.stringify(cookies)!==JSON.stringify(current.cookies)) {
+      if (JSON.stringify(cookies)!==JSON.stringify(current.cookies)) {
         if(!validCookies(cookies)) throw new GatewayConfigurationError('Sign in again to refresh your session.')
         const next={...current,cookies}
         await onRotate(next)
         current=next
+        if(isRenewal) renewalEpoch++
         return true
       }
       return false
@@ -620,9 +624,9 @@ export function createRemoteSession(
     cookieSave=task.catch(()=>{})
     return task
   }
-  async function renewCookie(sent:Record<string,string>):Promise<boolean>{
+  async function renewCookie(sent:Record<string,string>,sentEpoch:number):Promise<boolean>{
     if(cookieRenewal) return cookieRenewal
-    if(current.cookies!==sent) return true
+    if(renewalEpoch!==sentEpoch || current.cookies!==sent) return true
     if(!hasRefreshCookie(sent)) return false
     cookieRenewal=(async()=>{
       checkLifetime()
@@ -634,7 +638,7 @@ export function createRemoteSession(
       }
       await me.body?.cancel().catch(()=>{})
       if(!me.ok) return false
-      return await persistCookies(me,sent)
+      return await persistCookies(me,sentEpoch,true)
     })().finally(()=>{
       cookieRenewal=undefined
     })
@@ -646,20 +650,24 @@ export function createRemoteSession(
     checkLifetime()
     const headers=new Headers(init.headers)
     const sent=current.cookies!
+    const sentEpoch=renewalEpoch
     headers.set('cookie',cookieHeader(sent))
     const result=await request(url,{...init,headers},undefined,current.access,budgeted)
-    await persistCookies(result,sent)
-    if(result.status===401 && path!=='/api/auth/me' && !(init.body instanceof ReadableStream) && (current.cookies!==sent || hasRefreshCookie(sent))){
+    await persistCookies(result,sentEpoch)
+    const method=(init.method??'GET').toUpperCase()
+    const retryable=method==='GET' || method==='HEAD' || path==='/api/auth/ws-ticket'
+    if(result.status===401 && path!=='/api/auth/me' && retryable && !(init.body instanceof ReadableStream) && (current.cookies!==sent || hasRefreshCookie(sent))){
       await result.body?.cancel().catch(()=>{})
       if(init.signal?.aborted) throw Error(cancelled)
-      const refreshed = current.cookies!==sent || await renewCookie(sent)
+      const refreshed = current.cookies!==sent || await renewCookie(sent,sentEpoch)
       if(refreshed){
         checkLifetime()
         const retryHeaders=new Headers(init.headers)
         const latest=current.cookies!
+        const retryEpoch=renewalEpoch
         retryHeaders.set('cookie',cookieHeader(latest))
         const retryResult=await request(url,{...init,headers:retryHeaders},undefined,current.access,budgeted)
-        await persistCookies(retryResult,latest)
+        await persistCookies(retryResult,retryEpoch)
         return retryResult
       }
     }
@@ -677,7 +685,21 @@ export function createRemoteSession(
       const turn=cookieFlight
       const task=turn.then(()=>sendWithCookie(path,url,init,budgeted))
       // Replies renew the cookie in turn, but a long one must not hold up the rest.
-      cookieFlight=turn.then(()=>Promise.race([task.catch(()=>{}),new Promise(next=>setTimeout(next,standardTime).unref())]))
+      // Clear the release timer immediately on settle/abort so fast requests leak zero timers.
+      cookieFlight=turn.then(()=>new Promise<void>((resolve)=>{
+        let doneFlag=false
+        const finish=()=>{
+          if(doneFlag) return
+          doneFlag=true
+          clearTimeout(timer)
+          lifetime?.removeEventListener('abort',finish)
+          resolve()
+        }
+        const timer=setTimeout(finish,standardTime)
+        timer.unref?.()
+        lifetime?.addEventListener('abort',finish,{once:true})
+        void task.then(finish,finish)
+      }))
       return task
     }
     const tokenLifetime = current.expiresAt - current.obtainedAt

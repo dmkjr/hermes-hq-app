@@ -24,12 +24,18 @@ enum TaskPushWake {
               stored.hasSession, PushPolicy.owner(url: stored.url, username: stored.username) == owner,
               !TasksHub.isOff(account) else { return false }
         let answer = await AccountREST.call(stored, method: "GET", path: TasksAPI.base, body: nil)
-        guard let tasks = list(status: answer.status, data: answer.data) else { return false }
+        guard let tasks = await Self.decodeList(status: answer.status, data: answer.data) else { return false }
         // The app may have been opened while the list was read: its own list sets the reminders then.
         guard TasksHub.current == nil else { return true }
         TaskReminders.sync(tasks, account: TileWidgetIndex.key(account.id), owner: owner, accountId: account.id)
         await TaskReminders.settled()
         return true
+    }
+
+    /// Off-main decode wrapper for background task wakeups.
+    @concurrent
+    nonisolated static func decodeList(status: Int, data: Data?) async -> [TodoTask]? {
+        list(status: status, data: data)
     }
 
     /// The tasks in an answer; nil leaves the reminders as they are (no answer, an add-on without Tasks, Tasks off).

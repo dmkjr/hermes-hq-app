@@ -117,6 +117,8 @@ export class ChatQuestions {
     private can: (method: string) => boolean,
     private show: (question: Question) => void,
     private remove: (id: string) => void,
+    private listCached?: () => Promise<Data>,
+    private onResolved?: () => void,
   ) {}
 
   clear() {
@@ -160,8 +162,8 @@ export class ChatQuestions {
     this.show(question)
   }
 
-  private async list() {
-    const result = await this.request('question.list', {})
+  private async list(fresh = false) {
+    const result = !fresh && this.listCached ? await this.listCached() : await this.request('question.list', {})
     const rows = result.questions ?? result.items
     if (!Array.isArray(rows)) throw Error(changed)
     return rows.map((row) => unwrap(record(row)))
@@ -210,7 +212,7 @@ export class ChatQuestions {
       const latest = this.can('question.get')
         ? unwrap(await this.request('question.get', { id }))
         : this.can('question.list')
-          ? (await this.list()).find((row) => row.id === id)
+          ? (await this.list(true)).find((row) => row.id === id)
           : entry.source
       if (
         this.entries.get(id) !== entry ||
@@ -231,6 +233,7 @@ export class ChatQuestions {
         throw Error(changed)
       if (this.entries.get(id) === entry) this.entries.delete(id)
       this.restoring?.add(id)
+      this.onResolved?.()
       return { question: entry.question }
     } finally {
       entry.sending = false

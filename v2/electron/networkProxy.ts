@@ -13,9 +13,22 @@ export type NetworkProxyHooks = {
   ) => Promise<tls.TLSSocket>
 }
 
+const PROXY_RULE_TTL_MS = 20_000
+const PROXY_RULE_MAX = 256
+
 let hooks: NetworkProxyHooks | null = null
+let ruleCacheEpoch = 0
+const ruleCache = new Map<string, { value: string | undefined; expiresAt: number }>()
+const ruleInFlight = new Map<string, Promise<string | undefined>>()
+
+export function clearProxyRuleCache(): void {
+  ruleCacheEpoch++
+  ruleCache.clear()
+  ruleInFlight.clear()
+}
 
 export function setNetworkProxy(next: NetworkProxyHooks | null): void {
+  clearProxyRuleCache()
   hooks = next
 }
 
@@ -47,12 +60,39 @@ export async function resolveProxyRule(address: string): Promise<string | undefi
   const parsed = URL.parse(address)
   if (!parsed || (parsed.protocol !== 'wss:' && parsed.protocol !== 'https:')) return undefined
   const safeUrl = parsed.origin + parsed.pathname
-  try {
-    const rule = await current.resolve(safeUrl)
-    return typeof rule === 'string' ? selectHttpProxyRule(rule) : undefined
-  } catch {
-    return undefined
+  const now = Date.now()
+  const cached = ruleCache.get(safeUrl)
+  if (cached) {
+    if (cached.expiresAt > now) {
+      ruleCache.delete(safeUrl)
+      ruleCache.set(safeUrl, cached)
+      return cached.value
+    }
+    ruleCache.delete(safeUrl)
   }
+  const pending = ruleInFlight.get(safeUrl)
+  if (pending) return pending
+  const epoch = ruleCacheEpoch
+  const flight = (async () => {
+    try {
+      const rule = await current.resolve(safeUrl)
+      const selected = typeof rule === 'string' ? selectHttpProxyRule(rule) : undefined
+      if (epoch === ruleCacheEpoch && hooks === current) {
+        ruleCache.delete(safeUrl)
+        ruleCache.set(safeUrl, { value: selected, expiresAt: Date.now() + PROXY_RULE_TTL_MS })
+        while (ruleCache.size > PROXY_RULE_MAX) {
+          ruleCache.delete(ruleCache.keys().next().value!)
+        }
+      }
+      return selected
+    } catch {
+      return undefined
+    }
+  })().finally(() => {
+    if (ruleInFlight.get(safeUrl) === flight) ruleInFlight.delete(safeUrl)
+  })
+  ruleInFlight.set(safeUrl, flight)
+  return flight
 }
 
 /**

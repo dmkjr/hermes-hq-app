@@ -12,6 +12,7 @@ import android.graphics.Shader
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.Canvas as FaceCanvas
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.*
@@ -24,32 +25,83 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.core.graphics.PathParser
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 internal val LocalHeads = staticCompositionLocalOf<HeadArt> { error("No HQ portraits") }
 
 internal class HeadArt(private val assets: AssetManager) {
+    private val loadLock = Any()
+    @Volatile private var artDoc: JSONObject? = null
+    @Volatile private var savedDoc: ShapeFaces? = null
+    @Volatile private var motionDoc: FaceMotion? = null
+    private val artReady = CompletableDeferred<Boolean>()
+    private val savedReady = CompletableDeferred<Boolean>()
+    private val preloadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     private fun document(name: String) = assets.open(name).bufferedReader().use { JSONObject(it.readText()) }
-    private val art = document("hq-art.json")
-    val saved by lazy { ShapeFaces(document("face-parts.json")) }
+
+    private fun loadArt(): JSONObject {
+        artDoc?.let { return it }
+        return synchronized(loadLock) {
+            artDoc ?: document("hq-art.json").also { artDoc = it }
+        }
+    }
+
+    private fun loadSaved(): ShapeFaces {
+        savedDoc?.let { return it }
+        return synchronized(loadLock) {
+            savedDoc ?: ShapeFaces(document("face-parts.json")).also { savedDoc = it }
+        }
+    }
+
+    private fun loadMotion(): FaceMotion {
+        motionDoc?.let { return it }
+        return synchronized(loadLock) {
+            motionDoc ?: FaceMotion(document("hq-motion.json")).also { motionDoc = it }
+        }
+    }
+
+    init {
+        preloadScope.launch {
+            val loadedArt = runCatching { loadArt() }.isSuccess
+            artReady.complete(loadedArt)
+            val loadedSaved = runCatching { loadSaved() }.isSuccess
+            savedReady.complete(loadedSaved)
+        }
+    }
+
+    internal fun isReady(needsSaved: Boolean): Boolean = artDoc != null && (!needsSaved || savedDoc != null)
+
+    internal suspend fun awaitReady(needsSaved: Boolean): Boolean {
+        val base = artReady.await()
+        if (!needsSaved) return base
+        return savedReady.await() && base
+    }
+
+    val saved: ShapeFaces get() = loadSaved()
     fun dotRows(pattern: String, compact: Boolean): List<String> {
-        val rows = art.getJSONObject("dots").getJSONObject(pattern)
+        val rows = loadArt().getJSONObject("dots").getJSONObject(pattern)
             .getJSONArray(if (compact) "small" else "large")
         return List(rows.length()) { rows.getString(it) }
     }
-    val motion by lazy { FaceMotion(document("hq-motion.json")) }
-    private val shapes = mutableMapOf<String, HeadShape>()
-    private val colors = mutableMapOf<Pair<Boolean, String>, IntArray>()
+    val motion: FaceMotion get() = loadMotion()
+    private val shapes = ConcurrentHashMap<String, HeadShape>()
+    private val colors = ConcurrentHashMap<Pair<Boolean, String>, IntArray>()
 
     fun palette(dark: Boolean, key: String) = colors.getOrPut(dark to key) {
-        val palettes = art.getJSONObject(if (dark) "darkPalettes" else "palettes")
+        val palettes = loadArt().getJSONObject(if (dark) "darkPalettes" else "palettes")
         val row = palettes.optJSONArray(key) ?: palettes.getJSONArray("lilac")
         IntArray(6) { Color.parseColor(row.getString(it)) }
     }
 
-    fun shape(form: String) = shapes.getOrPut(form) { HeadShape(art.getJSONObject("forms").getJSONObject(form)) }
+    fun shape(form: String) = shapes.getOrPut(form) { HeadShape(loadArt().getJSONObject("forms").getJSONObject(form)) }
 }
 
 internal class HeadShape(o: JSONObject) {
@@ -151,9 +203,10 @@ internal val LocalBotPortraits = androidx.compose.runtime.compositionLocalOf<Map
     val portrait = bot.portrait()
     val dark = darkMode
     if (bot.photo.isNotBlank()) {
+        val cached = remember(bot.photo) { PortraitCache.peek(bot.photo) }
         val bitmap by key(bot.photo) {
-            produceState<android.graphics.Bitmap?>(null) {
-                value = withContext(Dispatchers.Default) { decodePortrait(bot.photo) }
+            produceState(cached) {
+                if (value == null) value = withContext(Dispatchers.Default) { decodePortrait(bot.photo) }
             }
         }
         val image = bitmap
@@ -161,6 +214,14 @@ internal val LocalBotPortraits = androidx.compose.runtime.compositionLocalOf<Map
             Image(image.asImageBitmap(), null, modifier.size(size).clip(CircleShape), contentScale = ContentScale.Crop)
             return
         }
+    }
+    val needsSaved = portrait.style.shapes || portrait.style.matrix
+    val artReady by produceState(art.isReady(needsSaved), art, needsSaved) {
+        if (!value) value = art.awaitReady(needsSaved)
+    }
+    if (!artReady) {
+        Spacer(modifier.size(size))
+        return
     }
     val dot = size >= 32.dp && portrait.dot
     val compact = size < 64.dp

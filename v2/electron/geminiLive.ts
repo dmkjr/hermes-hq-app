@@ -32,6 +32,9 @@ const voicePause = 900
 const click = 100
 /** Seconds of speech handed to the window before it is due. The rest waits here. */
 const lead = 6
+/** Minimum spacing between sustained speech:on IPC updates (ms). */
+const speechOnInterval = 250
+const maxPcmChunkBytes = 96000
 
 /** A close Google explained, in words the caller can act on. */
 export class GeminiClosed extends Error {
@@ -96,6 +99,8 @@ export class GeminiLive {
   private userUntil = 0
   private voiceHeardAt = -Infinity
   private voiceBeganAt = -Infinity
+  private speechOnAt = -Infinity
+  private speechPending = false
   /** All that was heard since the last start is one short sound. */
   private brief = false
 
@@ -145,17 +150,37 @@ export class GeminiLive {
     }
     const now = Date.now()
     const paused = now - this.voiceHeardAt >= voicePause
+    if (paused) this.speechPending = false
     if (this.brief && paused) {
       this.brief = false
       this.emit({ kind: 'speech', is: 'noise' })
     }
-    if (!loud) return
-    if (paused) this.voiceBeganAt = now
+    if (!loud) {
+      if (!paused && this.speechPending && this.live) {
+        this.speechPending = false
+        this.speechOnAt = now
+        this.emit({ kind: 'speech', is: 'on' })
+      }
+      return
+    }
+    if (paused) {
+      this.voiceBeganAt = now
+      this.speechOnAt = now
+      this.speechPending = false
+    }
     this.voiceHeardAt = now
     this.brief = paused || (this.brief && now - this.voiceBeganAt < click)
     if (paused) this.emit({ kind: 'speech' })
     if (!this.live) this.emit({ kind: 'speech', is: 'lost' })
-    else if (!paused) this.emit({ kind: 'speech', is: 'on' })
+    else if (!paused) {
+      if (now - this.speechOnAt >= speechOnInterval) {
+        this.speechOnAt = now
+        this.speechPending = false
+        this.emit({ kind: 'speech', is: 'on' })
+      } else {
+        this.speechPending = true
+      }
+    }
   }
   pauseInput() {
     if (this.live) this.send({ realtimeInput: { audioStreamEnd: true } })
@@ -330,6 +355,8 @@ export class GeminiLive {
       this.captions.reset()
       // The microphone's sound after this is the same speech.
       this.voiceHeardAt = Date.now()
+      this.speechOnAt = -Infinity
+      this.speechPending = false
       this.brief = false
       this.silence(true)
       this.settle()
@@ -382,9 +409,18 @@ export class GeminiLive {
     this.lastAudioAt = Date.now()
     this.heardModel = true
     if (this.skipTurn) return
+    if (data.length % 4 === 0 && /^[A-Za-z0-9+/]*={0,2}$/.test(data)) {
+      const pad = data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0
+      const byteLength = (data.length / 4) * 3 - pad
+      if (byteLength <= maxPcmChunkBytes) {
+        if (byteLength >= 2) this.audio.push({ data, seconds: byteLength / 48000 })
+        this.pump()
+        return
+      }
+    }
     const pcm = Buffer.from(data, 'base64')
-    for (let at = 0; at + 1 < pcm.length; at += 96000) {
-      const part = pcm.subarray(at, at + 96000)
+    for (let at = 0; at + 1 < pcm.length; at += maxPcmChunkBytes) {
+      const part = pcm.subarray(at, at + maxPcmChunkBytes)
       this.audio.push({ data: part.toString('base64'), seconds: part.length / 48000 })
     }
     this.pump()

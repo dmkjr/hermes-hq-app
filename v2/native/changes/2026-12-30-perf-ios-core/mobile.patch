@@ -1,0 +1,3059 @@
+diff --git a/App/Gateways/MultiGatewayPool.swift b/App/Gateways/MultiGatewayPool.swift
+index f5ec797..8f25fc8 100644
+--- a/App/Gateways/MultiGatewayPool.swift
++++ b/App/Gateways/MultiGatewayPool.swift
+@@ -62,6 +62,7 @@ import Foundation
+          isSleepingCloud: Bool,
+          isParkedAuth: Bool,
+          initialBots: [Bot]? = nil,
++         deferGroupDiskLoad: Bool = false,
+          onUpdate: @escaping () -> Void,
+          onAuthParked: @escaping (String) -> Void,
+          onTurnEnd: @escaping (GatewayAccount, GatewayEvent, String, Bot?) -> Void = { _, _, _, _ in },
+@@ -86,8 +87,8 @@ import Foundation
+             self.cachedBots = cached.bots
+             self.cachedManual = cached.manual
+         }
+-        // Load cached group rooms synchronously for offline/parked display too.
+-        let groups = GroupStore(account: account, directory: cacheDirectory, bots: nil)
++        // Load cached group rooms (deferred off-main for staggered live dials; synchronous for offline/parked display).
++        let groups = GroupStore(account: account, directory: cacheDirectory, bots: nil, deferDiskLoad: deferGroupDiskLoad)
+         self.groupStore = groups
+         self.groupObserver = groups.observe { [weak self] in self?.onUpdate() }
+         self.status = GatewayPoolPolicy.resolveStatus(
+@@ -162,7 +163,8 @@ import Foundation
+     }
+ 
+     /// Starts a live WebSocket + `BotStore` + `LiveStatusWatch` for this secondary gateway.
+-    func attachLive(client: any GatewayClient, active: Bool, occluded: Bool, powerSaving: Bool, listVisible: Bool) {
++    func attachLive(client: any GatewayClient, active: Bool, occluded: Bool, powerSaving: Bool, listVisible: Bool,
++                    snapshot: SecondaryGatewayCacheBundle? = nil) {
+         guard self.client == nil || self.client?.isShutDown == true else { return }
+         self.client = client
+         if ServerRequestsSwitch.enabled { serverRequests = ServerRequestCenter(client: client) }
+@@ -170,8 +172,12 @@ import Foundation
+         self.isHydrating = true
+         updateStatus()
+ 
++        if let groupsSnapshot = snapshot?.groups {
++            groupStore?.applyPreloaded(groupsSnapshot)
++        }
+         let store = BotStore(client: client, account: account, cacheDirectory: cacheDirectory,
+-                             autoStart: false, label: { ModelNames.displayModelName($0) })
++                             autoStart: false, snapshot: snapshot?.launch, photoPreload: snapshot?.photos,
++                             label: { ModelNames.displayModelName($0) })
+         store.readOnlyGateway = readOnlyGateway
+         store.reconcilesPinned = false   // secondary contexts stay read-light until promoted
+         if !store.bots.isEmpty { cachedBots = store.bots }
+@@ -179,6 +185,8 @@ import Foundation
+         self.botStore = store
+         faces.registerSecondary(store.photos)
+         let sessions = SessionStore(client: client, account: account, cacheDirectory: cacheDirectory, autoStart: false,
++                                    snapshot: snapshot?.launch,
++                                    configure: { $0.latestPause = true },
+                                     label: { ModelNames.displayModelName($0) })
+         self.sessionStore = sessions
+         wireSessions(sessions, bots: store)
+@@ -217,7 +225,9 @@ import Foundation
+         self.client = transfer.client
+         self.botStore = transfer.botStore
+         let sessions = transfer.sessionStore ?? SessionStore(client: transfer.client, account: account, cacheDirectory: cacheDirectory,
+-                                                               autoStart: false, label: { ModelNames.displayModelName($0) })
++                                                               autoStart: false,
++                                                               configure: { $0.latestPause = true },
++                                                               label: { ModelNames.displayModelName($0) })
+         self.sessionStore = sessions
+         if transfer.sessionStore != nil {
+             sessions.resignPrimary(working: transfer.liveStatus?.working ?? [], waiting: transfer.liveStatus?.waiting ?? [])
+@@ -320,6 +330,8 @@ import Foundation
+ 
+     func setPowerSaving(_ saving: Bool) {
+         client?.setPowerSaving(saving)
++        botStore?.powerChanged()
++        sessionStore?.powerChanged()
+     }
+ 
+     func setListVisible(_ visible: Bool) {
+@@ -398,16 +410,7 @@ import Foundation
+         }
+ 
+         eventsTask?.cancel()
+-        let events = client.events(where: { event in
+-            event.type == "sessions.changed"
+-                || event.type == "message.start"
+-                || event.type == "message.delta"
+-                || event.type == "message.complete"
+-                || event.type == "tool.start"
+-                || event.type == "tool.complete"
+-                || event.type == "error"
+-                || event.type == "session.interrupt"
+-        })
++        let events = client.events(where: SecondaryGatewayPerf.makeEventFilter())
+         eventsTask = Task { [weak self] in
+             for await event in events {
+                 guard let self else { return }
+@@ -494,6 +497,9 @@ import Foundation
+     /// Accounts whose secondary socket was rejected by auth this run (cleared on re-sign-in or account change).
+     private(set) var parkedAuthAccounts: Set<String> = []
+ 
++    /// Stagger step between additional secondary gateway dials/resumes (first dials immediately).
++    var dialStagger: Duration = .milliseconds(200)
++
+     private var active = true
+     private var occluded = false
+     private var powerSaving = false
+@@ -502,6 +508,8 @@ import Foundation
+     private var lastEnabled = false
+ 
+     private var observers: [UUID: @MainActor () -> Void] = [:]
++    private var staggerTasks: [String: Task<Void, Never>] = [:]
++    private var resumeTasks: [String: Task<Void, Never>] = [:]
+     private var cloudSleepToken: NSObjectProtocol?
+ 
+     init(signIn: SignInService, cacheDirectory: URL, readOnlyGateway: Bool = false,
+@@ -518,6 +526,8 @@ import Foundation
+ 
+     isolated deinit {
+         if let cloudSleepToken { NotificationCenter.default.removeObserver(cloudSleepToken) }
++        for task in staggerTasks.values { task.cancel() }
++        for task in resumeTasks.values { task.cancel() }
+     }
+ 
+     /// Secondary accounts that currently have a live pooled socket (so `GatewaySwitcherModel` skips redundant REST probes).
+@@ -585,6 +595,8 @@ import Foundation
+ 
+         // Drop contexts for removed accounts or the newly promoted primary.
+         for existingId in Array(contexts.keys) where !wantedIds.contains(existingId) {
++            staggerTasks.removeValue(forKey: existingId)?.cancel()
++            resumeTasks.removeValue(forKey: existingId)?.cancel()
+             if let ctx = contexts.removeValue(forKey: existingId) {
+                 ctx.tearDown(shutdownClient: existingId != primaryId)
+                 if existingId != primaryId { signIn.releasePooledClient(accountId: existingId) }
+@@ -592,6 +604,7 @@ import Foundation
+         }
+ 
+         reconciling = true
++        var dialIndex = 0
+         for account in wanted {
+             let hasSession = signIn.store.stored(account)?.hasSession ?? false
+             let sleeping = isCloudURL(account.baseURL) && isSleepingCloud(account.baseURL)
+@@ -601,11 +614,16 @@ import Foundation
+                 isSleepingCloud: sleeping,
+                 isParkedAuth: parkedAuth
+             )
++            let willStagger = shouldDial && dialIndex > 0 && dialStagger > .zero
+ 
+             let ctx: SecondaryGatewayContext
+             if let existing = contexts[account.id] {
+                 ctx = existing
+                 ctx.updatePolicyFlags(hasSession: hasSession, isSleepingCloud: sleeping, isParkedAuth: parkedAuth)
++                if !shouldDial {
++                    staggerTasks.removeValue(forKey: account.id)?.cancel()
++                    resumeTasks.removeValue(forKey: account.id)?.cancel()
++                }
+             } else {
+                 ctx = SecondaryGatewayContext(
+                     account: account,
+@@ -615,6 +633,7 @@ import Foundation
+                     isSleepingCloud: sleeping,
+                     isParkedAuth: parkedAuth,
+                     initialBots: shouldDial ? [] : nil,
++                    deferGroupDiskLoad: willStagger,
+                     onUpdate: { [weak self] in self?.notify() },
+                     onAuthParked: { [weak self, stored = signIn.store.stored(account)] id in
+                         self?.retireRejected(id, stored: stored)
+@@ -629,8 +648,32 @@ import Foundation
+             }
+ 
+             if shouldDial, !ctx.hasLiveClient {
+-                let client = makeClient?(account) ?? signIn.pooledClient(for: account)
+-                ctx.attachLive(client: client, active: active, occluded: occluded, powerSaving: powerSaving, listVisible: listVisible)
++                let slot = dialIndex
++                dialIndex += 1
++                if slot == 0 || dialStagger <= .zero {
++                    staggerTasks.removeValue(forKey: account.id)?.cancel()
++                    let client = makeClient?(account) ?? signIn.pooledClient(for: account)
++                    ctx.attachLive(client: client, active: active, occluded: occluded, powerSaving: powerSaving, listVisible: listVisible)
++                } else if staggerTasks[account.id] == nil {
++                    let delay = dialStagger * slot
++                    let dir = cacheDirectory
++                    let accountId = account.id
++                    staggerTasks[accountId] = Task { [weak self] in
++                        async let preloaded = SecondaryGatewayPerf.preloadCaches(account: account, directory: dir)
++                        try? await Task.sleep(for: delay)
++                        let bundle = await preloaded
++                        guard !Task.isCancelled, let self else { return }
++                        self.staggerTasks.removeValue(forKey: accountId)
++                        guard let current = self.contexts[accountId], !current.hasLiveClient else { return }
++                        let hasSessionNow = self.signIn.store.stored(account)?.hasSession ?? false
++                        let sleepingNow = self.isCloudURL(account.baseURL) && self.isSleepingCloud(account.baseURL)
++                        let parkedNow = self.parkedAuthAccounts.contains(accountId)
++                        guard GatewayPoolPolicy.shouldDial(hasSession: hasSessionNow, isSleepingCloud: sleepingNow, isParkedAuth: parkedNow) else { return }
++                        let client = self.makeClient?(account) ?? self.signIn.pooledClient(for: account)
++                        current.attachLive(client: client, active: self.active, occluded: self.occluded,
++                                           powerSaving: self.powerSaving, listVisible: self.listVisible, snapshot: bundle)
++                    }
++                }
+             }
+         }
+         reconciling = false
+@@ -654,6 +697,8 @@ import Foundation
+         guard signIn.store.stored(account)?.hasSession == true, !parkedAuthAccounts.contains(accountId) else { return }
+         CloudSleepTracker.shared.markAwake(account.baseURL)
+         ctx.updatePolicyFlags(hasSession: true, isSleepingCloud: false, isParkedAuth: false)
++        staggerTasks.removeValue(forKey: accountId)?.cancel()
++        resumeTasks.removeValue(forKey: accountId)?.cancel()
+         if !ctx.hasLiveClient {
+             let client = makeClient?(account) ?? signIn.pooledClient(for: account)
+             ctx.attachLive(client: client, active: active, occluded: occluded, powerSaving: powerSaving, listVisible: listVisible)
+@@ -667,6 +712,8 @@ import Foundation
+ 
+     /// Extracts a warm secondary runtime so `AppModel` can promote it to primary without closing its socket.
+     func takeForPromotion(accountId: String) -> GatewayRuntimeTransfer? {
++        staggerTasks.removeValue(forKey: accountId)?.cancel()
++        resumeTasks.removeValue(forKey: accountId)?.cancel()
+         guard let ctx = contexts.removeValue(forKey: accountId) else { return nil }
+         let transfer = ctx.detachForPromotion()
+         if transfer == nil { ctx.tearDown(shutdownClient: false) }
+@@ -707,7 +754,27 @@ import Foundation
+ 
+     func setAppActive(_ active: Bool) {
+         self.active = active
+-        for ctx in contexts.values { ctx.setAppActive(active, occluded: occluded) }
++        for task in resumeTasks.values { task.cancel() }
++        resumeTasks.removeAll()
++        if !active || occluded || dialStagger <= .zero {
++            for ctx in contexts.values { ctx.setAppActive(active, occluded: occluded) }
++            return
++        }
++        let ordered = contexts.keys.sorted()
++        for (index, accountId) in ordered.enumerated() {
++            guard let ctx = contexts[accountId] else { continue }
++            if index == 0 {
++                ctx.setAppActive(true, occluded: occluded)
++            } else {
++                let delay = dialStagger * index
++                resumeTasks[accountId] = Task { [weak self] in
++                    try? await Task.sleep(for: delay)
++                    guard !Task.isCancelled, let self, self.active, !self.occluded else { return }
++                    self.resumeTasks.removeValue(forKey: accountId)
++                    self.contexts[accountId]?.setAppActive(true, occluded: self.occluded)
++                }
++            }
++        }
+     }
+ 
+     #if targetEnvironment(macCatalyst)
+@@ -732,6 +799,10 @@ import Foundation
+     }
+ 
+     func tearDownAll() {
++        for task in staggerTasks.values { task.cancel() }
++        staggerTasks.removeAll()
++        for task in resumeTasks.values { task.cancel() }
++        resumeTasks.removeAll()
+         guard !contexts.isEmpty || !signIn.pooledAccountIDs.isEmpty else { return }
+         let all = contexts.values
+         contexts.removeAll()
+diff --git a/App/Sessions/SessionsViewController.swift b/App/Sessions/SessionsViewController.swift
+index da8b246..cf5c6c4 100644
+--- a/App/Sessions/SessionsViewController.swift
++++ b/App/Sessions/SessionsViewController.swift
+@@ -343,6 +343,9 @@ final class SessionsViewController: UIViewController, UICollectionViewDelegate,
+     var mergedProjectionRows: [AllGatewaysSessions.Row] { mergedRows.values.sorted { $0.id < $1.id } }
+     private var mergedPoolObserver: UUID?
+     private var mergedModeObservers: [NSObjectProtocol] = []
++    private var mergedStructureKey: [String] = []
++    private var mergedItemIds: [String] = []
++    private var mergedEmptyKind: Int = 0   // 0 = none, 1 = empty, 2 = search
+     // Only Chats combines owners. Projects uses the focused gateway's directory,
+     // including its own search, actions and navigation into a project.
+     var mergesGateways: Bool {
+@@ -386,68 +389,128 @@ final class SessionsViewController: UIViewController, UICollectionViewDelegate,
+             groups[index].collapsed = store?.collapsedGroups.contains(SessionBotChatRows.sectionId) == true
+         }
+         sessionsByID = Dictionary(sections.flatMap(\.rows).map { ($0.id, $0.session) }, uniquingKeysWith: { first, _ in first })
+-        headerFlags = groups.map { !searching && !$0.title.isEmpty }
+-        openCardFlags = groups.map { _ in false }
++        let nextHeaderFlags = groups.map { !searching && !$0.title.isEmpty }
++        let nextOpenCardFlags = groups.map { _ in false }
++        let flagsChanged = nextHeaderFlags != headerFlags || nextOpenCardFlags != openCardFlags
++        headerFlags = nextHeaderFlags
++        openCardFlags = nextOpenCardFlags
+         compactKeys = []; freshKeys = []; freshPinnedKeys = []; shortKeys = []; cardKeys = [:]
+         nestedKeys = []; nestedLastKeys = []; pagePinnedKeys = []; yesterdayKeys = []
+         matchingProjects = [:]
+         refreshMergedChrome(choices: choices)
+-        view.setNeedsLayout()
++
+         var snapshot = NSDiffableDataSourceSnapshot<String, String>()
++        var nextStructure: [String] = []
+         for (index, section) in sections.enumerated() {
+             let id = Self.sectionId(groups[index])
++            let collapsed = groups[index].collapsed
++            nextStructure.append("\(id)|\(collapsed ? 1 : 0)|\(groups[index].unread)|\(groups[index].total)")
+             snapshot.appendSections([id])
+-            if !groups[index].collapsed { snapshot.appendItems(section.rows.map(\.id), toSection: id) }
+-        }
+-        let existing = Set(dataSource.snapshot().itemIdentifiers)
+-        snapshot.reconfigureItems(snapshot.itemIdentifiers.filter { existing.contains($0) })
+-        collectionView.collectionViewLayout.invalidateLayout()
+-        dataSource.apply(snapshot, animatingDifferences: false)
+-        if paneKeepsSelection { markOnShow(onShowKey, keepsSelection: true) }
+-        refreshVisibleHeaders()
++            if !collapsed { snapshot.appendItems(section.rows.map(\.id), toSection: id) }
++        }
++        let nextItemIds = snapshot.itemIdentifiers
++        var nextSignatures: [String: Int] = [:]
++        nextSignatures.reserveCapacity(nextItemIds.count)
++        let showFaces = store?.view.botFaces ?? true
++        let themeGen = Theme.shared.generation
++        let detail = rowDetail
++        let ownerInline = showOwnerInline
++        let hero = heroKey
++        let botsByWireKey = app.unifiedRoster().botsByWireKey
++        for id in nextItemIds {
++            guard let row = mergedRows[id] else { continue }
++            var hasher = Hasher()
++            hasher.combine(row.session)
++            hasher.combine(row.accountId)
++            hasher.combine(row.gatewayTitle)
++            let bot = botsByWireKey[row.owner.wireKey]?.bot
++            hasher.combine(bot?.name ?? Self.readableProfileName(row.session.profile))
++            hasher.combine(bot?.head)
++            hasher.combine(ListTime.string(row.session.lastActive))
++            hasher.combine(detail)
++            hasher.combine(showFaces)
++            hasher.combine(ownerInline)
++            hasher.combine(id == hero)
++            hasher.combine(themeGen)
++            hasher.combine(BotMuteCenter.shared.isMuted(row.session.profile))
++            if searching { hasher.combine(query) }
++            nextSignatures[id] = hasher.finalize()
++        }
++        let existingSnapshotIds = dataSource.snapshot().itemIdentifiers
++        let structureChanged = nextStructure != mergedStructureKey || nextItemIds != mergedItemIds || existingSnapshotIds != nextItemIds
++        let changed = nextItemIds.filter { id in signatures[id].map { $0 != nextSignatures[id] } ?? false }
++        if !changed.isEmpty { snapshot.reconfigureItems(changed) }
++        signatures = nextSignatures
++        mergedStructureKey = nextStructure
++        mergedItemIds = nextItemIds
++        if structureChanged || flagsChanged {
++            collectionView.collectionViewLayout.invalidateLayout()
++        }
++        if structureChanged || flagsChanged || !changed.isEmpty {
++            dataSource.apply(snapshot, animatingDifferences: false)
++            if paneKeepsSelection { markOnShow(onShowKey, keepsSelection: true) }
++            refreshVisibleHeaders()
++        }
+         if let phoneTools {
+-            phoneTools.available = firstSearchResult != nil
+-            phoneTools.resultHighlight.show(firstSearchResult, in: collectionView)
+-        }
+-        if rows.isEmpty {
+-            var empty = searching ? UIContentUnavailableConfiguration.search() : .empty()
+-            empty.text = searching ? "No Results" : "No Chats Yet"
+-            showEmptyState(empty)
+-        } else { showEmptyState(nil) }
++            let hasResult = firstSearchResult != nil
++            if phoneTools.available != hasResult { phoneTools.available = hasResult }
++            if structureChanged || !changed.isEmpty {
++                phoneTools.resultHighlight.show(firstSearchResult, in: collectionView)
++            }
++        }
++        let nextEmptyKind = rows.isEmpty ? (searching ? 2 : 1) : 0
++        if nextEmptyKind != mergedEmptyKind || (nextEmptyKind == 0 && collectionView.backgroundView != nil) {
++            mergedEmptyKind = nextEmptyKind
++            if rows.isEmpty {
++                var empty = searching ? UIContentUnavailableConfiguration.search() : .empty()
++                empty.text = searching ? "No Results" : "No Chats Yet"
++                showEmptyState(empty)
++            } else { showEmptyState(nil) }
++        }
+         reloads += 1
+     }
+ 
+     private func refreshMergedChrome(choices: [ScopedBotItem]) {
+         // Profile-only project/status controls cannot filter multiple owners safely.
+-        headerModel.showsSwitch = true
+-        headerModel.archiveSwitch = false
+-        headerModel.projects = []
+-        headerModel.pickedProjects = []
+-        headerModel.statusChips = [:]
+-        headerModel.status = nil
+-        headerModel.botCounts = [:]
+-        headerModel.botPicked = mergedBot != nil
+-        headerModel.mobileProjects = false
+-        headerModel.projectSearch = false
+-        headerModel.onPage = false
+-        headerModel.bots = choices.map {
++        var chromeChanged = false
++        func set<T: Equatable>(_ kp: ReferenceWritableKeyPath<SessionsHeaderModel, T>, _ value: T) {
++            if headerModel[keyPath: kp] != value {
++                headerModel[keyPath: kp] = value
++                chromeChanged = true
++            }
++        }
++        set(\.showsSwitch, true)
++        set(\.archiveSwitch, false)
++        set(\.projects, [])
++        set(\.pickedProjects, [])
++        set(\.statusChips, [:])
++        set(\.status, nil)
++        set(\.botCounts, [:])
++        set(\.botPicked, mergedBot != nil)
++        set(\.mobileProjects, false)
++        set(\.projectSearch, false)
++        set(\.onPage, false)
++        let nextBots = choices.map {
+             SessionChipBot(id: $0.wireKey, name: $0.bot.name,
+                            head: Head.resolve($0.bot.head, profile: $0.bot.id), isWorking: $0.bot.isWorking,
+                            gatewayTitle: $0.gatewayTitle)
+         }
+-        headerModel.picked = mergedBot?.wireKey
++        set(\.bots, nextBots)
++        set(\.picked, mergedBot?.wireKey)
+         let selected = choices.first { $0.key == mergedBot }.map {
+             $0.bot.name + " · " + $0.gatewayTitle
+         }
+-        headerModel.pills = .bots
+-        headerModel.strip = compactSessions ? selected : nil
+-        phoneTools?.update(active: mergedBot != nil, label: "Filter by Bot", value: selected, placeholder: "Search chats")
+-        barCapsule?.setFilterActive(mergedBot != nil, token: mergedBot == nil ? nil : "Bot", label: "Filter by Bot")
++        set(\.pills, .bots)
++        set(\.strip, compactSessions ? selected : nil)
++        if chromeChanged {
++            phoneTools?.update(active: mergedBot != nil, label: "Filter by Bot", value: selected, placeholder: "Search chats")
++            barCapsule?.setFilterActive(mergedBot != nil, token: mergedBot == nil ? nil : "Bot", label: "Filter by Bot")
++        }
+         if let bar = barCapsule?.searchController?.searchBar {
+-            bar.scopeButtonTitles = nil
+-            bar.placeholder = "Search all gateways"
++            if bar.scopeButtonTitles != nil { bar.scopeButtonTitles = nil; chromeChanged = true }
++            if bar.placeholder != "Search all gateways" { bar.placeholder = "Search all gateways"; chromeChanged = true }
+         }
+-        view.setNeedsLayout()
++        if chromeChanged { view.setNeedsLayout() }
+     }
+ 
+     private func mergedMutation(_ action: AllGatewaysSessionMutation.Action, row: AllGatewaysSessions.Row) {
+@@ -2420,6 +2483,9 @@ final class SessionsViewController: UIViewController, UICollectionViewDelegate,
+         if headerModel.pills != store?.view.pills { titleSwitcher?.apply() }
+         if mergesGateways { reloadMergedSessions(); return }
+         mergedRows.removeAll()
++        mergedStructureKey.removeAll()
++        mergedItemIds.removeAll()
++        mergedEmptyKind = 0
+         var seen = Set<String>()
+         let base: [SessionSummary]
+         if let store {
+@@ -2888,7 +2954,11 @@ final class SessionsViewController: UIViewController, UICollectionViewDelegate,
+             let generation = pull.start(includingArchived: false)
+             let stores = app.signedInHermesGateways.compactMap { app.chatsUnderStore(accountId: $0.id) }
+             Task { [weak self] in
+-                for store in stores { await store.refresh() }
++                await withTaskGroup(of: Void.self) { group in
++                    for store in stores {
++                        group.addTask { await store.refresh() }
++                    }
++                }
+                 self?.finishPull(generation)
+                 self?.reload(animated: false)
+                 if stores.contains(where: { if case .failed = $0.loadState { return true }; return false }) {
+diff --git a/HermesKit/Activity/ChatCards.swift b/HermesKit/Activity/ChatCards.swift
+index ed34514..00f944b 100644
+--- a/HermesKit/Activity/ChatCards.swift
++++ b/HermesKit/Activity/ChatCards.swift
+@@ -208,12 +208,14 @@ final class ChatCardsStore {
+     private var chatsOpen = 0
+     private var loop: Task<Void, Never>?
+     private var wake: Task<Void, Never>?
++    private var pollInFlight: Task<Void, Never>?
++    private var pollOwed = false
+     private var watchers: [String: Task<Void, Never>] = [:]
++    private var rescanTasks: [String: Task<Void, Never>] = [:]
+     private var liveBoards: Set<String> = []
+     private var socketsUnsupported = false
+     /// The gateway has no Kanban (404/403): nothing is read until `reset()`.
+     private(set) var unavailable = false
+-    private var rescanning: Set<String> = []
+     /// Counts how many polls ran (tests).
+     private(set) var polls = 0
+ 
+@@ -284,7 +286,7 @@ final class ChatCardsStore {
+     /// A chat is on screen: sockets open for boards holding work, and the beat is faster.
+     func chatOpened() {
+         chatsOpen += 1
+-        if chatsOpen == 1 { syncWatchers(); nudge() }
++        if chatsOpen == 1, wanted { syncWatchers(); nudge() }
+     }
+ 
+     func chatClosed() {
+@@ -295,6 +297,10 @@ final class ChatCardsStore {
+     /// Reads now rather than at the next beat.
+     func nudge() {
+         guard wanted else { return }
++        if pollInFlight != nil {
++            pollOwed = true
++            return
++        }
+         wake?.cancel()
+         wake = Task { [weak self] in await self?.pollOnce() }
+     }
+@@ -303,10 +309,18 @@ final class ChatCardsStore {
+         stopLoop()
+         wanted = false
+         unavailable = false
+-        byBoard = [:]; seenCounts = [:]; scannedAt = [:]; parentLinks = [:]
++        byBoard = [:]; seenCounts = [:]; scannedAt = [:]; boardNames = [:]; parentLinks = [:]
+         notify()
+     }
+ 
++    isolated deinit {
++        loop?.cancel()
++        wake?.cancel()
++        pollInFlight?.cancel()
++        for task in watchers.values { task.cancel() }
++        for task in rescanTasks.values { task.cancel() }
++    }
++
+     private func startLoop() {
+         loop?.cancel()
+         loop = Task { [weak self] in
+@@ -324,6 +338,10 @@ final class ChatCardsStore {
+     private func stopLoop() {
+         loop?.cancel(); loop = nil
+         wake?.cancel(); wake = nil
++        pollInFlight?.cancel(); pollInFlight = nil
++        pollOwed = false
++        for task in rescanTasks.values { task.cancel() }
++        rescanTasks.removeAll()
+         stopWatchers()
+     }
+ 
+@@ -331,8 +349,26 @@ final class ChatCardsStore {
+ 
+     // MARK: One poll
+ 
+-    /// `/boards`, then a full read of each board that changed.
++    /// `/boards`, then a full read of each board that changed (singleflight; bounded parallel <= 3).
+     func pollOnce() async {
++        if let running = pollInFlight {
++            pollOwed = true
++            await running.value
++            return
++        }
++        let task = Task { [weak self] in
++            guard let self else { return }
++            repeat {
++                self.pollOwed = false
++                await self.performPollOnce()
++            } while !Task.isCancelled && self.pollOwed && self.wanted
++            self.pollInFlight = nil
++        }
++        pollInFlight = task
++        await task.value
++    }
++
++    private func performPollOnce() async {
+         polls += 1
+         let list: KanbanBoards
+         do { list = try await source.boards() } catch {
+@@ -343,19 +379,52 @@ final class ChatCardsStore {
+             }
+             return
+         }
++        guard !Task.isCancelled else { return }
+         let now = clock()
+         var changed = false
+         let slugs = Set(list.boards.map(\.slug))
+-        for gone in byBoard.keys where !slugs.contains(gone) { byBoard[gone] = nil; seenCounts[gone] = nil; changed = true }
++        for gone in Array(byBoard.keys) where !slugs.contains(gone) {
++            byBoard[gone] = nil
++            seenCounts[gone] = nil
++            scannedAt[gone] = nil
++            boardNames[gone] = nil
++            pruneParentLinks(board: gone, keeping: [])
++            changed = true
++        }
++        for gone in Array(boardNames.keys) where !slugs.contains(gone) {
++            boardNames[gone] = nil
++            seenCounts[gone] = nil
++            scannedAt[gone] = nil
++            pruneParentLinks(board: gone, keeping: [])
++        }
++        var dueSlugs: [String] = []
+         for meta in list.boards {
+             boardNames[meta.slug] = KanbanModel.boardTitle(slug: meta.slug, name: meta.name)
+-            if shouldRead(meta, now: now), await read(meta.slug) { changed = true }
++            if shouldRead(meta, now: now) { dueSlugs.append(meta.slug) }
+             seenCounts[meta.slug] = .some(meta.counts)
+         }
++        if !dueSlugs.isEmpty {
++            let source = self.source
++            let fetched = await BoundedParallel.map(dueSlugs, limit: 3) { slug -> (String, KanbanBoard?) in
++                (slug, try? await source.board(slug))
++            }
++            guard !Task.isCancelled else { return }
++            for (slug, board) in fetched {
++                guard let board else { continue }
++                if await applyBoard(slug, board: board) { changed = true }
++            }
++        }
+         if changed { notify() }
+         if wanted { syncWatchers() }
+     }
+ 
++    private func pruneParentLinks(board slug: String, keeping activeKeys: Set<String>) {
++        let prefix = slug + "/"
++        for key in Array(parentLinks.keys) where key.hasPrefix(prefix) && !activeKeys.contains(key) {
++            parentLinks.removeValue(forKey: key)
++        }
++    }
++
+     private func shouldRead(_ meta: KanbanBoardMeta, now: Double) -> Bool {
+         guard let counts = meta.counts else { return true }          // no counts from this gateway: read every beat
+         let inFlight = counts.filter { ChatCardRules.shownStatuses.contains($0.key) && $0.value > 0 }.isEmpty == false
+@@ -370,13 +439,34 @@ final class ChatCardsStore {
+     /// Reads one board in full. True when its cards changed.
+     @discardableResult
+     private func read(_ slug: String) async -> Bool {
+-        guard let board = try? await source.board(slug) else { return false }
++        guard let board = try? await source.board(slug), !Task.isCancelled else { return false }
++        return await applyBoard(slug, board: board)
++    }
++
++    private func applyBoard(_ slug: String, board: KanbanBoard) async -> Bool {
+         let now = clock()
+         if let remote = board.serverNow { clockOffset = remote - now }
+         let name = boardNames[slug] ?? KanbanModel.boardTitle(slug: slug, name: nil)
++        let trackedTasks = board.allTasks.filter(ChatCardRules.tracked)
++        let needingParents = trackedTasks.filter { $0.status == "todo" && ($0.parentCount ?? 0) > 0 }
++        let activeParentKeys = Set(needingParents.map { slug + "/" + $0.id })
++        pruneParentLinks(board: slug, keeping: activeParentKeys)
++        let missingIds = needingParents.map(\.id).filter { parentLinks[slug + "/" + $0] == nil }
++        if !missingIds.isEmpty {
++            let source = self.source
++            let details = await BoundedParallel.map(missingIds, limit: 3) { id -> (String, KanbanTaskDetail?) in
++                (id, try? await source.task(id, board: slug))
++            }
++            guard !Task.isCancelled else { return false }
++            for (id, detail) in details {
++                if let detail {
++                    parentLinks[slug + "/" + id] = ParentLinks(ids: detail.parents, titles: detail.linkTitles)
++                }
++            }
++        }
+         var cards: [ChatCard] = []
+-        for task in board.allTasks where ChatCardRules.tracked(task) {
+-            let waiting = task.status == "todo" && (task.parentCount ?? 0) > 0 ? await waitingOn(task, board: slug, in: board) : nil
++        for task in trackedTasks {
++            let waiting = task.status == "todo" && (task.parentCount ?? 0) > 0 ? waitingOnCached(task, board: slug, in: board) : nil
+             cards.append(ChatCard(board: slug, boardName: name, task: task, waitingOn: waiting))
+         }
+         scannedAt[slug] = now
+@@ -385,16 +475,9 @@ final class ChatCardsStore {
+         return true
+     }
+ 
+-    /// Which unfinished parent holds a `todo` card. The board answer has only the number of parents, so the links are
+-    /// read once per card (they don't change while it waits) and each parent's state comes from the board itself.
+-    private func waitingOn(_ task: KanbanTask, board slug: String, in board: KanbanBoard) async -> String? {
+-        let key = slug + "/" + task.id
+-        var links = parentLinks[key]
+-        if links == nil, let detail = try? await source.task(task.id, board: slug) {
+-            links = ParentLinks(ids: detail.parents, titles: detail.linkTitles)
+-            parentLinks[key] = links
+-        }
+-        guard let links else { return nil }
++    /// Which unfinished parent holds a `todo` card, using pre-fetched `parentLinks`.
++    private func waitingOnCached(_ task: KanbanTask, board slug: String, in board: KanbanBoard) -> String? {
++        guard let links = parentLinks[slug + "/" + task.id] else { return nil }
+         var titles = links.titles
+         for id in links.ids where (titles[id] ?? "").isEmpty { titles[id] = board.task(id)?.title }
+         return ChatCardRules.waitingOn(parents: links.ids, titles: titles) { board.task($0)?.status }
+@@ -403,7 +486,7 @@ final class ChatCardsStore {
+     // MARK: Sockets
+ 
+     private func syncWatchers() {
+-        guard chatsOpen > 0, dial != nil, !socketsUnsupported else { return }
++        guard wanted, chatsOpen > 0, dial != nil, !socketsUnsupported else { return }
+         let want = Set(byBoard.filter { $0.value.contains { ChatCardRules.shownStatuses.contains($0.status) } }.keys)
+         for (slug, task) in watchers where !want.contains(slug) { task.cancel(); watchers[slug] = nil; liveBoards.remove(slug) }
+         for slug in want where watchers[slug] == nil {
+@@ -453,12 +536,12 @@ final class ChatCardsStore {
+     }
+ 
+     private func scheduleRescan(_ slug: String) {
+-        guard !rescanning.contains(slug) else { return }
+-        rescanning.insert(slug)
+-        Task { [weak self] in
++        guard wanted, rescanTasks[slug] == nil else { return }
++        rescanTasks[slug] = Task { [weak self] in
+             guard let self else { return }
+             try? await Task.sleep(for: self.timing.eventCoalesce)
+-            self.rescanning.remove(slug)
++            self.rescanTasks.removeValue(forKey: slug)
++            guard !Task.isCancelled, self.wanted else { return }
+             if await self.read(slug) { self.notify() }
+             if self.wanted { self.syncWatchers() }
+         }
+diff --git a/HermesKit/Groups/GroupStore.swift b/HermesKit/Groups/GroupStore.swift
+index f275735..eeef254 100644
+--- a/HermesKit/Groups/GroupStore.swift
++++ b/HermesKit/Groups/GroupStore.swift
+@@ -44,8 +44,8 @@ nonisolated struct GroupRowModel: Hashable, Sendable, Identifiable {
+         var owedDeletes: [String]?
+     }
+ 
+-    static let roomsKind = "groups"
+-    static let marksKind = "groupmarks"
++    nonisolated static let roomsKind = "groups"
++    nonisolated static let marksKind = "groupmarks"
+ 
+     let account: GatewayAccount
+     private let roomsURL: URL
+@@ -77,19 +77,51 @@ nonisolated struct GroupRowModel: Hashable, Sendable, Identifiable {
+     private var resumeTries = 0
+     static let maxResumeTries = 3
+ 
+-    init(account: GatewayAccount, directory: URL, bots: BotStore?) {
++    nonisolated struct Snapshot: Sendable {
++        var rooms: [GroupRoom]
++        var marks: Marks
++    }
++
++    @concurrent
++    nonisolated static func preload(account: GatewayAccount, directory: URL) async -> Snapshot {
++        let roomsURL = RosterDisk.url(directory, Self.roomsKind, account)
++        let marksURL = RosterDisk.url(directory, Self.marksKind, account)
++        let rooms = RosterDisk.read([GroupRoom].self, from: roomsURL) ?? []
++        let marks = RosterDisk.read(Marks.self, from: marksURL) ?? Marks()
++        return Snapshot(rooms: rooms, marks: marks)
++    }
++
++    init(account: GatewayAccount, directory: URL, bots: BotStore?, snapshot: Snapshot? = nil, deferDiskLoad: Bool = false) {
+         self.account = account
+         self.bots = bots
+         roomsURL = RosterDisk.url(directory, Self.roomsKind, account)
+         marksURL = RosterDisk.url(directory, Self.marksKind, account)
+-        rooms = RosterDisk.read([GroupRoom].self, from: roomsURL) ?? []
+-        marks = RosterDisk.read(Marks.self, from: marksURL) ?? Marks()
++        if let snapshot {
++            applyDiskSnapshot(snapshot, notifyObservers: false)
++        } else if !deferDiskLoad {
++            let loaded = Snapshot(
++                rooms: RosterDisk.read([GroupRoom].self, from: roomsURL) ?? [],
++                marks: RosterDisk.read(Marks.self, from: marksURL) ?? Marks()
++            )
++            applyDiskSnapshot(loaded, notifyObservers: false)
++        }
++    }
++
++    func applyPreloaded(_ snapshot: Snapshot) {
++        guard !isClosed, rooms.isEmpty, marks == Marks() else { return }
++        applyDiskSnapshot(snapshot, notifyObservers: true)
++    }
++
++    private func applyDiskSnapshot(_ snapshot: Snapshot, notifyObservers: Bool) {
++        rooms = snapshot.rooms
++        marks = snapshot.marks
+         resumable = Set(marks.owedDeletes ?? [])
+         // A turn still open in the file was cut off by the app closing: its reply is collected as a late one.
+         if rooms.contains(where: { !$0.asking.isEmpty }) {
+             for index in rooms.indices { rooms[index].recoverInterruptedTurns() }
+             save()
+         }
++        if notifyObservers, !rooms.isEmpty { notify() }
+     }
+ 
+     static func removeFiles(directory: URL, account: GatewayAccount) {
+diff --git a/HermesKit/Groups/HostedRooms.swift b/HermesKit/Groups/HostedRooms.swift
+index fbb8a1a..19cc52e 100644
+--- a/HermesKit/Groups/HostedRooms.swift
++++ b/HermesKit/Groups/HostedRooms.swift
+@@ -252,10 +252,13 @@ nonisolated enum HostedRoomLog {
+         eventsTask = nil
+         listing?.cancel()
+         for task in pulls.values { task.cancel() }
++        for task in stateReads.values { task.cancel() }
+         for task in watchers.values { task.cancel() }
+-        listing = nil; pulls = [:]; watchers = [:]; shown = []; seenBroadcasts = []
++        listing = nil; pulls = [:]; stateReads = [:]; watchers = [:]; shown = []; seenBroadcasts = []
+     }
+ 
++    private var stateReads: [String: Task<(working: Bool, caughtUp: Bool), Never>] = [:]
++
+     /// Subscribes to `groups.changed` WebSocket broadcasts (Hermes 0.23.4+), deduping by `broadcast_id`.
+     private func startChangeEvents() {
+         guard !closed, eventsTask == nil else { return }
+@@ -324,19 +327,29 @@ nonisolated enum HostedRoomLog {
+ 
+     private func list(_ owners: [String]) async {
+         let started = Date()
+-        var listed: [String: [GroupRoom]] = [:]
+-        for owner in owners {
+-            guard !closed, !Task.isCancelled else { return }
++        let client = self.client
++        let results = await BoundedParallel.map(owners, limit: 3) { owner -> (String, [GroupRoom]?, Bool) in
++            guard !Task.isCancelled else { return (owner, nil, false) }
+             do {
+                 let result = try await client.call("groups.list", ["profile": .string(owner), "limit": 100], timeout: .seconds(15))
+-                listed[owner] = (result["rooms"]?.array ?? []).compactMap { HostedRoomLog.room($0, owner: owner) }
++                let rooms = (result["rooms"]?.array ?? []).compactMap { HostedRoomLog.room($0, owner: owner) }
++                return (owner, rooms, false)
+             } catch let error as RPCError where error.code == -32601 || error.code == -32602 {
+-                unsupported.insert(owner)          // an older Hermes: no gateway rooms there
++                return (owner, nil, true)
+             } catch {
+                 AppLog.swallowed("groups", "groups.list \(AppLog.tag(owner))", error)
++                return (owner, nil, false)
+             }
+         }
+         guard !closed else { return }
++        var listed: [String: [GroupRoom]] = [:]
++        for (owner, rooms, isUnsupported) in results {
++            if isUnsupported {
++                unsupported.insert(owner)          // an older Hermes: no gateway rooms there
++            } else if let rooms {
++                listed[owner] = rooms
++            }
++        }
+         var found = 0
+         for (owner, rooms) in listed {
+             let keys = Set(rooms.map(\.key))
+@@ -483,18 +496,33 @@ nonisolated enum HostedRoomLog {
+         }
+     }
+ 
+-    /// Who is working right now (`groups.state`): the room's running state and the member on turn.
+-    private func readState(_ key: String) async -> Bool {
+-        guard let room = store.room(key), let ref = room.hosted else { return false }
++    /// Who is working right now (`groups.state`): singleflight per room, skipping redundant `groups.log` when caught up.
++    @discardableResult
++    private func readState(_ key: String) async -> (working: Bool, caughtUp: Bool) {
++        if let existing = stateReads[key] {
++            return await existing.value
++        }
++        let task = Task<(working: Bool, caughtUp: Bool), Never> { [weak self] in
++            guard let self else { return (false, true) }
++            return await self.performReadState(key)
++        }
++        stateReads[key] = task
++        let outcome = await task.value
++        if stateReads[key] == task { stateReads[key] = nil }
++        return outcome
++    }
++
++    private func performReadState(_ key: String) async -> (working: Bool, caughtUp: Bool) {
++        guard let room = store.room(key), let ref = room.hosted else { return (false, true) }
+         let socket = client.approvalSocket
+         guard let result = try? await client.call("groups.state", ["profile": .string(ref.owner), "room_id": .string(ref.roomId)],
+-                                                  timeout: .seconds(15)) else { return room.running }
++                                                  timeout: .seconds(15)) else { return (room.running, false) }
+         let driver = result["driver_status"]
+         let activity = driver?["member_activity"]?.array ?? []
+         let working = driver?["working"]?.bool == true || !activity.isEmpty
+         let busy = activity.first { ["running", "queued", "waiting"].contains($0["status"]?.string ?? "running") } ?? activity.first
+         let member = busy?["member_id"]?.string.flatMap { id in room.members.first { HostedRoomLog.memberId($0) == id } }
+-        guard socket?.epoch == client.approvalSocket?.epoch else { return room.running }
++        guard socket?.epoch == client.approvalSocket?.epoch else { return (room.running, false) }
+         var pendingActions = (driver?["pending_actions"]?.array ?? []).compactMap(HostedPendingAction.init(json:))
+         for i in pendingActions.indices {
+             let action = pendingActions[i]
+@@ -532,14 +560,21 @@ nonisolated enum HostedRoomLog {
+                 room.pausedDiscussion = statePause
+             }
+         }
+-        if let latest = result["room"]?["latest_seq"]?.int, latest > (store.room(key)?.hosted?.cursor ?? 0) { await readLog(key) }
++        var caughtUp = false
++        if let latest = result["room"]?["latest_seq"]?.int {
++            let cursor = store.room(key)?.hosted?.cursor ?? 0
++            if latest > cursor {
++                await readLog(key)
++            }
++            caughtUp = (store.room(key)?.hosted?.cursor ?? 0) >= latest
++        }
+         if var fresh = HostedRoomLog.room(result["room"], owner: ref.owner) {
+             fresh.hostedContext = parsedContext
+             store.upsertHosted(fresh)
+         } else if let parsedContext {
+             store.update(key, sync: false) { $0.hostedContext = parsedContext }
+         }
+-        return working
++        return (working, caughtUp)
+     }
+ 
+     /// The room came on screen or left it: an open room is read every `pollEvery` seconds (or backstop when `groups.changed` is active).
+@@ -553,12 +588,14 @@ nonisolated enum HostedRoomLog {
+         watchers[key] = Task { [weak self] in
+             var quiet = 0
+             while let self, !self.closed, !Task.isCancelled {
+-                let working = await self.readState(key)
+-                await self.readLog(key)
+-                quiet = working || self.shown.contains(key) ? 0 : quiet + 1
++                let state = await self.readState(key)
++                if !state.caughtUp {
++                    await self.readLog(key)
++                }
++                quiet = state.working || self.shown.contains(key) ? 0 : quiet + 1
+                 if quiet >= 2 || self.store.room(key) == nil { break }
+                 let supportsPush = self.store.room(key)?.supportsChangeEvents == true
+-                let interval: TimeInterval = supportsPush ? (working ? max(self.pollEvery, 15) : max(self.pollEvery, 60)) : self.pollEvery
++                let interval: TimeInterval = supportsPush ? (state.working ? max(self.pollEvery, 15) : max(self.pollEvery, 60)) : self.pollEvery
+                 await PowerPolls.wait(.seconds(interval), floor: .zero)
+             }
+             self?.watchers[key] = nil
+diff --git a/HermesKit/OpenClaw/OpenClawConnection.swift b/HermesKit/OpenClaw/OpenClawConnection.swift
+index c2796bb..3da1f3b 100644
+--- a/HermesKit/OpenClaw/OpenClawConnection.swift
++++ b/HermesKit/OpenClaw/OpenClawConnection.swift
+@@ -52,6 +52,9 @@ actor OpenClawConnection {
+     private var stopped = false
+     private var terminated = false
+     private var paused = false
++    private var isBackgrounded = false
++    private var powerSaving = false
++    private var cachedSelfDeviceId: String?
+     /// How many of Talk, dictation, a locked memo and Read Aloud hold the socket open (as `LiveGatewayClient` counts
+     /// them): the end of one never drops another's hold.
+     private var backgroundHolds = 0
+@@ -63,6 +66,7 @@ actor OpenClawConnection {
+ 
+     private var pending: [String: Pending] = [:]
+     private var waiters: [Int: Waiter] = [:]
++    private var cancelledWaiters: Set<Int> = []
+     private var nextWaiterId = 0
+ 
+     private var receiveTask: Task<Void, Never>?
+@@ -110,6 +114,7 @@ actor OpenClawConnection {
+ 
+     func becameActive() {
+         guard !stopped else { return }
++        isBackgrounded = false
+         backgroundTask?.cancel(); backgroundTask = nil
+         paused = false
+         if !ready, socket == nil {
+@@ -121,7 +126,28 @@ actor OpenClawConnection {
+     }
+ 
+     func enteredBackground() {
+-        guard !stopped, !holdBackground else { return }
++        guard !stopped else { return }
++        isBackgrounded = true
++        guard !holdBackground else { return }
++        scheduleBackgroundPause()
++    }
++
++    func setHoldBackground(_ hold: Bool) {
++        backgroundHolds = max(0, backgroundHolds + (hold ? 1 : -1))
++        if hold {
++            backgroundTask?.cancel(); backgroundTask = nil
++        } else if !holdBackground, isBackgrounded, !paused, !stopped {
++            scheduleBackgroundPause()
++        }
++    }
++
++    func setPowerSaving(_ saving: Bool) {
++        guard powerSaving != saving else { return }
++        powerSaving = saving
++        if ready { startPings(epoch: socketEpoch) }
++    }
++
++    private func scheduleBackgroundPause() {
+         backgroundTask?.cancel()
+         let grace = timing.backgroundGrace
+         backgroundTask = Task { [weak self] in
+@@ -131,13 +157,6 @@ actor OpenClawConnection {
+         }
+     }
+ 
+-    func setHoldBackground(_ hold: Bool) {
+-        backgroundHolds += hold ? 1 : -1
+-        if hold {
+-            backgroundTask?.cancel(); backgroundTask = nil
+-        }
+-    }
+-
+     private func pauseForBackground() {
+         guard !stopped, !holdBackground else { return }
+         paused = true
+@@ -380,12 +399,8 @@ actor OpenClawConnection {
+             do {
+                 let message = try await task.receive()
+                 guard epoch == socketEpoch, !stopped else { return }
+-                let frame: OpenClawInboundFrame
+-                switch message {
+-                case .string(let text): frame = OpenClawFrame.decode(text)
+-                case .data(let data): frame = OpenClawFrame.decode(data)
+-                @unknown default: frame = .unknown
+-                }
++                let frame = await OpenClawPerfHelpers.decodeWebSocketMessage(message)
++                guard epoch == socketEpoch, !stopped else { return }
+                 handleFrame(frame, task: task, epoch: epoch)
+             } catch {
+                 guard epoch == socketEpoch else { return }
+@@ -420,18 +435,24 @@ actor OpenClawConnection {
+                 // to Keychain inside the actor BEFORE resuming the caller so any reconnect uses the new token.
+                 // Never adopt a rotated token unless both the request target and (if present) response deviceId
+                 // match this client's own Ed25519 deviceId.
+-                let selfDeviceId = (try? OpenClawDeviceIdentity(privateKeyData: credentials.devicePrivateKey))?.deviceId
+-                if let rotated = Self.shouldAdoptRotatedOperatorToken(
+-                    method: entry.method,
+-                    targetDeviceId: entry.targetDeviceId,
+-                    selfDeviceId: selfDeviceId,
+-                    resultPayload: resultPayload
+-                ) {
+-                    credentials.deviceToken = rotated
+-                    credentials.token = nil
+-                    credentials.password = nil
+-                    credentials.bootstrapToken = nil
+-                    callbacks.onDeviceToken(rotated)
++                if entry.method == "device.token.rotate" {
++                    let selfDeviceId = cachedSelfDeviceId ?? {
++                        let derived = (try? OpenClawDeviceIdentity(privateKeyData: credentials.devicePrivateKey))?.deviceId
++                        cachedSelfDeviceId = derived
++                        return derived
++                    }()
++                    if let rotated = Self.shouldAdoptRotatedOperatorToken(
++                        method: entry.method,
++                        targetDeviceId: entry.targetDeviceId,
++                        selfDeviceId: selfDeviceId,
++                        resultPayload: resultPayload
++                    ) {
++                        credentials.deviceToken = rotated
++                        credentials.token = nil
++                        credentials.password = nil
++                        credentials.bootstrapToken = nil
++                        callbacks.onDeviceToken(rotated)
++                    }
+                 }
+                 entry.continuation.resume(returning: resultPayload)
+             } else {
+@@ -596,10 +617,16 @@ actor OpenClawConnection {
+ 
+     private func startPings(epoch: Int) {
+         pingTask?.cancel()
+-        let interval = timing.pingInterval
++        let base = timing.pingInterval
++        let interval = powerSaving ? PowerPolls.period(base, floor: .zero, cap: .seconds(90), saving: true) : base
++        let tolerance = PowerPolls.tolerance(for: interval)
+         pingTask = Task { [weak self] in
+             while !Task.isCancelled {
+-                try? await Task.sleep(for: interval)
++                if tolerance > .zero {
++                    try? await Task.sleep(for: interval, tolerance: tolerance)
++                } else {
++                    try? await Task.sleep(for: interval)
++                }
+                 guard !Task.isCancelled else { return }
+                 await self?.sendPing(epoch: epoch)
+             }
+@@ -671,18 +698,35 @@ actor OpenClawConnection {
+ 
+     private func waitForReady(timeout: Duration) async -> Bool {
+         if ready { return true }
+-        if stopped || paused { return false }
++        if stopped || paused || Task.isCancelled { return false }
+         nextWaiterId += 1
+         let wid = nextWaiterId
+-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+-            let timer = Task { [weak self] in
+-                try? await Task.sleep(for: timeout)
+-                guard !Task.isCancelled else { return }
+-                await self?.finishWaiter(wid)
++        await withTaskCancellationHandler {
++            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
++                if ready || stopped || paused || Task.isCancelled || cancelledWaiters.remove(wid) != nil {
++                    continuation.resume()
++                    return
++                }
++                let timer = Task { [weak self] in
++                    try? await Task.sleep(for: timeout)
++                    guard !Task.isCancelled else { return }
++                    await self?.finishWaiter(wid)
++                }
++                waiters[wid] = Waiter(continuation: continuation, timer: timer)
+             }
+-            waiters[wid] = Waiter(continuation: continuation, timer: timer)
++        } onCancel: {
++            Task { await self.cancelWaiter(wid) }
++        }
++        return ready && !Task.isCancelled
++    }
++
++    private func cancelWaiter(_ id: Int) {
++        if let waiter = waiters.removeValue(forKey: id) {
++            waiter.timer?.cancel()
++            waiter.continuation.resume()
++        } else {
++            cancelledWaiters.insert(id)
+         }
+-        return ready
+     }
+ 
+     private func finishWaiter(_ id: Int) {
+@@ -694,6 +738,7 @@ actor OpenClawConnection {
+     private func wakeWaiters() {
+         let all = waiters
+         waiters.removeAll()
++        cancelledWaiters.removeAll()
+         for (_, w) in all {
+             w.timer?.cancel()
+             w.continuation.resume()
+diff --git a/HermesKit/OpenClaw/OpenClawGatewayClient.swift b/HermesKit/OpenClaw/OpenClawGatewayClient.swift
+index 1826cef..ceef5b5 100644
+--- a/HermesKit/OpenClaw/OpenClawGatewayClient.swift
++++ b/HermesKit/OpenClaw/OpenClawGatewayClient.swift
+@@ -38,8 +38,8 @@ nonisolated final class OpenClawGatewayClient: OpenClawNativeRPC, ServerRequestA
+         var sessionsListTier: [Bool: Int] = [:]
+         var lists: [Bool: (id: UUID, task: Task<JSONValue, Error>)] = [:]
+         var listGeneration = 0
+-        var versions: [String: OpenClawSessionVersion] = [:]
+-        var seqBySession: [String: Int] = [:]
++        var versions = BoundedLRUMap<String, OpenClawSessionVersion>(limit: 256)
++        var seqBySession = BoundedLRUMap<String, Int>(limit: 256)
+         var chat = OpenClawChatRuns()
+         /// requestId -> pending OpenClaw approval (exec / plugin / system-agent)
+         var pendingApprovals: [String: PendingApproval] = [:]
+@@ -52,9 +52,14 @@ nonisolated final class OpenClawGatewayClient: OpenClawNativeRPC, ServerRequestA
+         /// Bounded ring buffer of recent raw OpenClaw WS events for the Debug console.
+         var recentEvents: [JSONValue] = []
+         /// agentId -> last read `SOUL.md` optimistic concurrency version (for `PUT /api/profiles/{name}/soul`).
+-        var soulFileVersions: [String: (hash: String?, missing: Bool)] = [:]
++        var soulFileVersions = BoundedLRUMap<String, SoulFileVersion>(limit: 256)
+         /// agentId -> workspace absolute path cached from `agents.list`.
+-        var workspaceByAgent: [String: String] = [:]
++        var workspaceByAgent = BoundedLRUMap<String, String>(limit: 256)
++    }
++
++    private struct SoulFileVersion: Sendable {
++        var hash: String?
++        var missing: Bool
+     }
+ 
+     private struct PendingApproval {
+@@ -241,6 +246,11 @@ nonisolated final class OpenClawGatewayClient: OpenClawNativeRPC, ServerRequestA
+         Task { await connection.reconnectNow() }
+     }
+ 
++    func setPowerSaving(_ saving: Bool) {
++        guard !closed.value else { return }
++        Task { await connection.setPowerSaving(saving) }
++    }
++
+     func appDidBecomeActive() {
+         guard !closed.value else { return }
+         Task { await connection.becameActive() }
+@@ -307,7 +317,7 @@ nonisolated final class OpenClawGatewayClient: OpenClawNativeRPC, ServerRequestA
+             }
+             // The displayed row takes precedence over a background list refresh.
+             if fields["expectedSessionId"] == nil && fields["expectedLifecycleRevision"] == nil && fields["expectedMarkedUnreadAt"] == nil {
+-                let version = bridge.withLock { $0.versions[key] } ?? OpenClawSessionVersion(.null)
++                let version = bridge.withLock { $0.versions.get(key) } ?? OpenClawSessionVersion(.null)
+                 fields = version.applying(to: fields)
+             }
+             let response = try await connection.request(method, params: .object(fields), timeout: timeout, requestId: requestId)
+@@ -428,7 +438,7 @@ nonisolated final class OpenClawGatewayClient: OpenClawNativeRPC, ServerRequestA
+                 let file = res["file"] ?? res
+                 let missing = file["missing"]?.bool ?? false
+                 let hash = RosterText.trimmed(file["hash"])
+-                bridge.withLock { $0.soulFileVersions[agentId] = (hash: hash, missing: missing) }
++                bridge.withLock { $0.soulFileVersions.set(agentId, SoulFileVersion(hash: hash, missing: missing)) }
+                 return try JSONValue.object([
+                     "content": .string(file["content"]?.string ?? ""),
+                     "exists": .bool(!missing),
+@@ -437,14 +447,14 @@ nonisolated final class OpenClawGatewayClient: OpenClawNativeRPC, ServerRequestA
+             if verb == "PUT" {
+                 let bodyJSON = body.flatMap { try? JSONValue.parseFast($0) }
+                 let content = bodyJSON?["content"]?.string ?? ""
+-                var version = bridge.withLock { $0.soulFileVersions[agentId] }
++                var version = bridge.withLock { $0.soulFileVersions.get(agentId) }
+                 if version == nil {
+                     if let current = try? await connection.request("agents.files.get", params: .object([
+                         "agentId": .string(agentId),
+                         "name": .string("SOUL.md"),
+                     ]), timeout: .seconds(15)) {
+                         let f = current["file"] ?? current
+-                        version = (hash: RosterText.trimmed(f["hash"]), missing: f["missing"]?.bool ?? false)
++                        version = SoulFileVersion(hash: RosterText.trimmed(f["hash"]), missing: f["missing"]?.bool ?? false)
+                     }
+                 }
+                 var setParams: [String: JSONValue] = [
+@@ -463,7 +473,7 @@ nonisolated final class OpenClawGatewayClient: OpenClawNativeRPC, ServerRequestA
+                 let saved = try await connection.request("agents.files.set", params: .object(setParams), timeout: dur)
+                 let savedFile = saved["file"] ?? saved
+                 if let newHash = RosterText.trimmed(savedFile["hash"]) {
+-                    bridge.withLock { $0.soulFileVersions[agentId] = (hash: newHash, missing: false) }
++                    bridge.withLock { $0.soulFileVersions.set(agentId, SoulFileVersion(hash: newHash, missing: false)) }
+                 }
+                 return Data("{\"ok\":true}".utf8)
+             }
+@@ -583,12 +593,12 @@ nonisolated final class OpenClawGatewayClient: OpenClawNativeRPC, ServerRequestA
+                 if let id = history["sessionId"]?.nonEmptyString { info["sessionId"] = .string(id) }
+                 if let id = info["sessionId"]?.nonEmptyString {
+                     bridge.withLock { state in
+-                        let previous = state.versions[sessionKey]
++                        let previous = state.versions.get(sessionKey)
+                         if previous?.sessionId == id {
+                             if info["lifecycleRevision"] == nil { info["lifecycleRevision"] = previous?.lifecycleRevision }
+                             if info["markedUnreadAt"] == nil { info["markedUnreadAt"] = previous?.markedUnreadAt }
+                         }
+-                        state.versions[sessionKey] = OpenClawSessionVersion(.object(info))
++                        state.versions.set(sessionKey, OpenClawSessionVersion(.object(info)))
+                     }
+                 }
+             }
+@@ -895,20 +905,26 @@ nonisolated final class OpenClawGatewayClient: OpenClawNativeRPC, ServerRequestA
+                 sessionsParams["agentScope"] = .string("all")
+             }
+ 
++            async let sessionsOutcome: Result<JSONValue, Error> = {
++                do { return .success(try await connection.request("sessions.usage", params: .object(sessionsParams), timeout: dur)) }
++                catch { return .failure(error) }
++            }()
++            async let costOutcome: Result<JSONValue, Error> = {
++                do { return .success(try await connection.request("usage.cost", params: .object(costParams), timeout: dur)) }
++                catch { return .failure(error) }
++            }()
++            let (sessionsRes, costRes) = await (sessionsOutcome, costOutcome)
+             var cost: JSONValue?
+             var costError: Error?
+             var sessions: JSONValue?
+             var sessionsError: Error?
+-
+-            do {
+-                sessions = try await connection.request("sessions.usage", params: .object(sessionsParams), timeout: dur)
+-            } catch {
+-                sessionsError = error
++            switch sessionsRes {
++            case .success(let value): sessions = value
++            case .failure(let error): sessionsError = error
+             }
+-            do {
+-                cost = try await connection.request("usage.cost", params: .object(costParams), timeout: dur)
+-            } catch {
+-                costError = error
++            switch costRes {
++            case .success(let value): cost = value
++            case .failure(let error): costError = error
+             }
+ 
+             // Never silently return zeroed stats when the gateway failed or refused both RPCs.
+@@ -932,11 +948,11 @@ nonisolated final class OpenClawGatewayClient: OpenClawNativeRPC, ServerRequestA
+         // Note: OpenClaw `agents.workspace.*` is intentionally read-only; `/api/fs/write-text` falls through to 404.
+         if verb == "GET", path == "/api/fs/default-cwd" {
+             let agentId = try await resolveAgentId(from: query, timeout: dur)
+-            var cwd = bridge.withLock { $0.workspaceByAgent[agentId] }
++            var cwd = bridge.withLock { $0.workspaceByAgent.get(agentId) }
+             if cwd == nil {
+                 if let agents = try? await connection.request("agents.list", params: .object([:]), timeout: .seconds(8)) {
+                     recordAgentsMetadata(from: agents)
+-                    cwd = bridge.withLock { $0.workspaceByAgent[agentId] }
++                    cwd = bridge.withLock { $0.workspaceByAgent.get(agentId) }
+                 }
+             }
+             return try JSONValue.object(["cwd": .string(cwd ?? "")]).encoded()
+@@ -1136,7 +1152,7 @@ nonisolated final class OpenClawGatewayClient: OpenClawNativeRPC, ServerRequestA
+                     let res = try await connection.request("sessions.create", params: .object(createParams), timeout: timeout)
+                     if let returnedKey = RosterText.trimmed(res["key"] ?? res["sessionKey"]), !returnedKey.isEmpty {
+                         key = returnedKey
+-                        bridge.withLock { $0.versions[returnedKey] = OpenClawSessionVersion(res) }
++                        bridge.withLock { $0.versions.set(returnedKey, OpenClawSessionVersion(res)) }
+                     }
+                     eventHub.yield(GatewayEvent(type: "sessions.changed", sessionId: "", seq: nil, payload: .object([:])))
+                 } catch let err where OpenClawErrors.isUnknownMethod(err) {
+@@ -1162,7 +1178,7 @@ nonisolated final class OpenClawGatewayClient: OpenClawNativeRPC, ServerRequestA
+                 throw RPCError(code: -32602, message: "missing session_id", data: nil)
+             }
+             let (active, seq, defId) = bridge.withLock {
+-                ($0.chat.active[sessionKey], $0.seqBySession[sessionKey] ?? 0, $0.defaultAgentId)
++                ($0.chat.active[sessionKey], $0.seqBySession.peek(sessionKey) ?? 0, $0.defaultAgentId)
+             }
+             // A turn may have ended while the socket was offline. Check the gateway
+             // before reserving Stop for it or trimming its final answer out of history.
+@@ -1172,7 +1188,7 @@ nonisolated final class OpenClawGatewayClient: OpenClawNativeRPC, ServerRequestA
+                 if sessionKey == "global", let profile = params["profile"]?.nonEmptyString { query["agentId"] = .string(profile) }
+                 let history = try? await connection.request("chat.history", params: .object(query), timeout: min(timeout, .seconds(5)))
+                 state = bridge.withLock { bridge in
+-                    guard bridge.chat.active[sessionKey] == active, (bridge.seqBySession[sessionKey] ?? 0) == seq else {
++                    guard bridge.chat.active[sessionKey] == active, (bridge.seqBySession.peek(sessionKey) ?? 0) == seq else {
+                         return ["running": .bool(bridge.chat.active[sessionKey] != nil)]
+                     }
+                     return bridge.chat.restore(history.flatMap(OpenClawTranslation.activeRun), session: sessionKey)
+@@ -1358,7 +1374,7 @@ nonisolated final class OpenClawGatewayClient: OpenClawNativeRPC, ServerRequestA
+             guard let sessionKey = params["session_id"]?.string, !sessionKey.isEmpty else {
+                 throw RPCError(code: -32602, message: "missing session_id", data: nil)
+             }
+-            let (runId, seq) = bridge.withLock { ($0.chat.active[sessionKey], $0.seqBySession[sessionKey] ?? 0) }
++            let (runId, seq) = bridge.withLock { ($0.chat.active[sessionKey], $0.seqBySession.peek(sessionKey) ?? 0) }
+             var abortParams: [String: JSONValue] = ["sessionKey": .string(sessionKey)]
+             if let runId { abortParams["runId"] = .string(runId) }
+             if sessionKey == "global", let profile = params["profile"]?.nonEmptyString { abortParams["agentId"] = .string(profile) }
+@@ -1369,7 +1385,7 @@ nonisolated final class OpenClawGatewayClient: OpenClawNativeRPC, ServerRequestA
+                 if sessionKey == "global", let profile = params["profile"]?.nonEmptyString { query["agentId"] = .string(profile) }
+                 if let history = try? await connection.request("chat.history", params: .object(query), timeout: min(timeout, .seconds(5))) {
+                     let state = bridge.withLock { bridge -> JSONValue? in
+-                        guard bridge.chat.active[sessionKey] == runId, (bridge.seqBySession[sessionKey] ?? 0) == seq else {
++                        guard bridge.chat.active[sessionKey] == runId, (bridge.seqBySession.peek(sessionKey) ?? 0) == seq else {
+                             return nil
+                         }
+                         let activeRun = OpenClawTranslation.activeRun(history)
+@@ -1701,7 +1717,7 @@ nonisolated final class OpenClawGatewayClient: OpenClawNativeRPC, ServerRequestA
+             }
+             if let m = agents["mainKey"]?.string, !m.isEmpty { $0.mainKey = m }
+             if !visibleAgents.isEmpty { $0.knownAgentIds = visibleAgents }
+-            for (k, v) in workspaces { $0.workspaceByAgent[k] = v }
++            for (k, v) in workspaces { $0.workspaceByAgent.set(k, v) }
+         }
+     }
+ 
+@@ -1824,7 +1840,7 @@ nonisolated final class OpenClawGatewayClient: OpenClawNativeRPC, ServerRequestA
+                     state.sessionsListTier[archivedOnly] = tier
+                     for row in res["sessions"]?.array ?? [] {
+                         if let key = row["key"]?.nonEmptyString ?? row["sessionKey"]?.nonEmptyString {
+-                            state.versions[key] = OpenClawSessionVersion(row)
++                            state.versions.set(key, OpenClawSessionVersion(row))
+                         }
+                     }
+                     return true
+@@ -1856,8 +1872,8 @@ nonisolated final class OpenClawGatewayClient: OpenClawNativeRPC, ServerRequestA
+ 
+     private func nextSeq(for sessionKey: String) -> Int {
+         bridge.withLock { state in
+-            let next = (state.seqBySession[sessionKey] ?? 0) + 1
+-            state.seqBySession[sessionKey] = next
++            let next = (state.seqBySession.get(sessionKey) ?? 0) + 1
++            state.seqBySession.set(sessionKey, next)
+             return next
+         }
+     }
+@@ -1921,8 +1937,8 @@ nonisolated final class OpenClawGatewayClient: OpenClawNativeRPC, ServerRequestA
+             return
+         }
+ 
+-        // A6: Redact sensitive keys BEFORE storing in the Debug ring or broadcasting to subscribers.
+-        let safePayload = OpenClawSafetyPolicy.redact(payload)
++        // A6: Fast-path streaming text deltas past deep-tree redaction when no sensitive keys/query tokens exist.
++        let safePayload = OpenClawPerfHelpers.redactFast(payload)
+         let now = Date()
+         let debugEntry: JSONValue = .object([
+             "ts": .number(now.timeIntervalSince1970 * 1000),
+diff --git a/HermesKit/OpenClaw/OpenClawNativeRPC.swift b/HermesKit/OpenClaw/OpenClawNativeRPC.swift
+index f02be7f..f59db1c 100644
+--- a/HermesKit/OpenClaw/OpenClawNativeRPC.swift
++++ b/HermesKit/OpenClaw/OpenClawNativeRPC.swift
+@@ -78,6 +78,11 @@ nonisolated enum OpenClawSafetyPolicy {
+ 
+     /// Recursively redacts sensitive keys from `value` so credentials never leak into Debug logs or event streams.
+     static func redact(_ value: JSONValue) -> JSONValue {
++        guard OpenClawPerfHelpers.needsRedaction(value) else { return value }
++        return redactTree(value)
++    }
++
++    private static func redactTree(_ value: JSONValue) -> JSONValue {
+         switch value {
+         case .object(let dict):
+             var out: [String: JSONValue] = [:]
+@@ -86,12 +91,12 @@ nonisolated enum OpenClawSafetyPolicy {
+                 if isSensitiveKey(key) {
+                     out[key] = .string("[REDACTED]")
+                 } else {
+-                    out[key] = redact(child)
++                    out[key] = redactTree(child)
+                 }
+             }
+             return .object(out)
+         case .array(let arr):
+-            return .array(arr.map(redact))
++            return .array(arr.map(redactTree))
+         case .string(let text):
+             return .string(redactSensitiveQueryTokens(in: text))
+         default:
+@@ -228,13 +233,16 @@ nonisolated extension GatewayClient {
+     }
+ 
+     /// Jobs and Agent Files use the same paginated inventory. Older gateways return a bare list.
+-    func openClawCronJobs(timeout: Duration, through jobID: String? = nil) async throws -> [JSONValue] {
++    func openClawCronJobs(timeout: Duration, through jobID: String? = nil,
++                          includeDisabled: Bool = true, limit: Int = 200, maxPages: Int = 10) async throws -> [JSONValue] {
+         var result: [JSONValue] = []
+         var seen = Set<String>()
+         var offset = 0
+-        while true {
++        let pageCap = max(1, maxPages)
++        let pageLimit = max(1, limit)
++        for pageIndex in 0..<pageCap {
+             try Task.checkCancellation()
+-            var params: [String: JSONValue] = ["includeDisabled": true, "limit": 200]
++            var params: [String: JSONValue] = ["includeDisabled": .bool(includeDisabled), "limit": .number(Double(pageLimit))]
+             if offset > 0 { params["offset"] = .number(Double(offset)) }
+             let page = try await openClawNativeRequest("cron.list", params: .object(params), timeout: timeout)
+             guard let jobs = page["jobs"]?.array ?? page.array else {
+@@ -249,12 +257,13 @@ nonisolated extension GatewayClient {
+             }
+             let next = page["nextOffset"]?.int ?? (offset + jobs.count)
+             let more = page["hasMore"]?.bool ?? page["total"]?.int.map { next < $0 } ?? (page["nextOffset"]?.int != nil)
+-            guard more else { return result }
++            guard more, pageIndex + 1 < pageCap else { return result }
+             guard next > offset, result.count > previousCount else {
+                 throw MenusError("The gateway couldn’t load the next page of jobs. Try refreshing.")
+             }
+             offset = next
+         }
++        return result
+     }
+ 
+     /// Current OpenClaw handshake metadata when connected via `OpenClawNativeRPC`.
+diff --git a/HermesKit/OpenClaw/OpenClawWorkspaceStore.swift b/HermesKit/OpenClaw/OpenClawWorkspaceStore.swift
+index 373ce42..acd56b0 100644
+--- a/HermesKit/OpenClaw/OpenClawWorkspaceStore.swift
++++ b/HermesKit/OpenClaw/OpenClawWorkspaceStore.swift
+@@ -12,6 +12,34 @@ final class OpenClawWorkspaceStore {
+     @ObservationIgnored private let defaults: UserDefaults
+     @ObservationIgnored private var eventTask: Task<Void, Never>?
+     @ObservationIgnored private var debounceTask: Task<Void, Never>?
++    @ObservationIgnored private var refreshTask: Task<Void, Never>?
++    @ObservationIgnored private var pendingRefresh = false
++    @ObservationIgnored private var pendingRefreshSilent = true
++    @ObservationIgnored private var dirtyWhileHidden = false
++    @ObservationIgnored private(set) var appActive = true
++    @ObservationIgnored private(set) var visible = true
++
++    private struct ProjectionCacheKey: Equatable {
++        var dataRevision: UInt64
++        var activeAgentId: String
++        var isTeamMode: Bool
++        var statusFilter: OpenClawSessionStatusFilter
++        var groupBy: OpenClawSessionGroupBy
++        var sortBy: OpenClawSessionSortBy
++        var hideEmptyGroups: OpenClawHideEmptyGroups
++        var showCronSessions: Bool
++        var searchQuery: String
++        var selectedSessionKey: String?
++        var draftSessionKeys: Set<String>
++        var collapsedSectionIDs: Set<String>
++        var snoozeBucket: Int64
++    }
++
++    @ObservationIgnored private var dataRevision: UInt64 = 0
++    @ObservationIgnored private var cachedPinnedKey: ProjectionCacheKey?
++    @ObservationIgnored private var cachedPinned: [OpenClawSessionRow] = []
++    @ObservationIgnored private var cachedSectionsKey: ProjectionCacheKey?
++    @ObservationIgnored private var cachedSections: [OpenClawSidebarSection] = []
+ 
+     // MARK: Loaded Gateway State
+ 
+@@ -104,13 +132,18 @@ final class OpenClawWorkspaceStore {
+         guard eventTask == nil else { return }
+         eventTask = Task { [weak self] in
+             guard let self else { return }
+-            await self.refresh()
++            if self.appActive && self.visible {
++                await self.refresh()
++            } else {
++                self.dirtyWhileHidden = true
++            }
+             let watched: Set<String> = [
+                 "sessions.changed", "agents.changed", "chat", "agent",
+                 "exec.approval.requested", "exec.approval.resolved",
+             ]
+-            for await _ in self.client.events(matching: watched) {
++            for await event in self.client.events(matching: watched) {
+                 if Task.isCancelled { break }
++                if OpenClawPerfHelpers.isStreamingDeltaEvent(event) { continue }
+                 self.scheduleDebouncedRefresh()
+             }
+         }
+@@ -121,14 +154,56 @@ final class OpenClawWorkspaceStore {
+         eventTask = nil
+         debounceTask?.cancel()
+         debounceTask = nil
++        refreshTask?.cancel()
++        refreshTask = nil
++        pendingRefresh = false
++        dirtyWhileHidden = false
++    }
++
++    func setAppActive(_ active: Bool) {
++        guard appActive != active else { return }
++        appActive = active
++        if active && visible {
++            if dirtyWhileHidden {
++                dirtyWhileHidden = false
++                scheduleDebouncedRefresh(immediate: true)
++            }
++        } else {
++            debounceTask?.cancel()
++            debounceTask = nil
++        }
+     }
+ 
+-    private func scheduleDebouncedRefresh() {
++    func setVisible(_ visible: Bool) {
++        guard self.visible != visible else { return }
++        self.visible = visible
++        if appActive && visible {
++            if dirtyWhileHidden {
++                dirtyWhileHidden = false
++                scheduleDebouncedRefresh(immediate: true)
++            }
++        } else {
++            debounceTask?.cancel()
++            debounceTask = nil
++        }
++    }
++
++    private func scheduleDebouncedRefresh(immediate: Bool = false) {
++        guard appActive, visible else {
++            dirtyWhileHidden = true
++            return
++        }
+         guard debounceTask == nil else { return }
+         debounceTask = Task { [weak self] in
+-            try? await Task.sleep(for: .milliseconds(900))
++            if !immediate {
++                try? await Task.sleep(for: .milliseconds(900))
++            }
+             guard let self, !Task.isCancelled else { return }
+             self.debounceTask = nil
++            guard self.appActive, self.visible else {
++                self.dirtyWhileHidden = true
++                return
++            }
+             await self.refresh(silent: true)
+         }
+     }
+@@ -136,6 +211,33 @@ final class OpenClawWorkspaceStore {
+     // MARK: Refresh
+ 
+     func refresh(silent: Bool = false) async {
++        if let running = refreshTask {
++            pendingRefresh = true
++            if !silent { pendingRefreshSilent = false }
++            await running.value
++            return
++        }
++        let task = Task { [weak self] in
++            guard let self else { return }
++            var currentSilent = silent
++            while !Task.isCancelled {
++                await self.performRefresh(silent: currentSilent)
++                guard !Task.isCancelled, self.pendingRefresh else { break }
++                self.pendingRefresh = false
++                currentSilent = self.pendingRefreshSilent
++                self.pendingRefreshSilent = true
++                guard self.appActive, self.visible else {
++                    self.dirtyWhileHidden = true
++                    break
++                }
++            }
++            self.refreshTask = nil
++        }
++        refreshTask = task
++        await task.value
++    }
++
++    private func performRefresh(silent: Bool) async {
+         if !silent { loading = true }
+         defer { loading = false }
+ 
+@@ -152,25 +254,24 @@ final class OpenClawWorkspaceStore {
+             let agentsPayload = try await agentsTask
+             let sessionsPayload = try await sessionsTask
+             let groupsPayload = await groupsTask
++            guard !Task.isCancelled else { return }
+ 
+-            let defaultId = RosterText.trimmed(agentsPayload["defaultId"]) ?? "main"
+-            let mainSuffix = RosterText.trimmed(agentsPayload["mainKey"]) ?? "main"
+-            let parsedSessions = OpenClawWorkspaceParser.parseSessions(
+-                from: sessionsPayload,
+-                defaultAgentId: defaultId,
+-                mainKey: mainSuffix
++            let decoded = await OpenClawPerfHelpers.decodeWorkspace(
++                agentsPayload: agentsPayload,
++                sessionsPayload: sessionsPayload,
++                groupsPayload: groupsPayload
+             )
+-            let parsedAgents = OpenClawWorkspaceParser.parseAgents(from: agentsPayload, sessions: parsedSessions)
+-            let tree = OpenClawWorkspaceParser.buildTree(rows: parsedSessions)
+-
+-            self.defaultAgentId = parsedAgents.defaultAgentId
+-            self.mainKey = parsedAgents.mainKey
+-            self.agents = parsedAgents.agents
+-            self.allSessions = tree.roots
+-            self.childrenByParent = tree.childrenByParent
+-            if let groupsPayload {
+-                self.customGroups = OpenClawWorkspaceParser.parseCustomGroups(from: groupsPayload)
++            guard !Task.isCancelled else { return }
++
++            self.defaultAgentId = decoded.defaultAgentId
++            self.mainKey = decoded.mainKey
++            self.agents = decoded.agents
++            self.allSessions = decoded.roots
++            self.childrenByParent = decoded.childrenByParent
++            if let groups = decoded.customGroups {
++                self.customGroups = groups
+             }
++            self.dataRevision &+= 1
+             if !agents.contains(where: { $0.id == activeAgentId }) {
+                 activeAgentId = defaultAgentId
+             }
+@@ -181,6 +282,12 @@ final class OpenClawWorkspaceStore {
+         }
+     }
+ 
++    isolated deinit {
++        eventTask?.cancel()
++        debounceTask?.cancel()
++        refreshTask?.cancel()
++    }
++
+     // MARK: Derived Projections
+ 
+     var activeAgent: OpenClawAgentSummary? {
+@@ -262,22 +369,52 @@ final class OpenClawWorkspaceStore {
+             .map(applyingDraftFlag)
+     }
+ 
++    private func currentProjectionKey(now: Double) -> ProjectionCacheKey {
++        // Touch tracked observable inputs so SwiftUI views observing pinnedSessions/visibleSections stay subscribed.
++        _ = allSessions.count
++        _ = agents.count
++        _ = customGroups.count
++        let snoozeMatters = (statusFilter == .active || statusFilter == .snoozed)
++            && allSessions.contains { ($0.snoozedUntil ?? 0) > 0 }
++        return ProjectionCacheKey(
++            dataRevision: dataRevision,
++            activeAgentId: activeAgentId,
++            isTeamMode: isTeamMode,
++            statusFilter: statusFilter,
++            groupBy: groupBy,
++            sortBy: sortBy,
++            hideEmptyGroups: hideEmptyGroups,
++            showCronSessions: showCronSessions,
++            searchQuery: searchQuery,
++            selectedSessionKey: selectedSessionKey,
++            draftSessionKeys: draftSessionKeys,
++            collapsedSectionIDs: collapsedSectionIDs,
++            snoozeBucket: snoozeMatters ? Int64(now / 15) : 0
++        )
++    }
++
+     /// Pinned root sessions (Home never duplicates here; stays in Pages).
+     var pinnedSessions: [OpenClawSessionRow] {
+         let now = Date().timeIntervalSince1970
++        let key = currentProjectionKey(now: now)
++        if cachedPinnedKey == key { return cachedPinned }
+         let scoped = filteredRootSessions(now: now, includeMain: false)
+-        return scoped.filter { $0.isPinned }
++        let result = scoped.filter { $0.isPinned }
++        cachedPinnedKey = key
++        cachedPinned = result
++        return result
+     }
+ 
+     /// Sections for the sidebar Sessions area (Chip Mode or Team Mode).
+     var visibleSections: [OpenClawSidebarSection] {
+         let now = Date().timeIntervalSince1970
++        let key = currentProjectionKey(now: now)
++        if cachedSectionsKey == key { return cachedSections }
+         let unpinned = filteredRootSessions(now: now, includeMain: false).filter { !$0.isPinned }
+-
+-        if isTeamMode {
+-            return buildTeamModeSections(from: unpinned)
+-        }
+-        return buildChipModeSections(from: unpinned)
++        let result = isTeamMode ? buildTeamModeSections(from: unpinned) : buildChipModeSections(from: unpinned)
++        cachedSectionsKey = key
++        cachedSections = result
++        return result
+     }
+ 
+     var totalUnreadCount: Int {
+diff --git a/HermesKit/Store/BotPhotoStore.swift b/HermesKit/Store/BotPhotoStore.swift
+index 2021c49..cfb6ef5 100644
+--- a/HermesKit/Store/BotPhotoStore.swift
++++ b/HermesKit/Store/BotPhotoStore.swift
+@@ -61,6 +61,13 @@ nonisolated struct BotPhotoIndexFile: Codable, Sendable {
+     var assets: Bool?
+ }
+ 
++/// Off-main preloaded snapshot of `index.json` plus verified photo filenames on disk.
++nonisolated struct BotPhotoPreload: Sendable {
++    let folder: URL
++    let index: BotPhotoIndexFile?
++    let existingPhotos: Set<String>
++}
++
+ /// One serial background queue for the picture files, so a write, a removal and a read of one file never cross.
+ nonisolated final class BotPhotoDisk: @unchecked Sendable {
+     static let shared = BotPhotoDisk()
+@@ -112,6 +119,39 @@ nonisolated final class BotPhotoDisk: @unchecked Sendable {
+         }
+     }
+ 
++    func existingProfiles(_ profiles: [String], in folder: URL) async -> Set<String> {
++        await withCheckedContinuation { continuation in
++            queue.async {
++                let fm = FileManager.default
++                var present = Set<String>()
++                for name in profiles {
++                    if fm.fileExists(atPath: BotPhotoStore.fileURL(folder, name).path) {
++                        present.insert(name)
++                    }
++                }
++                continuation.resume(returning: present)
++            }
++        }
++    }
++
++    func loadPreload(folder: URL, indexURL: URL) async -> BotPhotoPreload {
++        await withCheckedContinuation { continuation in
++            queue.async {
++                let file = RosterDisk.read(BotPhotoIndexFile.self, from: indexURL)
++                var present = Set<String>()
++                if let file {
++                    let fm = FileManager.default
++                    for (name, entry) in file.entries where entry.verdict == .photo {
++                        if fm.fileExists(atPath: BotPhotoStore.fileURL(folder, name).path) {
++                            present.insert(name)
++                        }
++                    }
++                }
++                continuation.resume(returning: BotPhotoPreload(folder: folder, index: file, existingPhotos: present))
++            }
++        }
++    }
++
+     /// Keeps the `keep` most recently used picture folders besides `current` (the roster cache keeps 3 accounts too).
+     func prune(_ directory: URL, current: URL, keep: Int) {
+         queue.async {
+@@ -195,28 +235,107 @@ final class BotPhotoStore {
+     private var statesTask: Task<Void, Never>?
+     private var pumpTask: Task<Void, Never>?
+     private var napTask: Task<Void, Never>?
++    private var loadTask: Task<Void, Never>?
++    private var verifyTask: Task<Void, Never>?
++    private var deferredRows: (profiles: [RosterProfile], order: [String], issuedAt: Date)?
++    private var mutatedProfiles: Set<String> = []
++    private var supportsAssetsMutated = false
+     /// Fetches sent, for tests and the stress run.
+     private(set) var fetchCount = 0
+ 
+     init(client: any GatewayClient, account: GatewayAccount, cacheDirectory: URL, timing: BotPhotoTiming = .standard,
+-         disk: BotPhotoDisk = .shared) {
++         disk: BotPhotoDisk = .shared, preloaded: BotPhotoPreload? = nil, deferDiskRead: Bool = false) {
+         self.client = client
+         self.account = account
+         self.timing = timing
+         self.disk = disk
+         folder = Self.folder(cacheDirectory, account)
+         indexURL = folder.appendingPathComponent(Self.indexName)
+-        // A missing or damaged index means "no verdicts": every picture is fetched again, nothing crashes.
+-        if let file = RosterDisk.read(BotPhotoIndexFile.self, from: indexURL) {
+-            order = file.order
+-            supportsAssets = file.assets ?? false
+-            entries = file.entries
+-            unverified = Set(file.entries.compactMap { $0.value.verdict == .photo ? $0.key : nil })
++        if let preloaded, preloaded.folder == folder {
++            applyPreloaded(preloaded, notify: false)
++        } else if deferDiskRead {
++            let folder = self.folder
++            let indexURL = self.indexURL
++            loadTask = Task(priority: .utility) { [weak self] in
++                let loaded = await disk.loadPreload(folder: folder, indexURL: indexURL)
++                guard !Task.isCancelled else { return }
++                await MainActor.run { [weak self] in
++                    guard let self, self.loadTask != nil, !Task.isCancelled else { return }
++                    self.loadTask = nil
++                    self.applyPreloaded(loaded, notify: true)
++                    if let deferred = self.deferredRows {
++                        self.deferredRows = nil
++                        self.rowsArrived(deferred.profiles, order: deferred.order, issuedAt: deferred.issuedAt)
++                    }
++                }
++            }
++        } else {
++            // A missing or damaged index means "no verdicts": every picture is fetched again, nothing crashes.
++            if let file = RosterDisk.read(BotPhotoIndexFile.self, from: indexURL) {
++                order = file.order
++                supportsAssets = file.assets ?? false
++                entries = file.entries
++                unverified = Set(file.entries.compactMap { $0.value.verdict == .photo ? $0.key : nil })
++            }
++            rank = Dictionary(order.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
++            if !unverified.isEmpty {
++                let toCheck = Array(unverified)
++                let folder = self.folder
++                verifyTask = Task(priority: .utility) { [weak self] in
++                    let present = await disk.existingProfiles(toCheck, in: folder)
++                    guard !Task.isCancelled else { return }
++                    await MainActor.run { [weak self] in
++                        guard let self, self.verifyTask != nil, !Task.isCancelled else { return }
++                        self.verifyTask = nil
++                        for name in toCheck where self.unverified.remove(name) != nil {
++                            if !present.contains(name) {
++                                self.discardUnreadable(name)
++                            }
++                        }
++                    }
++                }
++            }
+         }
+-        rank = Dictionary(order.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
+         disk.prune(cacheDirectory, current: folder, keep: 3)
+     }
+ 
++    @concurrent
++    nonisolated static func preload(cacheDirectory: URL, account: GatewayAccount, disk: BotPhotoDisk = .shared) async -> BotPhotoPreload {
++        let folder = Self.folder(cacheDirectory, account)
++        let indexURL = folder.appendingPathComponent(Self.indexName)
++        return await disk.loadPreload(folder: folder, indexURL: indexURL)
++    }
++
++    private func applyPreloaded(_ preloaded: BotPhotoPreload, notify: Bool) {
++        guard let file = preloaded.index else { return }
++        var supportChanged = false
++        if !supportsAssetsMutated {
++            let nextSupport = file.assets ?? false
++            supportChanged = nextSupport != supportsAssets
++            supportsAssets = nextSupport
++        }
++        if order.isEmpty, !file.order.isEmpty {
++            order = file.order
++            rank = Dictionary(order.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
++        }
++        var changedProfiles: [String] = []
++        var prunedMissing = false
++        for (name, entry) in file.entries where !mutatedProfiles.contains(name) && entries[name] == nil {
++            if entry.verdict == .photo && !preloaded.existingPhotos.contains(name) {
++                prunedMissing = true
++                continue
++            }
++            entries[name] = entry
++            if entry.verdict == .photo { changedProfiles.append(name) }
++        }
++        unverified = []
++        if prunedMissing { saveIndex() }
++        if notify {
++            if supportChanged { onSupportChange?() }
++            for name in changedProfiles { onChange?(name) }
++        }
++    }
++
+     // MARK: - Where things are kept
+ 
+     nonisolated static func folder(_ cacheDirectory: URL, _ account: GatewayAccount) -> URL {
+@@ -278,6 +397,7 @@ final class BotPhotoStore {
+     /// most: a phone that cannot keep the file at all (no storage left) would otherwise fetch it for ever. After that
+     /// the bot wears its head until the socket reconnects, Bot Info opens or the list is pulled.
+     func discardUnreadable(_ profile: String) {
++        mutatedProfiles.insert(profile)
+         guard entries[profile]?.verdict == .photo else { return }
+         bump(profile)
+         entries[profile] = nil
+@@ -321,6 +441,9 @@ final class BotPhotoStore {
+         statesTask?.cancel(); statesTask = nil
+         pumpTask?.cancel(); pumpTask = nil
+         napTask?.cancel(); napTask = nil
++        loadTask?.cancel(); loadTask = nil
++        verifyTask?.cancel(); verifyTask = nil
++        deferredRows = nil
+         pending = [:]
+         exhausted = []
+         // An answer still on its way belongs to the run that just ended.
+@@ -330,8 +453,15 @@ final class BotPhotoStore {
+ 
+     /// Forget this account's pictures (sign-out of the account).
+     func removeCachedData() {
++        loadTask?.cancel(); loadTask = nil
++        verifyTask?.cancel(); verifyTask = nil
++        deferredRows = nil
++        supportsAssetsMutated = true
+         let had = entries.filter { $0.value.verdict == .photo }.map(\.key)
+-        for name in Set(entries.keys).union(rows.keys) { bump(name) }
++        for name in Set(entries.keys).union(rows.keys) {
++            mutatedProfiles.insert(name)
++            bump(name)
++        }
+         entries = [:]
+         unverified = []
+         rows = [:]
+@@ -378,6 +508,11 @@ final class BotPhotoStore {
+     /// bot's picture or meta says nothing new about it.
+     func rowsArrived(_ profiles: [RosterProfile], order newOrder: [String], issuedAt: Date) {
+         guard !profiles.isEmpty else { return }
++        if loadTask != nil {
++            deferredRows = (profiles, newOrder, issuedAt)
++            return
++        }
++        supportsAssetsMutated = true
+         guard profiles.contains(where: { $0.raw["has_avatar"] != nil }) else {
+             // A gateway older than the asset store: do nothing, ever.
+             if supportsAssets {
+@@ -496,6 +631,7 @@ final class BotPhotoStore {
+     /// This phone just stored `dataURL` as the bot's avatar (a photo, a head's desktop copy), or removed it (nil): the
+     /// faces change now and nothing is fetched.
+     func adopt(_ profile: String, dataURL: String?) async {
++        mutatedProfiles.insert(profile)
+         let token = bump(profile)
+         writtenAt[profile] = Date()
+         checkedAt[profile] = .now
+@@ -544,6 +680,7 @@ final class BotPhotoStore {
+     /// head's desktop copy replaces it on the gateway next. True when a photo was dropped.
+     @discardableResult
+     func headSaved(_ profile: String) -> Bool {
++        mutatedProfiles.insert(profile)
+         bump(profile)
+         writtenAt[profile] = Date()
+         guard let entry = entries[profile], entry.verdict == .photo else { return false }
+@@ -648,6 +785,7 @@ final class BotPhotoStore {
+     }
+ 
+     private func apply(_ name: String, _ classified: BotPicture.Classified, pair: Pair) {
++        mutatedProfiles.insert(name)
+         let old = entries[name]
+         let entry = BotPhotoEntry(verdict: classified.verdict, fingerprint: classified.fingerprint, bots: pair.bots, head: pair.head,
+                                   at: Date().timeIntervalSince1970, w: classified.width, h: classified.height)
+@@ -677,5 +815,7 @@ final class BotPhotoStore {
+         statesTask?.cancel()
+         pumpTask?.cancel()
+         napTask?.cancel()
++        loadTask?.cancel()
++        verifyTask?.cancel()
+     }
+ }
+diff --git a/HermesKit/Store/BotStore.swift b/HermesKit/Store/BotStore.swift
+index 34025a6..dfeeb0a 100644
+--- a/HermesKit/Store/BotStore.swift
++++ b/HermesKit/Store/BotStore.swift
+@@ -307,14 +307,15 @@ final class BotStore {
+     /// Builds the store and paints the cached roster synchronously; `autoStart` then begins the fetch pipeline.
+     init(client: any GatewayClient, account: GatewayAccount, cacheDirectory: URL, timing: BotStoreTiming = .standard,
+          photoTiming: BotPhotoTiming = .standard, autoStart: Bool = true,
+-         snapshot: LaunchStoreSnapshot? = nil, configure: ((BotStore) -> Void)? = nil,
++         snapshot: LaunchStoreSnapshot? = nil, photoPreload: BotPhotoPreload? = nil, configure: ((BotStore) -> Void)? = nil,
+          label: @escaping (String) -> String = { $0 }) {
+         let seed = snapshot.flatMap { $0.matches(account, cacheDirectory) ? $0 : nil }
+         self.modelLabel = label
+         self.client = client
+         self.account = account
+         self.timing = timing
+-        photos = BotPhotoStore(client: client, account: account, cacheDirectory: cacheDirectory, timing: photoTiming)   // [photoheads]
++        photos = BotPhotoStore(client: client, account: account, cacheDirectory: cacheDirectory, timing: photoTiming,
++                               preloaded: photoPreload, deferDiskRead: photoPreload == nil && seed != nil)   // [photoheads]
+         rosterURL = RosterDisk.url(cacheDirectory, RosterDisk.rosterKind, account)
+         stateURL = RosterDisk.url(cacheDirectory, RosterDisk.botStateKind, account)
+         if let state = (seed == nil ? RosterDisk.read(BotDeviceState.self, from: stateURL) : seed?.bots) { device = state } else { syncStartedEmpty = true }
+diff --git a/HermesKit/Store/GatewaySwitcherModel.swift b/HermesKit/Store/GatewaySwitcherModel.swift
+index 9022e49..ade7ac9 100644
+--- a/HermesKit/Store/GatewaySwitcherModel.swift
++++ b/HermesKit/Store/GatewaySwitcherModel.swift
+@@ -182,9 +182,47 @@ final class GatewaySwitcherModel {
+         checking = nil
+     }
+ 
++    private nonisolated enum ProbeOutcome: Sendable {
++        case row(ParkedChatLive)
++        case refused
++        case missing
++        case unreachable
++    }
++
++    @concurrent
++    private nonisolated static func readProbeChatOffMain(_ probe: any ParkedAccountReading, chat: ParkedChat) async -> ProbeOutcome {
++        do {
++            switch try await probe.read(id: chat.id, profile: chat.profile) {
++            case .session(let json):
++                return ParkedChatLive(json: json, id: chat.id).map(ProbeOutcome.row) ?? .missing
++            case .refused: return .refused
++            case .missing: return .missing
++            }
++        } catch {
++            AppLog.swallowed("gateways", "news read", error)
++            return .unreachable
++        }
++    }
++
++    @MainActor
++    private static func readProbeChatOnMain(_ probe: any ParkedAccountReading, chat: ParkedChat) async -> ProbeOutcome {
++        do {
++            switch try await probe.read(id: chat.id, profile: chat.profile) {
++            case .session(let json):
++                return ParkedChatLive(json: json, id: chat.id).map(ProbeOutcome.row) ?? .missing
++            case .refused: return .refused
++            case .missing: return .missing
++            }
++        } catch {
++            AppLog.swallowed("gateways", "news read", error)
++            return .unreachable
++        }
++    }
++
+     private func performCheck(force: Bool) async {
+         let current = currentId()
+         let skipped = skipAccounts()
++        var anyChanged = false
+         for account in store.accounts where account.id != current && !skipped.contains(account.id) {
+             if Task.isCancelled { return }
+             guard let stored = store.stored(account) else { continue }
+@@ -196,10 +234,10 @@ final class GatewaySwitcherModel {
+             var count: Int?
+             if !stored.hasSession || stored.isOpenClaw {
+                 count = 0
+-                unreachable.remove(account.id)
+-                if stored.isOpenClaw { expired.remove(account.id) }
++                if unreachable.remove(account.id) != nil { anyChanged = true }
++                if stored.isOpenClaw, expired.remove(account.id) != nil { anyChanged = true }
+             } else {
+-                let chats = parkedChats(account)
++                let chats = await parkedChats(account)
+                 AppLog.trace("gateways", "parked chats \(chats.count) for \(AppLog.tag(Self.host(account)))")
+                 let needsNousKeepAlive: Bool
+                 if chats.isEmpty, stored.isNous, let tokens = stored.nous, tokens.canRenew {
+@@ -211,7 +249,7 @@ final class GatewaySwitcherModel {
+                 guard !Task.isCancelled, generation == accountGen, currentId() != account.id else { continue }
+                 if chats.isEmpty && !needsNousKeepAlive {
+                     count = 0
+-                    unreachable.remove(account.id)
++                    if unreachable.remove(account.id) != nil { anyChanged = true }
+                 } else {
+                     let probe = makeProbe(stored)
+                     var live: [ParkedChatLive] = []
+@@ -226,20 +264,31 @@ final class GatewaySwitcherModel {
+                             unreachable = true
+                         }
+                     } else {
+-                        for chat in chats {
+-                            do {
+-                                switch try await probe.read(id: chat.id, profile: chat.profile) {
+-                                // Keyed by the id asked for: the gateway resolves prefixes and lineage, so its answer's
+-                                // own `id` may differ (`AG/hermes_cli/web_routers/sessions.py:562-582`).
+-                                case .session(let json): if let row = ParkedChatLive(json: json, id: chat.id) { live.append(row) }
+-                                case .refused: refused = true
++                        let probeOffMain = probe is AccountProbe
++                        await withTaskGroup(of: ProbeOutcome.self) { group in
++                            var iter = chats.makeIterator()
++                            func enqueue() {
++                                guard !Task.isCancelled, !refused, !unreachable, let chat = iter.next() else { return }
++                                if probeOffMain {
++                                    group.addTask { await Self.readProbeChatOffMain(probe, chat: chat) }
++                                } else {
++                                    group.addTask { await Self.readProbeChatOnMain(probe, chat: chat) }
++                                }
++                            }
++                            for _ in 0..<min(3, chats.count) { enqueue() }
++                            while let outcome = await group.next() {
++                                switch outcome {
++                                case .row(let row): live.append(row)
++                                case .refused:
++                                    refused = true
++                                    group.cancelAll()
++                                case .unreachable:
++                                    unreachable = true
++                                    group.cancelAll()
+                                 case .missing: break
+                                 }
+-                            } catch {
+-                                AppLog.swallowed("gateways", "news read", error)
+-                                unreachable = true
++                                if !refused && !unreachable { enqueue() }
+                             }
+-                            if refused || unreachable { break }
+                         }
+                     }
+                     probe.finish()
+@@ -263,17 +312,17 @@ final class GatewaySwitcherModel {
+                     }
+                     if unreachable != self.unreachable.contains(account.id) {
+                         if unreachable { self.unreachable.insert(account.id) } else { self.unreachable.remove(account.id) }
+-                        onChange?()
++                        anyChanged = true
+                     }
+                     if refused {
+                         count = 0
+-                        if expired.insert(account.id).inserted { onChange?() }
++                        if expired.insert(account.id).inserted { anyChanged = true }
+                         // A refusal after renewal ended the session in Keychain itself (`GatewayAuth`): read it back.
+                         _ = try? await store.reloadOffMain()
+                         guard !Task.isCancelled, generation == accountGen, currentId() != account.id else { continue }
+                     } else if !unreachable {
+                         count = GatewayNews.unreadCount(chats, live: live)
+-                        if expired.remove(account.id) != nil { onChange?() }
++                        if expired.remove(account.id) != nil { anyChanged = true }
+                     }
+                 }
+             }
+@@ -282,22 +331,20 @@ final class GatewaySwitcherModel {
+                   store.accounts.contains(where: { $0.id == account.id }) else { continue }
+             if counts[account.id] != count {
+                 counts[account.id] = count
+-                onChange?()
++                anyChanged = true
+             }
+         }
+         lastCheckEnded = Date()
+-        onChange?()
++        if anyChanged { onChange?() }
+     }
+ 
+     /// For logs only, and only as private data (a Tailscale host name says whose machine it is).
+     private static func host(_ account: GatewayAccount) -> String { account.baseURL.host() ?? "" }
+ 
+-    /// The parked roster and unread state of an account, read once until the saved accounts change.
+-    private func parkedChats(_ account: GatewayAccount) -> [ParkedChat] {
++    /// The parked roster and unread state of an account, read off `@MainActor` once until the saved accounts change.
++    private func parkedChats(_ account: GatewayAccount) async -> [ParkedChat] {
+         if let known = parked[account.id] { return known }
+-        let roster = RosterDisk.read(RosterCacheFile.self, from: RosterDisk.url(directory, RosterDisk.rosterKind, account))
+-        let state = RosterDisk.read(BotDeviceState.self, from: RosterDisk.url(directory, RosterDisk.botStateKind, account))
+-        let chats = GatewayNews.parkedChats(roster: roster?.profiles ?? [], state: state)
++        let chats = await PerfCoreAsyncCodec.readParkedChats(account: account, directory: directory)
+         parked[account.id] = chats
+         return chats
+     }
+diff --git a/HermesKit/Store/GatewaySync.swift b/HermesKit/Store/GatewaySync.swift
+index 69dc5d6..af05542 100644
+--- a/HermesKit/Store/GatewaySync.swift
++++ b/HermesKit/Store/GatewaySync.swift
+@@ -20,6 +20,7 @@
+ 
+ import CryptoKit
+ import Foundation
++import Synchronization
+ 
+ /// How a document coming from the gateway meets this device's copy.
+ nonisolated enum GatewaySyncMerge: Sendable {
+@@ -73,6 +74,25 @@ extension GatewaySynced {
+     private var knownDirty = false
+     private var knownSaveWork: DispatchWorkItem?
+     nonisolated private static let knownDiskQueue = DispatchQueue(label: "hermeshq.gateway-sync-known", qos: .utility)
++    private nonisolated enum PendingForgetKind: Sendable {
++        case documents([String])
++        case accountSettings
++    }
++    private nonisolated struct PendingForgetOp: Sendable {
++        let id: UInt64
++        let kind: PendingForgetKind
++    }
++    private nonisolated enum KnownCacheEntry: Sendable {
++        case present([String: JSONValue])
++        case empty
++    }
++    private nonisolated struct KnownCacheState: Sendable {
++        var entries: [URL: KnownCacheEntry] = [:]
++        var pending: [URL: [PendingForgetOp]] = [:]
++        var generations: [URL: UInt64] = [:]
++        var nextOpId: UInt64 = 0
++    }
++    nonisolated private static let knownState = Mutex<KnownCacheState>(KnownCacheState())
+     private var stateCache: [String: State] = [:]
+     private var lastRaw: [String: JSONValue?] = [:]
+     private var adopting: Set<String> = []
+@@ -122,10 +142,120 @@ extension GatewaySynced {
+         return readKnownFile(knownURL(accountId: accountID, directory: directory)) ?? [:]
+     }
+ 
++    nonisolated private static func applyPending(_ ops: [PendingForgetKind], to saved: inout [String: JSONValue]) {
++        for op in ops {
++            switch op {
++            case .documents(let names):
++                for name in names { saved[name] = nil }
++            case .accountSettings:
++                if let obj = saved["settings"]?.object {
++                    let kept = obj.filter { !$0.key.contains(SyncedSettingKeys.accountToken) }
++                    saved["settings"] = kept.isEmpty ? nil : .object(kept)
++                }
++            }
++        }
++    }
++
+     nonisolated private static func readKnownFile(_ url: URL) -> [String: JSONValue]? {
+-        knownDiskQueue.sync {
+-            guard let data = try? Data(contentsOf: url) else { return nil }
+-            return try? JSONDecoder().decode([String: JSONValue].self, from: data)
++        for _ in 0..<8 {
++            let initial: (hit: KnownCacheEntry?, gen: UInt64) = knownState.withLock { state in
++                (state.entries[url], state.generations[url, default: 0])
++            }
++            if let hit = initial.hit {
++                switch hit {
++                case .present(let dict): return dict
++                case .empty: return nil
++                }
++            }
++            let decoded: [String: JSONValue]? = (try? Data(contentsOf: url)).flatMap {
++                try? JSONDecoder().decode([String: JSONValue].self, from: $0)
++            }
++            enum CommitOutcome {
++                case resolved([String: JSONValue]?)
++                case retry
++            }
++            let outcome: CommitOutcome = knownState.withLock { state in
++                if let hit = state.entries[url] {
++                    switch hit {
++                    case .present(let dict): return .resolved(dict)
++                    case .empty: return .resolved(nil)
++                    }
++                }
++                guard state.generations[url, default: 0] == initial.gen else {
++                    return .retry
++                }
++                guard var dict = decoded else {
++                    return .resolved(nil)
++                }
++                if let ops = state.pending[url], !ops.isEmpty {
++                    applyPending(ops.map(\.kind), to: &dict)
++                }
++                if dict.isEmpty {
++                    state.entries[url] = .empty
++                    return .resolved(nil)
++                } else {
++                    state.entries[url] = .present(dict)
++                    return .resolved(dict)
++                }
++            }
++            if case .resolved(let value) = outcome {
++                return value
++            }
++        }
++        // Fallback under extreme concurrent mutation: apply any currently queued forgets without caching stale bytes.
++        let latest = knownState.withLock { state -> (hit: KnownCacheEntry?, ops: [PendingForgetKind]) in
++            (state.entries[url], (state.pending[url] ?? []).map(\.kind))
++        }
++        if let hit = latest.hit {
++            switch hit {
++            case .present(let dict): return dict
++            case .empty: return nil
++            }
++        }
++        guard let data = try? Data(contentsOf: url),
++              var dict = try? JSONDecoder().decode([String: JSONValue].self, from: data) else {
++            return nil
++        }
++        if !latest.ops.isEmpty { applyPending(latest.ops, to: &dict) }
++        return dict.isEmpty ? nil : dict
++    }
++
++    nonisolated private static func enqueueForget(_ kind: PendingForgetKind, url: URL) {
++        let opId: UInt64 = knownState.withLock { state in
++            state.nextOpId &+= 1
++            let id = state.nextOpId
++            state.generations[url, default: 0] &+= 1
++            if let existing = state.entries[url] {
++                switch existing {
++                case .present(var saved):
++                    applyPending([kind], to: &saved)
++                    state.entries[url] = saved.isEmpty ? .empty : .present(saved)
++                case .empty:
++                    break
++                }
++            } else {
++                state.pending[url, default: []].append(PendingForgetOp(id: id, kind: kind))
++            }
++            return id
++        }
++        knownDiskQueue.async(qos: .userInitiated) {
++            defer {
++                knownState.withLock { state in
++                    if var ops = state.pending[url] {
++                        ops.removeAll { $0.id == opId }
++                        if ops.isEmpty { state.pending.removeValue(forKey: url) } else { state.pending[url] = ops }
++                    }
++                    state.generations[url, default: 0] &+= 1
++                }
++            }
++            guard let data = try? Data(contentsOf: url),
++                  var saved = try? JSONDecoder().decode([String: JSONValue].self, from: data) else { return }
++            applyPending([kind], to: &saved)
++            if saved.isEmpty {
++                try? FileManager.default.removeItem(at: url)
++            } else if let encoded = try? JSONEncoder().encode(saved) {
++                try? encoded.write(to: url, options: .atomic)
++            }
+         }
+     }
+ 
+@@ -143,16 +273,7 @@ extension GatewaySynced {
+                        knownDirectory: URL? = GatewaySync.defaultDirectory) {
+         for name in names { defaults.removeObject(forKey: stateKey(name, accountId: accountId)) }
+         guard let knownDirectory else { return }
+-        knownDiskQueue.sync {}
+-        let url = knownURL(accountId: accountId, directory: knownDirectory)
+-        guard let data = try? Data(contentsOf: url),
+-              var saved = try? JSONDecoder().decode([String: JSONValue].self, from: data) else { return }
+-        for name in names { saved[name] = nil }
+-        if saved.isEmpty {
+-            try? FileManager.default.removeItem(at: url)
+-        } else if let data = try? JSONEncoder().encode(saved) {
+-            try? data.write(to: url, options: .atomic)
+-        }
++        enqueueForget(.documents(names), url: knownURL(accountId: accountId, directory: knownDirectory))
+     }
+ 
+     /// Resets `settings` sync bookkeeping for per-account keys deleted on Sign Out (`ModelPrefs`, `CommandFavorites`)
+@@ -162,19 +283,7 @@ extension GatewaySynced {
+                                       knownDirectory: URL? = GatewaySync.defaultDirectory) {
+         defaults.removeObject(forKey: stateKey("settings", accountId: accountId))
+         guard let knownDirectory else { return }
+-        knownDiskQueue.sync {}
+-        let url = knownURL(accountId: accountId, directory: knownDirectory)
+-        guard let data = try? Data(contentsOf: url),
+-              var saved = try? JSONDecoder().decode([String: JSONValue].self, from: data) else { return }
+-        if let obj = saved["settings"]?.object {
+-            let kept = obj.filter { !$0.key.contains(SyncedSettingKeys.accountToken) }
+-            saved["settings"] = kept.isEmpty ? nil : .object(kept)
+-        }
+-        if saved.isEmpty {
+-            try? FileManager.default.removeItem(at: url)
+-        } else if let data = try? JSONEncoder().encode(saved) {
+-            try? data.write(to: url, options: .atomic)
+-        }
++        enqueueForget(.accountSettings, url: knownURL(accountId: accountId, directory: knownDirectory))
+     }
+ 
+     private func saveKnownSoon() {
+@@ -188,13 +297,18 @@ extension GatewaySynced {
+         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+     }
+ 
+-    private func flushKnownAsync() {
++    private func flushKnownAsync(urgent: Bool = false) {
+         knownSaveWork?.cancel()
+         knownSaveWork = nil
+         guard knownDirty, let knownURL else { return }
+         knownDirty = false
+         let snapshot = known
+-        Self.knownDiskQueue.async {
++        Self.knownState.withLock { state in
++            state.entries[knownURL] = snapshot.isEmpty ? .empty : .present(snapshot)
++            state.pending.removeValue(forKey: knownURL)
++            state.generations[knownURL, default: 0] &+= 1
++        }
++        Self.knownDiskQueue.async(qos: urgent ? .userInitiated : .utility) {
+             guard let data = try? JSONEncoder().encode(snapshot) else { return }
+             try? FileManager.default.createDirectory(at: knownURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+             try? data.write(to: knownURL, options: .atomic)
+@@ -206,8 +320,7 @@ extension GatewaySynced {
+         closed = true
+         debounce?.cancel()
+         debounce = nil
+-        flushKnownAsync()
+-        Self.knownDiskQueue.sync {}
++        flushKnownAsync(urgent: true)
+     }
+ 
+     // MARK: Documents
+diff --git a/HermesKit/Store/SessionProjectSync.swift b/HermesKit/Store/SessionProjectSync.swift
+index 709bdb4..4e5be54 100644
+--- a/HermesKit/Store/SessionProjectSync.swift
++++ b/HermesKit/Store/SessionProjectSync.swift
+@@ -48,7 +48,7 @@ nonisolated struct SessionsChangedDelta: Sendable, Equatable {
+     }
+ 
+     var affectsTree: Bool {
+-        if fullRefresh == true || isLegacyEmpty { return true }
++        if fullRefresh == true { return true }
+         return (changes ?? []).contains(where: { $0.treeChanged || $0.fullRefresh })
+     }
+ 
+diff --git a/HermesKit/Store/SessionStore+Actions.swift b/HermesKit/Store/SessionStore+Actions.swift
+index e677d8b..4522edf 100644
+--- a/HermesKit/Store/SessionStore+Actions.swift
++++ b/HermesKit/Store/SessionStore+Actions.swift
+@@ -201,7 +201,7 @@ extension SessionStore {
+     private func patch(_ session: SessionSummary, _ fields: [String: JSONValue]) async throws -> JSONValue? {
+         let version = account.isOpenClaw ? storedRow(session)?.openClawVersion : nil
+         let data = try await SessionWrite.patch(client, id: session.id, profile: session.profile, version?.applying(to: fields) ?? fields)
+-        return try? JSONValue.parse(data)
++        return await PerfCoreAsyncCodec.parseJSON(data)
+     }
+ 
+     /// Rewrites the stored row (every list holding it), then the list.
+@@ -456,27 +456,37 @@ extension SessionStore {
+     /// [v1.0.0] Sends `per_project_limit` and `pinned_ids` ONLY when `project_sessions_paging` is advertised.
+     func projects(for profile: String, refresh: Bool = true, perProjectLimit: Int? = nil, pinnedIds: [String]? = nil) async throws -> [SessionProject] {
+         if !refresh, let cached = projectsByProfile[profile] { return cached }
+-        do {
+-            var params: [String: JSONValue] = ["preview_limit": 3, "profile": .string(profile)]
+-            if supportsProjectSessionsPaging {
+-                if let perProjectLimit, perProjectLimit > 0 { params["per_project_limit"] = .number(Double(perProjectLimit)) }
+-                if let pinnedIds, !pinnedIds.isEmpty { params["pinned_ids"] = .array(pinnedIds.map(JSONValue.string)) }
++        let flightKey = "\(profile)|\(perProjectLimit ?? -1)|\((pinnedIds ?? []).joined(separator: ","))"
++        if let existing = projectInFlight[flightKey] {
++            return try await existing.value
++        }
++        let task = Task<[SessionProject], Error> { [weak self] in
++            guard let self else { throw CancellationError() }
++            do {
++                var params: [String: JSONValue] = ["preview_limit": 3, "profile": .string(profile)]
++                if self.supportsProjectSessionsPaging {
++                    if let perProjectLimit, perProjectLimit > 0 { params["per_project_limit"] = .number(Double(perProjectLimit)) }
++                    if let pinnedIds, !pinnedIds.isEmpty { params["pinned_ids"] = .array(pinnedIds.map(JSONValue.string)) }
++                }
++                let answer = try await self.client.call("projects.tree", .object(params), timeout: .seconds(20))
++                let found = SessionProject.decodeTree(answer)
++                // [own-folder] [own-folder-everywhere] Where the bot works is read first, so that no group on a bot's own
++                // folder is ever kept as one of its projects, not even for a moment.
++                if found.contains(where: { $0.isAuto == true }) { await self.learnBotFolder(profile) }
++                let projects = found.filter { !SessionProjects.isOwnFolderGroup($0, ownFolders: self.ownFolders) }
++                self.projectsByProfile[profile] = projects
++                return projects
++            } catch let error as RPCError where error.code == -32601 {
++                self.projectsByProfile[profile] = []
++                throw BotWriteError(title: "", reason: SessionActionText.projectsUnsupported)
++            } catch let error as RPCError where error.code == 4064 {
++                self.dropGoneBot(profile)
++                throw error
+             }
+-            let answer = try await client.call("projects.tree", .object(params), timeout: .seconds(20))
+-            let found = SessionProject.decodeTree(answer)
+-            // [own-folder] [own-folder-everywhere] Where the bot works is read first, so that no group on a bot's own
+-            // folder is ever kept as one of its projects, not even for a moment.
+-            if found.contains(where: { $0.isAuto == true }) { await learnBotFolder(profile) }
+-            let projects = found.filter { !SessionProjects.isOwnFolderGroup($0, ownFolders: ownFolders) }
+-            projectsByProfile[profile] = projects
+-            return projects
+-        } catch let error as RPCError where error.code == -32601 {
+-            projectsByProfile[profile] = []
+-            throw BotWriteError(title: "", reason: SessionActionText.projectsUnsupported)
+-        } catch let error as RPCError where error.code == 4064 {
+-            dropGoneBot(profile)
+-            throw error
+         }
++        projectInFlight[flightKey] = task
++        defer { projectInFlight.removeValue(forKey: flightKey) }
++        return try await task.value
+     }
+ 
+     /// [v1.0.0] Cursor-paged lanes/sessions for one project (`projects.project_sessions`).
+@@ -530,7 +540,7 @@ extension SessionStore {
+         if delta.affectsTree {
+             if let affected = delta.treeAffectedProfiles {
+                 for profile in affected { projectsReadAt.removeValue(forKey: profile) }
+-            } else {
++            } else if delta.fullRefresh == true {
+                 projectsReadAt.removeAll()
+             }
+         }
+@@ -558,8 +568,10 @@ extension SessionStore {
+         }
+         if let affected = delta.affectedProfiles {
+             for profile in affected { projectsReadAt.removeValue(forKey: profile) }
++            if appActive, !stopped { loadProjects(also: affected) }
+         } else {
+             projectsReadAt.removeAll()
++            if appActive, !stopped { loadProjects() }
+         }
+         throttle?.mark()
+         return true
+@@ -713,7 +725,7 @@ extension SessionStore {
+         let body = try JSONSerialization.data(withJSONObject: ["path": path])
+         do {
+             let data = try await client.rest("POST", "/api/files/mkdir", query: [], body: body)
+-            return RosterText.trimmed((try? JSONValue.parse(data))?["path"]) ?? path
++            return RosterText.trimmed((await PerfCoreAsyncCodec.parseJSON(data))?["path"]) ?? path
+         } catch let http as HTTPError {
+             AppLog.note("sessions", "new project: couldn’t make its folder, HTTP \(http.status)")
+             // Not "couldn’t find this chat" for a 404 (a Hermes without the route): the folder, and the way round it.
+@@ -842,14 +854,8 @@ extension SessionStore {
+     /// stored rows as the gateway sends them, pretty-printed.
+     func exportJSON(_ session: SessionSummary) async throws -> Data {
+         let rows = try await Self.fetchAllRows(client: client, storedSessionId: session.id, profile: session.profile)
+-        let stamp = ISO8601DateFormatter().string(from: Date())
+-        var sessionJSON: JSONValue = .null
+-        if let row = storedRow(session), let data = try? JSONEncoder().encode(row), let json = try? JSONValue.parse(data) { sessionJSON = json }
+-        let payload: JSONValue = ["exported_at": .string(stamp), "session_id": .string(session.id), "title": .string(session.title),
+-                                  "session": sessionJSON, "message_count": .number(Double(rows.count)), "messages": .array(rows)]
+-        let encoder = JSONEncoder()
+-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+-        return try encoder.encode(payload)
++        let row = storedRow(session)
++        return try await PerfCoreAsyncCodec.encodeSessionExport(sessionId: session.id, title: session.title, row: row, rows: rows)
+     }
+ 
+     /// Every stored row, oldest first, unfolded (`getAllSessionMessages`), with the same 32 M-character cap.
+diff --git a/HermesKit/Store/SessionStore+BotShortcuts.swift b/HermesKit/Store/SessionStore+BotShortcuts.swift
+index 9abbb66..6ccb1fe 100644
+--- a/HermesKit/Store/SessionStore+BotShortcuts.swift
++++ b/HermesKit/Store/SessionStore+BotShortcuts.swift
+@@ -118,10 +118,7 @@ extension SessionStore {
+                 let row: SidebarSessionRow?
+                 do {
+                     let data = try await self.client.rest("GET", Self.path(key.id), query: [URLQueryItem(name: "profile", value: key.profile)], body: nil)
+-                    let json = try JSONValue.parse(data)
+-                    var detail = SidebarSessionRow(json: json)
+-                    if json["profile"]?.string == nil && json["profile_name"]?.string == nil { detail?.profile = key.profile }
+-                    row = detail.flatMap { $0.profile == key.profile && $0.liveId(where: { $0 == key.id }) != nil ? $0 : nil }
++                    row = try await PerfCoreAsyncCodec.decodeShortcutRow(data: data, key: key)
+                 } catch let error as HTTPError where [403, 404, 410].contains(error.status) {
+                     row = nil
+                 } catch { continue } // A transport failure doesn't erase a confirmed shortcut.
+diff --git a/HermesKit/Store/SessionStore+OwnFolder.swift b/HermesKit/Store/SessionStore+OwnFolder.swift
+index eb59885..2062c6f 100644
+--- a/HermesKit/Store/SessionStore+OwnFolder.swift
++++ b/HermesKit/Store/SessionStore+OwnFolder.swift
+@@ -40,16 +40,24 @@ extension SessionStore {
+         if let at = botFolderAskedAt[profile], ContinuousClock.now - at < Self.botFolderMaxAge { return }
+         botFolderAskedAt[profile] = .now
+         let query = profile == "default" ? [] : [URLQueryItem(name: "profile", value: profile)]
++        let client = self.client
++        let chatPath = botChatId?(profile).flatMap { $0.isEmpty ? nil : Self.path($0) }
++        // [own-folder-everywhere] Fetch and decode both config and bot chat record in parallel off @MainActor.
++        async let configResult = PerfCoreAsyncCodec.readBotFolderConfig(client: client, query: query)
++        async let sessionResult: (ok: Bool, cwd: String?)? = {
++            guard let chatPath else { return nil }
++            return await PerfCoreAsyncCodec.readBotFolderSession(client: client, path: chatPath, query: query)
++        }()
++        let (config, session) = await (configResult, sessionResult)
+         var failed = false
+-        // [own-folder-everywhere] The bot's config says where it works even when no chat records a folder.
+-        if let data = try? await client.configData(query), let config = try? JSONValue.parse(data) {
+-            noteConfigFolder(RosterText.trimmed(config["terminal"]?["cwd"]), profile: profile)
++        if config.ok {
++            noteConfigFolder(config.cwd, profile: profile)
+         } else {
+             failed = true
+         }
+-        if let id = botChatId?(profile), !id.isEmpty {
+-            if let data = try? await client.rest("GET", Self.path(id), query: query, body: nil), let row = try? JSONValue.parse(data) {
+-                noteBotFolder(RosterText.trimmed(row["cwd"]), profile: profile)
++        if let session {
++            if session.ok {
++                noteBotFolder(session.cwd, profile: profile)
+             } else {
+                 failed = true
+             }
+diff --git a/HermesKit/Store/SessionStore+PRManage.swift b/HermesKit/Store/SessionStore+PRManage.swift
+index a362b40..b31c487 100644
+--- a/HermesKit/Store/SessionStore+PRManage.swift
++++ b/HermesKit/Store/SessionStore+PRManage.swift
+@@ -62,7 +62,7 @@ extension SessionStore {
+         do {
+             let data = try await client.rest("GET", Self.prReposPath, query: [], body: nil)
+             guard !stopped else { return prReposState }
+-            guard let rows = (try? JSONValue.parse(data))?["repos"]?.array else {
++            guard let rows = (await PerfCoreAsyncCodec.parseJSON(data))?["repos"]?.array else {
+                 // Non-JSON (e.g. gateway SPA fallback) or missing "repos" key means this gateway doesn't expose pr-repos.
+                 prReposState = .unsupported
+                 if prReposState != previousState { onChange?() }
+@@ -98,7 +98,7 @@ extension SessionStore {
+             throw detail.contains("not_a_repository") ? SessionPRRepoError.notARepository
+                 : detail.contains("invalid_public_repo") ? SessionPRRepoError.invalidPublicRepo : SessionPRRepoError.invalid
+         }
+-        guard let repo = SessionPRRepo(try JSONValue.parse(data)["repo"]) else { throw SessionPRRepoError.invalid }
++        guard let repo = SessionPRRepo(try await PerfCoreAsyncCodec.parseJSONThrowing(data)["repo"]) else { throw SessionPRRepoError.invalid }
+         prRepos = (prRepos ?? []).filter { $0.project != project } + [repo]
+         prReposState = .loaded
+         prAutoLinkFailed.remove(project)
+diff --git a/HermesKit/Store/SessionStore+UnreadContent.swift b/HermesKit/Store/SessionStore+UnreadContent.swift
+index faf5d2e..b21319e 100644
+--- a/HermesKit/Store/SessionStore+UnreadContent.swift
++++ b/HermesKit/Store/SessionStore+UnreadContent.swift
+@@ -3,55 +3,121 @@
+ import Foundation
+ 
+ nonisolated struct SessionUnreadContent: Equatable, Sendable {
+-    var row: SidebarSessionRow
+-    var seen: Int?
++    var stamp: SessionUnreadStamp
+     var forYou: Bool
++    var touchedAt: UInt64 = 0
+ }
+ 
+ extension SessionStore {
++    nonisolated static let unreadContentMaxEntries = 256
++
+     func contentUnread(_ row: SidebarSessionRow, candidate: Bool) -> Bool {
+         guard candidate else { return false }
+         // Explicit Mark as Unread remains an intentional override, including marks shared by another device.
+         if row.lastReadAt == 0 || device.unread.markers[row.profile]?.contains(row.id) == true { return true }
+         guard timing.readsLatest, !account.isOpenClaw else { return true }
++        // Archived rows do not run transcript unread scans.
++        guard row.archived != true else { return true }
++        if unreadContentInRebuild {
++            unreadContentPassSeen += 1
++            if unreadContentPassSeen > Self.unreadContentMaxEntries { return true }
++        }
+         let key = Self.writeKey(id: row.id, profile: row.profile)
+         let seen = device.unread.seen[row.profile]?[row.id]
+-        if let result = unreadContent[key], result.row == row, result.seen == seen { return result.forYou }
++        let stamp = SessionUnreadStamp(row: row, seen: seen)
++        if var result = unreadContent[key], result.stamp == stamp {
++            unreadContentTick &+= 1
++            result.touchedAt = unreadContentTick
++            unreadContent[key] = result
++            return result.forYou
++        }
++        // Pause unread history fetches when backgrounded or on secondary/preview-paused stores.
++        guard appActive, !latestPause else { return true }
++        if !unreadContentInRebuild,
++           unreadContentReads.count + unreadContentQueue.count >= Self.unreadContentMaxEntries {
++            return true
++        }
+         // No transient dot while the history read is pending. A failed read keeps the legacy conservative dot.
+-        if unreadContentReads.count < 3, unreadContentReads.insert(key).inserted {
++        if !unreadContentReads.contains(key), unreadContentQueued.insert(key).inserted {
++            unreadContentQueue.append((key: key, row: row, seen: seen, stamp: stamp))
++            pumpUnreadContent()
++        }
++        return false
++    }
++
++    private func pumpUnreadContent() {
++        guard !stopped, appActive, !latestPause else { return }
++        while unreadContentReads.count < 3, !unreadContentQueue.isEmpty {
++            let next = unreadContentQueue.removeFirst()
++            unreadContentQueued.remove(next.key)
++            if let existing = unreadContent[next.key], existing.stamp == next.stamp { continue }
++            guard unreadContentReads.insert(next.key).inserted else { continue }
+             let client = self.client
+             let seats = DeliveryRoster.seats
+-            let own = seats.first { $0.profile == row.profile }
+-                ?? DeliveryMessages.Seat(profile: row.profile, name: row.profile, head: nil)
+-            unreadContentTasks[key] = Task { [weak self] in
+-                let result = await Self.readUnreadContent(client: client, row: row, seen: seen, own: own, seats: seats)
++            let own = seats.first { $0.profile == next.row.profile }
++                ?? DeliveryMessages.Seat(profile: next.row.profile, name: next.row.profile, head: nil)
++            unreadContentTasks[next.key] = Task { [weak self] in
++                let result = await Self.readUnreadContent(client: client, row: next.row, seen: next.seen, own: own, seats: seats)
+                 guard !Task.isCancelled, let self else { return }
+-                self.unreadContentReads.remove(key)
+-                self.unreadContentTasks[key] = nil
++                self.unreadContentReads.remove(next.key)
++                self.unreadContentTasks[next.key] = nil
+                 guard !self.stopped else { return }
+-                self.unreadContent[key] = SessionUnreadContent(row: row, seen: seen, forYou: result ?? true)
+-                self.rebuild()
++                self.storeUnreadContent(key: next.key, stamp: next.stamp, forYou: result ?? true)
++                self.pumpUnreadContent()
++                if self.unreadContentReads.isEmpty && self.unreadContentQueue.isEmpty && self.unreadContentRebuildTask == nil {
++                    self.rebuild()
++                } else {
++                    self.scheduleUnreadContentRebuild()
++                }
+             }
+         }
+-        return false
++    }
++
++    private func storeUnreadContent(key: String, stamp: SessionUnreadStamp, forYou: Bool) {
++        unreadContentTick &+= 1
++        unreadContent[key] = SessionUnreadContent(stamp: stamp, forYou: forYou, touchedAt: unreadContentTick)
++        if unreadContent.count > Self.unreadContentMaxEntries {
++            let excess = unreadContent.count - Self.unreadContentMaxEntries
++            if excess == 1, let oldest = unreadContent.min(by: { $0.value.touchedAt < $1.value.touchedAt })?.key {
++                unreadContent.removeValue(forKey: oldest)
++            } else {
++                for (victim, _) in unreadContent.sorted(by: { $0.value.touchedAt < $1.value.touchedAt }).prefix(excess) {
++                    unreadContent.removeValue(forKey: victim)
++                }
++            }
++        }
++    }
++
++    private func scheduleUnreadContentRebuild() {
++        guard unreadContentRebuildTask == nil else { return }
++        unreadContentRebuildTask = Task { [weak self] in
++            try? await Task.sleep(for: .milliseconds(100))
++            guard !Task.isCancelled, let self, !self.stopped else { return }
++            self.unreadContentRebuildTask = nil
++            self.rebuild()
++        }
+     }
+ 
+     @concurrent
+     private static func readUnreadContent(client: any GatewayClient, row: SidebarSessionRow, seen: Int?,
+                                           own: DeliveryMessages.Seat, seats: [DeliveryMessages.Seat]) async -> Bool? {
+-        guard let rows = await UnreadHistory.read(client: client, session: row.id, profile: row.profile) else { return nil }
+-        let ordered = rows.sorted { (HistoryPage.rowId($0) ?? 0) < (HistoryPage.rowId($1) ?? 0) }
++        let explicitSince = row.lastReadAt.flatMap { $0 > 0 ? $0 : nil }
++        let seenDelta = (explicitSince == nil) ? seen.flatMap { s in row.messageCount.flatMap { $0 > s ? $0 - s : nil } } : nil
++        // A server flag without a timestamp or positive seen-count delta cannot identify which old messages were already read.
++        guard explicitSince != nil || seenDelta != nil else { return nil }
++        guard let page = await UnreadHistory.readBounded(client: client, session: row.id, profile: row.profile,
++                                                         since: explicitSince) else { return nil }
++        let ordered = page.rows.sorted { (HistoryPage.rowId($0) ?? 0) < (HistoryPage.rowId($1) ?? 0) }
+         let since: Double
+-        if let read = row.lastReadAt, read > 0 {
++        if let read = explicitSince {
+             since = read
+-        } else if let seen, let count = row.messageCount, count > seen {
+-            let boundary = ordered.count - (count - seen) - 1
++        } else if let delta = seenDelta {
++            let boundary = ordered.count - delta - 1
+             guard boundary >= 0, let time = ordered[boundary]["timestamp"]?.double else { return nil }
+             since = time
+         } else {
+-            // A server flag without a timestamp cannot identify which old messages were already read.
+             return nil
+         }
+-        return BotSaidRules.newsForYou(rows: ordered, since: since, own: own, seats: seats, whole: true)
++        return BotSaidRules.newsForYou(rows: ordered, since: since, own: own, seats: seats, whole: page.complete)
+     }
+ }
+diff --git a/HermesKit/Store/SessionStore.swift b/HermesKit/Store/SessionStore.swift
+index ed99af6..d9d6f41 100644
+--- a/HermesKit/Store/SessionStore.swift
++++ b/HermesKit/Store/SessionStore.swift
+@@ -332,8 +332,17 @@ final class SessionStore {
+     /// Sessions tab badge: unread rows the list shows.
+     private(set) var unreadCount = 0
+     @ObservationIgnored var unreadContent: [String: SessionUnreadContent] = [:]
++    @ObservationIgnored var unreadContentTick: UInt64 = 0
++    @ObservationIgnored var unreadContentInRebuild = false
++    @ObservationIgnored var unreadContentPassSeen = 0
+     @ObservationIgnored var unreadContentReads: Set<String> = []
++    @ObservationIgnored var unreadContentQueued: Set<String> = []
++    @ObservationIgnored var unreadContentQueue: [(key: String, row: SidebarSessionRow, seen: Int?, stamp: SessionUnreadStamp)] = []
+     @ObservationIgnored var unreadContentTasks: [String: Task<Void, Never>] = [:]
++    @ObservationIgnored var unreadContentRebuildTask: Task<Void, Never>?
++    @ObservationIgnored var projectInFlight: [String: Task<[SessionProject], Error>] = [:]
++    nonisolated static let unreadMembershipMaxPages = 10
++    nonisolated static let unreadMembershipStaleAge: Duration = .seconds(300)
+     private(set) var isRefreshing = false
+ 
+     /// Filter › Show › Background Runs (persisted per account).
+@@ -601,6 +610,7 @@ final class SessionStore {
+     @ObservationIgnored private var membershipTask: Task<Void, Never>?
+     @ObservationIgnored private var membershipOwed = false
+     @ObservationIgnored private var membershipRevision = 0
++    @ObservationIgnored private var membershipLastReadAt: ContinuousClock.Instant?
+     /// The read in flight may end at the probe without a full read.
+     @ObservationIgnored private var readInFlightProbes = false
+     @ObservationIgnored private var readToken = 0
+@@ -724,8 +734,13 @@ final class SessionStore {
+         for task in unreadContentTasks.values { task.cancel() }
+         unreadContentTasks.removeAll()
+         unreadContentReads.removeAll()
++        unreadContentQueued.removeAll()
++        unreadContentQueue.removeAll()
+         unreadContent.removeAll()
+-        membershipTask?.cancel(); membershipTask = nil; membershipOwed = false
++        unreadContentRebuildTask?.cancel(); unreadContentRebuildTask = nil
++        for task in projectInFlight.values { task.cancel() }
++        projectInFlight.removeAll()
++        membershipTask?.cancel(); membershipTask = nil; membershipOwed = false; membershipLastReadAt = nil
+         prPollTask?.cancel(); prPollTask = nil
+         snoozeWakeTask?.cancel(); snoozeWakeTask = nil
+         prGeneration &+= 1
+@@ -765,10 +780,12 @@ final class SessionStore {
+     }
+ 
+     func appDidBecomeActive() {
++        let wasInactive = !appActive
+         appActive = true
+         if !latestPause { refreshLatest() }
+         schedulePRPoll()
+         if onScreenSessionId != nil { shareOnScreenRead(); rebuild() }       // [read-sync] the chat in front is seen again
++        else if wasInactive, !latestPause, timing.readsLatest, !account.isOpenClaw, !recentPool.isEmpty { rebuild() }
+         // [reliability] Any read still out began before this return (maybe frozen mid-flight in the grace).
+         // [phone-logs] Only a return from the background counts: on a cold launch the first active comes after the
+         // launch's own read started, and the connect's refresh cancelled that read every launch (logged as a failed
+@@ -790,6 +807,8 @@ final class SessionStore {
+         backgroundEpoch &+= 1
+         pollTask?.cancel()
+         pollTask = nil
++        unreadContentQueue.removeAll()
++        unreadContentQueued.removeAll()
+     }
+ 
+     /// The Sessions list is on screen: changes refresh within 10 s with a full read; off screen within 45 s, probe first.
+@@ -799,8 +818,14 @@ final class SessionStore {
+         let resumePreviews = visible && previews && latestPause
+         listVisible = visible
+         latestPause = !visible || !previews
+-        if latestPause { latestQueue.removeAll(); latestVisible.removeAll() }
+-        if resumePreviews { refreshLatest() }
++        if latestPause {
++            latestQueue.removeAll(); latestVisible.removeAll()
++            unreadContentQueue.removeAll(); unreadContentQueued.removeAll()
++        }
++        if resumePreviews {
++            refreshLatest()
++            if appActive, timing.readsLatest, !account.isOpenClaw, !recentPool.isEmpty { rebuild() }
++        }
+         schedulePRPoll()
+         throttle?.pump()
+         schedulePoll()
+@@ -1628,7 +1653,10 @@ final class SessionStore {
+             }
+             var rows: [SidebarSessionRow] = []
+             var offset = 0
+-            while true {
++            var pages = 0
++            var complete = false
++            while pages < Self.unreadMembershipMaxPages {
++                pages += 1
+                 // `all` is a core sidebar selector, not a real profile. The core
+                 // plugin dispatcher intercepts ?profile=all and 404s before the
+                 // plugin can see it. No profile means this gateway's full scope.
+@@ -1644,10 +1672,13 @@ final class SessionStore {
+                 offset += decoded.rows.count
+                 if !decoded.hasMore {
+                     guard offset == decoded.count else { throw SidebarPayload.DecodeError.notASidebar }
++                    complete = true
+                     break
+                 }
++                if pages >= Self.unreadMembershipMaxPages { break }
+                 guard !decoded.rows.isEmpty, offset < decoded.count, !Task.isCancelled else { throw CancellationError() }
+             }
++            membershipLastReadAt = .now
+             var keys = Set<String>()
+             guard rows.allSatisfy({ keys.insert(Self.writeKey(id: $0.id, profile: $0.profile)).inserted }) else {
+                 throw SidebarPayload.DecodeError.notASidebar
+@@ -1663,10 +1694,12 @@ final class SessionStore {
+             var changed = unreadRows != rows
+             unreadRows = rows
+             // Reconcile loaded rows too when a read elsewhere did not move the newest row.
++            // If pagination hit the page cap before draining all pages, absence from `keys` is not
++            // authoritative: only promote unread rows returned in the fetched pages.
+             for i in recents.indices where recents[i].sharesReads && recents[i].archived != true && !SessionRules.isBotChat(recents[i]) {
+                 let key = Self.writeKey(id: recents[i].id, profile: recents[i].profile)
+                 if let write = unreadWrites[key], write.ackAt.map({ began < $0 }) ?? true { continue }
+-                let nextUnread = keys.contains(key)
++                let nextUnread = complete ? keys.contains(key) : ((recents[i].unread == true) || keys.contains(key))
+                 if recents[i].unread != nextUnread {
+                     recents[i].unread = nextUnread
+                     changed = true
+@@ -1696,7 +1729,7 @@ final class SessionStore {
+         let token = readToken
+         let task = Task { [weak self] in
+             guard let self else { return }
+-            await self.performRead(probeFirst: probeFirst, token: token)
++            let probeSkipped = await self.performRead(probeFirst: probeFirst, token: token)
+             guard self.readToken == token, !self.stopped, !Task.isCancelled else { return }
+             // Let a newly owed full page start while membership is still paginating.
+             self.readInFlight = nil
+@@ -1712,7 +1745,10 @@ final class SessionStore {
+             // killed the app (build 483, 2026-10-30). The poll or the list's next appearance tries again.
+             if probeFirst { self.readOwedFullList() }
+             if self.timing.readsUnreadMembership {
+-                await self.requestMembership().value
++                let stale = self.membershipLastReadAt.map { ContinuousClock.now - $0 >= Self.unreadMembershipStaleAge } ?? true
++                if !probeSkipped || stale {
++                    await self.requestMembership().value
++                }
+             }
+         }
+         readInFlight = task
+@@ -1787,7 +1823,7 @@ final class SessionStore {
+         readTask(probeFirst: false)
+     }
+ 
+-    private func performRead(probeFirst: Bool, token: Int) async {
++    private func performRead(probeFirst: Bool, token: Int) async -> Bool {
+         // [offline] §6.4: what a reconnect's refresh cost, for the performance log.
+         // (review) Read when the read ends, not when it starts: a reconnect that arrived while this read was in flight
+         // is covered by it too.
+@@ -1824,14 +1860,15 @@ final class SessionStore {
+                 if probe.fingerprint == fingerprint {
+                     if !stopped, readToken == token { lastProbeMatchAt = .now }
+                     if !stopped { probeStats.skipped += 1 }
+-                    return noteOutcome("probe skipped")
++                    noteOutcome("probe skipped")
++                    return true
+                 }
+                 lastProbeMatchAt = nil
+                 probeHealthy = probe.fingerprint != nil
+             } else {
+                 lastProbeMatchAt = nil          // a failed probe says nothing quiet: the next one has its top page beside it
+             }
+-            guard !stopped, !Task.isCancelled else { return noteOutcome("failed") }
++            guard !stopped, !Task.isCancelled else { noteOutcome("failed"); return false }
+         }
+         // [perf-returns] §11.5: the probe differs (or the last read is old): the newest rows only, merged in.
+         if probeFirst, probeHealthy, topPageFits(at: began) {
+@@ -1841,18 +1878,21 @@ final class SessionStore {
+             probeStats.top += 1
+             do {
+                 let (payload, bytes) = try await withTaskCancellationHandler { try await read.task.value } onCancel: { read.task.cancel() }
+-                guard !stopped, !Task.isCancelled else { return noteOutcome("failed") }
++                guard !stopped, !Task.isCancelled else { noteOutcome("failed"); return false }
+                 // A partial answer (no fingerprint) or a gateway that turned out to lack the batched route: read in full.
+                 if payload.fingerprint != nil, !sidebarRouteMissing {
+                     apply(payload, readStartedAt: read.startedAt, topLimits: limits)
+-                    return noteOutcome("top page (\(Self.sizeText(payload, bytes: bytes)))")
++                    noteOutcome("top page (\(Self.sizeText(payload, bytes: bytes)))")
++                    return false
+                 }
+             } catch where Task.isCancelled || stopped {
+-                return noteOutcome("failed")
++                noteOutcome("failed")
++                return false
+             } catch {
+                 noteOutcome("failed")
+-                guard readToken == token else { return }
+-                return setLoadState(.failed(message: SessionsLoadWords.reason(for: error), busy: RosterRules.isGatewayBusy(error)))
++                guard readToken == token else { return false }
++                setLoadState(.failed(message: SessionsLoadWords.reason(for: error), busy: RosterRules.isGatewayBusy(error)))
++                return false
+             }
+         }
+         early?.task.cancel()
+@@ -1865,7 +1905,7 @@ final class SessionStore {
+         do {
+             // [offline] §6.2: one quick retry, none after a timeout or while the gateway cannot be reached.
+             let (payload, bytes) = try await QueryRetry.read { try await self.fetchSidebar(limits: (recentsLimit, 50, 100)) }
+-            guard !stopped, !Task.isCancelled else { return noteOutcome("failed") }
++            guard !stopped, !Task.isCancelled else { noteOutcome("failed"); return false }
+             lastReadDuration = ContinuousClock.now - startedAt
+             lastFullLimit = recentsLimit
+             apply(payload, readStartedAt: startedAt)
+@@ -1875,12 +1915,13 @@ final class SessionStore {
+             }
+             noteOutcome("full (\(size))")
+         } catch where Task.isCancelled || stopped {
+-            return noteOutcome("failed")
++            noteOutcome("failed")
+         } catch {
+             noteOutcome("failed")
+-            guard readToken == token else { return }
++            guard readToken == token else { return false }
+             setLoadState(.failed(message: SessionsLoadWords.reason(for: error), busy: RosterRules.isGatewayBusy(error)))
+         }
++        return false
+     }
+ 
+     /// A read's answer onto the lists. [perf-returns] `topLimits`: a top page (§11.5), merged into the loaded rows
+@@ -2668,6 +2709,9 @@ final class SessionStore {
+     @ObservationIgnored var syncChanged: (() -> Void)?
+ 
+     func rebuild(notify: Bool = true, force: Bool = false) {
++        unreadContentInRebuild = true
++        unreadContentPassSeen = 0
++        defer { unreadContentInRebuild = false }
+         var byId: [String: SidebarSessionRow] = [:]
+         for row in recentPool + cron + messaging + archivedRows where byId[row.id] == nil { byId[row.id] = row }
+         rowsById = byId
+@@ -2748,6 +2792,8 @@ final class SessionStore {
+     }
+ 
+     isolated deinit {
+-        for task in [eventsTask, readInFlight, membershipTask, pollTask, latestFlushTask] { task?.cancel() }
++        for task in [eventsTask, readInFlight, membershipTask, pollTask, latestFlushTask, unreadContentRebuildTask] { task?.cancel() }
++        for task in unreadContentTasks.values { task.cancel() }
++        for task in projectInFlight.values { task.cancel() }
+     }
+ }
+diff --git a/HermesKit/Store/UiPreferencesSync.swift b/HermesKit/Store/UiPreferencesSync.swift
+index f5cd599..5bebae3 100644
+--- a/HermesKit/Store/UiPreferencesSync.swift
++++ b/HermesKit/Store/UiPreferencesSync.swift
+@@ -837,7 +837,7 @@ nonisolated final class LocalUiPreferencesChannel: UiPreferencesChannel, @unchec
+     private var adopting = false
+     private var pendingPush = false
+     private var debounceTask: Task<Void, Never>?
+-    private var pollTimer: Timer?
++    private var pollTask: Task<Void, Never>?
+     private var inFlight = false
+     private var closed = false
+     private var observers: [NSObjectProtocol] = []
+@@ -904,12 +904,18 @@ nonisolated final class LocalUiPreferencesChannel: UiPreferencesChannel, @unchec
+         closed = true
+         debounceTask?.cancel()
+         debounceTask = nil
+-        pollTimer?.invalidate()
+-        pollTimer = nil
++        pollTask?.cancel()
++        pollTask = nil
+         observers.forEach(NotificationCenter.default.removeObserver)
+         observers = []
+     }
+ 
++    isolated deinit {
++        debounceTask?.cancel()
++        pollTask?.cancel()
++        observers.forEach(NotificationCenter.default.removeObserver)
++    }
++
+     /// Triggers an immediate check for local file changes (if any) and HTTP pull (throttled unless `force`).
+     func pullSoon(force: Bool = false) {
+         guard !closed else { return }
+@@ -974,23 +980,19 @@ nonisolated final class LocalUiPreferencesChannel: UiPreferencesChannel, @unchec
+     }
+ 
+     private func restartLocalPoll() {
+-        pollTimer?.invalidate()
+-        pollTimer = nil
++        pollTask?.cancel()
++        pollTask = nil
+         guard !closed, localChannel != nil, localPollInterval > 0 else { return }
+-        let timer = Timer(timeInterval: localPollInterval, repeats: true) { [weak self] _ in
+-            MainActor.assumeIsolated {
+-                guard let self, !self.closed, self.localChannel != nil else { return }
+-                Task { @MainActor [weak self] in await self?.pollLocalIfChanged() }
+-            }
++        let interval = localPollInterval
++        pollTask = PowerPolls.loop(every: .seconds(interval), floor: .zero) { [weak self] in
++            guard let self, !self.closed, self.localChannel != nil else { return }
++            await self.pollLocalIfChanged()
+         }
+-        timer.tolerance = min(1.0, localPollInterval * 0.25)
+-        RunLoop.main.add(timer, forMode: .common)
+-        pollTimer = timer
+     }
+ 
+     private func pollLocalIfChanged() async {
+         guard !closed, !inFlight, let local = localChannel else { return }
+-        if localPollInterval >= 1, AppVisibility.shared.isOccludedOrAway { return }
++        if AppVisibility.shared.isOccludedOrAway { return }
+         let stat = await local.quickStat()
+         if localStatChecked && stat == lastLocalStat && !pendingPush { return }
+         await syncChannels(pushLocal: pendingPush, forceHTTP: false)
+diff --git a/HermesKit/Store/UnreadHistory.swift b/HermesKit/Store/UnreadHistory.swift
+index d4d85f4..d8ee053 100644
+--- a/HermesKit/Store/UnreadHistory.swift
++++ b/HermesKit/Store/UnreadHistory.swift
+@@ -3,14 +3,28 @@ import Foundation
+ /// Complete read-only presentation context for unread classification. A fixed tail can miss an earlier visible
+ /// reply or the prompt that began a bot exchange. Three Sessions reads at most are scheduled by the store.
+ nonisolated enum UnreadHistory {
++    static let defaultMaxPages = 3
++    static let defaultLimit = 100
++
++    @concurrent
++    static func read(client: any GatewayClient, session: String, profile: String,
++                     since: Double? = nil, maxPages: Int = defaultMaxPages, limit: Int = defaultLimit) async -> [JSONValue]? {
++        await readBounded(client: client, session: session, profile: profile, since: since,
++                          maxPages: maxPages, limit: limit)?.rows
++    }
++
+     @concurrent
+-    static func read(client: any GatewayClient, session: String, profile: String) async -> [JSONValue]? {
++    static func readBounded(client: any GatewayClient, session: String, profile: String,
++                            since: Double?, maxPages: Int = defaultMaxPages, limit: Int = defaultLimit) async -> UnreadHistoryPageResult? {
+         let path = "/api/sessions/\(HistoryRequest.encodePathSegment(session))/messages"
++        let pageCap = max(1, maxPages)
++        let pageLimit = max(1, limit)
+         var rows: [JSONValue] = []
+         var ids = Set<Int>()
+-        while !Task.isCancelled {
++        for _ in 0..<pageCap {
++            guard !Task.isCancelled else { return nil }
+             let query = [URLQueryItem(name: "profile", value: profile),
+-                         URLQueryItem(name: "limit", value: "200"), URLQueryItem(name: "offset", value: String(rows.count)),
++                         URLQueryItem(name: "limit", value: String(pageLimit)), URLQueryItem(name: "offset", value: String(rows.count)),
+                          URLQueryItem(name: "order", value: "latest"), URLQueryItem(name: "inline_images", value: "false")]
+             guard let data = try? await client.get(path, query), let root = try? JSONValue.parseFast(data),
+                   let page = root["messages"]?.array else { return nil }
+@@ -19,10 +33,15 @@ nonisolated enum UnreadHistory {
+             for message in page {
+                 if let id = HistoryPage.rowId(message), !ids.insert(id).inserted { return nil }
+             }
+-            if page.count == 200 && ids.count == previousCount { return nil }
++            if page.count >= pageLimit && ids.count == previousCount { return nil }
+             rows += page
+-            if page.count < 200 { break }
++            if page.count < pageLimit {
++                return Task.isCancelled ? nil : UnreadHistoryPageResult(rows: rows, complete: true)
++            }
++            if let since, page.contains(where: { ($0["timestamp"]?.double).map { $0.isFinite && $0 > 0 && $0 < since } == true }) {
++                return Task.isCancelled ? nil : UnreadHistoryPageResult(rows: rows, complete: false)
++            }
+         }
+-        return Task.isCancelled ? nil : rows
++        return Task.isCancelled ? nil : UnreadHistoryPageResult(rows: rows, complete: false)
+     }
+ }

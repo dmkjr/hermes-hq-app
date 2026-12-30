@@ -1,9 +1,12 @@
 import { say } from './dialogText'
-import { BrowserWindow, session } from 'electron'
-import { randomUUID } from 'node:crypto'
+import { BrowserWindow } from 'electron'
 import { authorizationPage } from './authorizationPage'
 import { accessHeaders, normalizeGateway } from './remoteAuth'
+import { blockSessionDownloads, PartitionPool } from './tileWindow'
 import type { AccessToken } from '../src/shared/gateways'
+
+// Minimum 2 distinct slots so consecutive sign-in flows never reuse the immediately preceding session object.
+const accessLoginPool = new PartitionPool('hq-login-', 2)
 
 const allowedTypes = new Set(['mainFrame', 'subFrame', 'xmlHttpRequest', 'script', 'stylesheet', 'image', 'other'])
 
@@ -60,12 +63,16 @@ export function accessSignIn(parent: BrowserWindow, address: string, token: Acce
         return false
       }
     }
-    const isolated = session.fromPartition('hq-login-' + randomUUID(), { cache: false })
+    const { session: isolated, release } = await accessLoginPool.acquire()
+    if (signal.aborted || done) {
+      release()
+      throw Error('Cancelled')
+    }
     isolated.setPermissionCheckHandler(() => false)
     isolated.setPermissionRequestHandler((_web, _perm, reply) => reply(false))
     isolated.setDevicePermissionHandler(() => false)
     isolated.setDisplayMediaRequestHandler((_request, reply) => reply(null))
-    isolated.on('will-download', (e) => e.preventDefault())
+    blockSessionDownloads(isolated)
     isolated.webRequest.onBeforeSendHeaders((details, respond) => {
       const target = URL.parse(details.url)
       const headers = { ...details.requestHeaders }
@@ -131,7 +138,7 @@ export function accessSignIn(parent: BrowserWindow, address: string, token: Acce
       timer = undefined
       if (!done) attempt.abort()
       isolated.webRequest.onBeforeSendHeaders(null)
-      void isolated.clearStorageData().catch(() => {})
+      release()
     })
     await popup.loadURL(url)
   }

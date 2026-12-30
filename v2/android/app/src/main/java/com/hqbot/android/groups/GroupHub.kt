@@ -29,6 +29,7 @@ internal class GroupHub(
     val selected: String,
     val demo: Boolean,
     val audio: RoomAudio? = null,
+    private val onRoomsChanged: () -> Unit = {},
     val directDraft: (String) -> Unit,
 ) {
     private val repository = GroupRepository(gateway)
@@ -423,6 +424,7 @@ internal class GroupHub(
                 catch (_: Exception) { false }
             } else true
             directory = opened.copy(rooms = listOf(result) + opened.rooms.filterNot { it.key == result.key })
+            onRoomsChanged()
             search = ""
             busy = false
             select(result)
@@ -641,6 +643,7 @@ internal class GroupHub(
     }
 
     private fun change(view: GroupView, work: suspend () -> Unit) = action(after = {
+        onRoomsChanged()
         readRoom(view.room, full = true)
         notice = "Group updated."
     }) {
@@ -664,7 +667,10 @@ internal class GroupHub(
         val renamed = name != room.name
         if (!writable) return
         action(after = {
-            if (renamed) readRoom(room, full = true)
+            if (renamed) {
+                onRoomsChanged()
+                readRoom(room, full = true)
+            }
             if (bookFor(room).hostedPhoto != picture) {
                 try { saveLocalPhoto(room, picture) }
                 catch (cancel: CancellationException) { throw cancel }
@@ -681,6 +687,7 @@ internal class GroupHub(
         }
     }
     fun applyMembership(review: List<BotMembership>) = action(after = {
+        onRoomsChanged()
         list()
         notice = if (review.size == 1) "Group updated." else "Updated ${review.size} groups."
     }) {
@@ -733,6 +740,7 @@ internal class GroupHub(
         restore(Draft())
         pane = GroupPane.Conversation
         directory = directory?.let { it.copy(rooms = it.rooms.filterNot { r -> r.key == key }) }
+        onRoomsChanged()
         list()
         notice = "Group disbanded."
     }) {

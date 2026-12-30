@@ -54,6 +54,11 @@ export class MemoTakes {
     this.file = new SealedFile(root, cipher, memoTakesFile)
     this.folder = join(root, memoTakesFile)
   }
+  private peekTakes(): readonly Saved[] {
+    const saved = this.file.peek() ?? []
+    if (!Array.isArray(saved)) throw Error('Could not read the unsent recordings.')
+    return saved
+  }
   private read(): Saved[] {
     const saved = this.file.read() ?? []
     if (!Array.isArray(saved)) throw Error('Could not read the unsent recordings.')
@@ -72,7 +77,7 @@ export class MemoTakes {
     )
       throw Error('Choose a valid chat.')
   }
-  private find(takes: Saved[], ref: TakeRef) {
+  private find(takes: readonly Saved[], ref: TakeRef) {
     this.check(ref)
     const owner = this.owner()
     return takes.find((take) => take.owner === owner && take.key === ref.key && take.profile === ref.profile)
@@ -82,19 +87,21 @@ export class MemoTakes {
     this.save(takes.filter((take) => !gone.includes(take)))
     for (const { id } of gone) rmSync(this.path(id), { force: true })
   }
-  list(): MemoTake[] {
-    const takes = this.read()
+  list(sweep = true): MemoTake[] {
+    const takes = this.peekTakes()
     // A quit between writing the audio and the list leaves a file that nothing can open.
-    const known = new Set(takes.map((take) => take.id))
-    if (existsSync(this.folder))
+    if (sweep && existsSync(this.folder)) {
+      const known = new Set(takes.map((take) => take.id))
       for (const name of readdirSync(this.folder))
         if (!known.has(name)) rmSync(this.path(name), { force: true })
+    }
     const owner = this.owner()
     return takes
       .filter((take) => take.owner === owner)
       .map(({ id: _id, owner: _owner, secret: _secret, details: _details, ...take }) => take)
   }
   perform(q: MemoTakeRequest): MemoTake[] {
+    if (q.action === 'list') return this.list(true)
     if (q.action === 'save') this.keep(q)
     else if (q.action === 'remove') {
       const takes = this.read()
@@ -105,8 +112,8 @@ export class MemoTakes {
       const take = this.find(takes, q)
       const taken = this.find(takes, { key: q.to, profile: q.profile })
       if (take && !taken) this.save(takes.map((row) => (row === take ? { ...row, key: q.to } : row)))
-    } else if (q.action !== 'list') throw Error('Unknown recording action.')
-    return this.list()
+    } else throw Error('Unknown recording action.')
+    return this.list(false)
   }
   private keep(q: Extract<MemoTakeRequest, { action: 'save' }>) {
     const takes = this.read()
@@ -167,7 +174,7 @@ export class MemoTakes {
   }
   /** Null when the recording is gone. A locked or damaged one throws, so it is never mistaken for an empty take. */
   open(ref: TakeRef): MemoClip | null {
-    const take = this.find(this.read(), ref)
+    const take = this.find(this.peekTakes(), ref)
     if (!take || !existsSync(this.path(take.id))) return null
     try {
       if (statSync(this.path(take.id)).size > maxBytes + 28) throw Error()

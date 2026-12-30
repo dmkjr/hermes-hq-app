@@ -200,9 +200,10 @@ function SingleBot({ bot, t }: { bot: Bot; t: Thread }) {
   }, [version])
 
   // Keep the docked list in place while refreshing it for the adjacent chat.
+  // Active-row filtering is derived in render from t.sid/t.requested/main; never re-fetch on activeKey changes.
   const live = useResource(
     async () => (archived ? undefined : fetchSessionsPage(owner, bot.id, 'live')),
-    [owner, bot.id, archived, version, activeKey],
+    [owner, bot.id, archived, version],
     docked,
   )
   const stored = useResource(async (signal) => {
@@ -218,7 +219,7 @@ function SingleBot({ bot, t }: { bot: Bot; t: Thread }) {
             cursor: page.cursor,
           }, includeRuns, signal)
     return { ...result, page }
-  }, [owner, bot.id, page, version, activeKey, sources?.runs], docked)
+  }, [owner, bot.id, page, version, sources?.runs], docked)
   const result = stored.value?.page === page ? stored.value : undefined
   const cursor = result?.next_cursor
   const busy = live.loading || stored.loading || searching || marking

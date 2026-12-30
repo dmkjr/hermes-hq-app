@@ -1,4 +1,5 @@
 import { uiText } from '../shared/localization'
+import { offVisibilityChange, onVisibilityChange, windowHidden } from '../windowVisibility'
 import { errorWords } from '../shared/errorWords'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import {
@@ -239,8 +240,22 @@ function Teammates({ rows, stale }: { rows: TeammateWait[]; stale: boolean }) {
   const bots = useHQ((s) => s.bots)
   const [now, tick] = useState(Date.now)
   useEffect(() => {
-    const timer = setInterval(() => tick(Date.now()), 30000)
-    return () => clearInterval(timer)
+    let timer: ReturnType<typeof setInterval> | undefined
+    const sync = () => {
+      if (timer !== undefined) {
+        clearInterval(timer)
+        timer = undefined
+      }
+      if (windowHidden()) return
+      tick(Date.now())
+      timer = setInterval(() => tick(Date.now()), 30000)
+    }
+    onVisibilityChange(sync)
+    sync()
+    return () => {
+      offVisibilityChange(sync)
+      if (timer !== undefined) clearInterval(timer)
+    }
   }, [])
   return (
     <>

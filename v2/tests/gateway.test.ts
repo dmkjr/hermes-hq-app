@@ -1314,22 +1314,25 @@ test('a warm transcript requires a current attach, exact replay fence, and no in
   assert.ok(!running.reuseHistory && !running.historyToken)
 })
 
-test('a page that beats resume cannot be certified by a later snapshot',async t=>{
+test('open reads the transcript strictly behind the resume replay fence without double-fetching',async t=>{
   let release!:()=>void
   const wait=new Promise<void>(resolve=>{release=resolve})
+  let resumed=false
   let pages=0
   const {service}=fixture(method=>{
-    if(method==='session.resume')return wait.then(settledSnapshot)
-    if(method==='session.transcript')return exactPage(++pages===1?'Stale':'Updated')
+    if(method==='session.resume')return wait.then(()=>{resumed=true;return settledSnapshot()})
+    if(method==='session.transcript'){pages++;return exactPage(resumed?'Updated':'Stale')}
     throw Error(method)
   })
   t.after(()=>service.close())
   const open=service.open({profile:'default',sid:'stored'})
   await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(pages,0)
   release()
   const page=await open
   assert.equal(page.rows[0].text,'Updated')
-  assert.equal(pages,2)
+  assert.equal(pages,1)
+  assert.ok(page.historyToken)
 })
 
 test('an unverified side chat never publishes an early page on a conflicting identity', async t=>{

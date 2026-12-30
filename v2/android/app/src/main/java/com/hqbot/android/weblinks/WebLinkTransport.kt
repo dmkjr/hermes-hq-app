@@ -1,5 +1,6 @@
 package com.hqbot.android.weblinks
 
+import java.io.Closeable
 import java.io.IOException
 import java.net.InetAddress
 import java.net.Proxy
@@ -71,8 +72,17 @@ internal class PreviewDns(
 }
 
 /** A fresh transport per preview owner. No gateway client, browser, global cookie store or disk cache. */
-internal class WebLinkTransport : PreviewTransport {
-    private val base by lazy { isolatedClient() }
+internal class WebLinkTransport : PreviewTransport, Closeable {
+    private val baseLazy = lazy { isolatedClient() }
+    private val base: OkHttpClient get() = baseLazy.value
+
+    override fun close() {
+        if (!baseLazy.isInitialized()) return
+        val client = baseLazy.value
+        client.dispatcher.cancelAll()
+        client.connectionPool.evictAll()
+        client.dispatcher.executorService.shutdown()
+    }
 
     override suspend fun read(url: HttpUrl): PreviewResponse {
         if (WebLinkPolicy.metadataUrl(url.toString()) != url) throw PreviewRefused()

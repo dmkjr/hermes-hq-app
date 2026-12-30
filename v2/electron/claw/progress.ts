@@ -1,13 +1,13 @@
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { record, string } from '../../src/shared/identity'
-import { chip, date, label, longField, parts, rows, safe, text } from './fields'
+import { chip, date, label, longField, parts, rows, safe, text, type Data } from './fields'
 import { body, row, screen, type Page } from './page'
 import { matches, type BoardRef } from './widget'
 import { chats } from './sessions'
 
 const method = 'progressCard.get'
-async function read(p: Page, ref: BoardRef) {
+export async function readProgressCard(p: Page, ref: BoardRef) {
   const data = await p.call(method, ref)
   const card = record(data.card)
   if ((data.card !== null && !Object.keys(card).length) || !matches(ref, card))
@@ -15,8 +15,14 @@ async function read(p: Page, ref: BoardRef) {
   return card
 }
 // The same card on its own page, beside a dashboard and inside its widget.
-export async function progressRows(p: Page, ref: BoardRef, linked = false, title = ref.sessionKey) {
-  const card = await read(p, ref)
+export async function progressRows(
+  p: Page,
+  ref: BoardRef,
+  linked = false,
+  title = ref.sessionKey,
+  loadCard?: (target: BoardRef) => Promise<Data>,
+) {
+  const card = await (loadCard ? loadCard(ref) : readProgressCard(p, ref))
   const steps = rows(card.steps)
   const revision = Number(card.revision)
   const markdown = string(card.markdown)
@@ -63,7 +69,7 @@ export async function progressRows(p: Page, ref: BoardRef, linked = false, title
           ],
           'Save the progress notes for ' + ref.sessionKey + '.',
           async (v) => {
-            const latest = await read(p, ref)
+            const latest = await readProgressCard(p, ref)
             if (!isDeepStrictEqual(card, latest))
               throw Error('The progress card changed. Refresh before saving.')
             const response = await p.call(

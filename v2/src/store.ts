@@ -6,7 +6,7 @@ import { PortraitHistory, portraitRetryDelays } from './shared/portraitHistory'
 import { applyDismissals, questionDigests } from './shared/questionDismissals'
 import { replyPictures } from './replyPictures'
 import { artifactThumbs } from './artifactThumbs'
-import { gatewayScope } from './sessionReads'
+import { clearProjectsSwr, clearProjectsSwrMatching, gatewayScope } from './sessionReads'
 import { noteTurn } from './turnMarks'
 import {
   displayIdle,
@@ -818,17 +818,55 @@ useHQ.subscribe((state, previous) => {
       'windowTabs',
       state.windowTabs.filter((tab) => !tab.draftKey),
     )
-  if (state.host !== previous.host) forgetMetadata()
   if (
     (state.host !== previous.host || state.gatewayTabs?.id !== previous.gatewayTabs?.id) &&
     (!previous.host ||
       gatewayScope(state.host, state.gatewayTabs?.id) !==
         gatewayScope(previous.host, previous.gatewayTabs?.id))
   ) {
+    forgetMetadata()
     replyPictures.clear()
-    if (previous.host) void memoRecovery.start(toast)
+    if (previous.host) {
+      const accountChanged =
+        (!!previous.host.account && !state.host?.account) ||
+        previous.host.account?.provider !== state.host?.account?.provider ||
+        previous.host.account?.user !== state.host?.account?.user ||
+        previous.host.favoriteAccountDigest !== state.host?.favoriteAccountDigest
+      const gatewaySwitchedOrRemoved = !state.host || previous.host.gatewayId !== state.host.gatewayId
+      if (accountChanged || gatewaySwitchedOrRemoved) {
+        const prevTab = previous.gatewayTabs?.id
+        const prevGw = previous.host.gatewayId
+        const prevDigest = previous.host.favoriteAccountDigest
+        const prevUser = previous.host.account?.user
+        clearProjectsSwr(gatewayScope(previous.host, prevTab))
+        clearProjectsSwrMatching((parsed) => {
+          if (gatewaySwitchedOrRemoved && ((prevTab && parsed[0] === prevTab) || (prevGw && parsed[1] === prevGw))) {
+            return true
+          }
+          if (accountChanged) {
+            if (prevGw && parsed[1] === prevGw) return true
+            if (prevDigest && parsed[3] === prevDigest) return true
+            if (prevUser && parsed[5] === prevUser) return true
+          }
+          return false
+        })
+      }
+      void memoRecovery.start(toast)
+    }
     artifactThumbs.clear()
     set({ taskChats: new Map(), sideUnread: readSideUnread(state.host) })
+  }
+  if (previous.gatewayTabs?.gateways?.length && state.gatewayTabs !== previous.gatewayTabs) {
+    const activeIds = new Set((state.gatewayTabs?.gateways ?? []).map((g) => g.id))
+    const removed = previous.gatewayTabs.gateways.filter((g) => !activeIds.has(g.id))
+    if (removed.length) {
+      const removedIds = new Set(removed.map((g) => g.id))
+      clearProjectsSwrMatching(
+        (parsed) =>
+          (typeof parsed[0] === 'string' && removedIds.has(parsed[0])) ||
+          (typeof parsed[1] === 'string' && removedIds.has(parsed[1])),
+      )
+    }
   }
   const hash = state.host?.favoriteAccountDigest
   const board = state.prefs.quickBoard
@@ -1733,6 +1771,7 @@ export async function changeBotHandle(bot: Bot, confirmation: string, next: stri
     warning = true
   } finally {
     forgetMetadata()
+    clearProjectsSwr(gatewayScope(s.host, s.gatewayTabs?.id))
   }
   try {
     pref(renamePreferences(s.prefs, profile, next, s.host?.gatewayId, s.quickNativeGateway))
@@ -1834,6 +1873,7 @@ export async function removeBot(bot: Bot, confirmation: string) {
     if (key.startsWith('hq.draft:' + prefix)) localStorage.removeItem(key)
   forgetCardEdits(id)
   forgetMetadata()
+  clearProjectsSwr(gatewayScope(get().host, get().gatewayTabs?.id))
   const omit = <T>(values: Record<string, T>) =>
     Object.fromEntries(Object.entries(values).filter(([key]) => key !== id && !key.startsWith(prefix)))
   const drop = (values: string[]) => values.filter((value) => value !== id && !value.startsWith(prefix))
@@ -2968,7 +3008,7 @@ function flushDeltas(only?: string) {
         metaOnly &&
         (!sameThreadMeta(old, next) ||
           stepLine(old) !== stepLine(next) ||
-          batch.some((ev) => ev.type !== 'message.delta'))
+          batch.some((ev) => !isStreamDelta(ev)))
       )
         metaOnly = false
     }
@@ -5188,23 +5228,22 @@ export async function exportChat(
   }
 }
 let refreshTimer = 0
-let refreshDue = 0
-let lastRefresh = 0
-// The first change shows at once and a burst shares the next read. A hidden
-// window still keeps the Dock count right, only less often.
+let roomsDirty = false
+let previewsDirtyAll = false
+const HIDDEN_PREVIEW_MS = 30_000
+const VISIBLE_PREVIEW_MS = 1000
+// The first change shows promptly while visible, and a hidden window still keeps
+// the Dock count current at a calm 30s cadence instead of polling every burst.
 function planPreviews() {
-  const now = Date.now()
-  const due = Math.max(now + 850, lastRefresh + (windowHidden() ? 30_000 : 6000))
-  if (refreshTimer && refreshDue <= due) return
-  clearTimeout(refreshTimer)
-  refreshDue = due
+  if (refreshTimer) return
+  const hidden = windowHidden()
+  const delay = hidden ? HIDDEN_PREVIEW_MS : VISIBLE_PREVIEW_MS
   refreshTimer = window.setTimeout(() => {
     refreshTimer = 0
-    lastRefresh = Date.now()
     const profiles = [...changedProfiles]
     changedProfiles.clear()
-    void refreshPreviews(profiles)
-  }, due - now)
+    if (profiles.length) void refreshPreviews(profiles, undefined, undefined, hidden)
+  }, delay)
 }
 const changedProfiles = new Set<string>()
 let groupTimer = 0
@@ -5671,8 +5710,13 @@ export function receive(ev: DesktopEvent) {
   if (ev.kind === 'awake') {
     if (canReconnect() && navigator.onLine && !windowHidden()) void loadRoster('recover')
     else if (get().status === 'online') {
-      if (!windowHidden()) void refreshPreviews()
-      void syncGroups()
+      if (!windowHidden()) {
+        void refreshPreviews()
+        void syncGroups()
+      } else {
+        roomsDirty = true
+        previewsDirtyAll = true
+      }
     }
     return
   }
@@ -5806,11 +5850,16 @@ export function receive(ev: DesktopEvent) {
     if (ev.tasks || ev.jobs || ev.projects) return
     if (ev.rooms) {
       if (ev.profile === 'default') {
-        clearTimeout(groupTimer)
-        groupTimer = window.setTimeout(() => void syncGroups(), 350)
+        if (windowHidden()) {
+          roomsDirty = true
+        } else {
+          clearTimeout(groupTimer)
+          groupTimer = window.setTimeout(() => void syncGroups(), 350)
+        }
       }
       return
     }
+    // Always invalidate immediately on event arrival; throttle fetches while hidden.
     previewEpochs.set(ev.profile, (previewEpochs.get(ev.profile) ?? 0) + 1)
     verifiedPreviews.delete(ev.profile)
     changedProfiles.add(ev.profile)
@@ -6127,18 +6176,27 @@ export function receive(ev: DesktopEvent) {
 }
 
 let checking = false
+let allowHiddenRefresh = false
 const pendingPreviews = new Map<string, Bot | undefined>()
 export async function refreshPreviews(
   profiles?: string[],
   roster?: Map<string, Bot>,
   baseline?: { bot: Bot; thread?: Thread },
+  allowHidden = false,
 ) {
   if (get().status !== 'online') return
+  if (allowHidden) allowHiddenRefresh = true
   for (const id of profiles ?? get().bots.map((bot) => bot.id)) pendingPreviews.set(id, roster?.get(id))
   if (checking) return
   checking = true
   try {
     while (pendingPreviews.size && get().status === 'online') {
+      if (windowHidden() && !allowHiddenRefresh) {
+        for (const id of pendingPreviews.keys()) changedProfiles.add(id)
+        pendingPreviews.clear()
+        break
+      }
+      allowHiddenRefresh = false
       const before = baseline?.bot ?? activeBot(),
         opened = baseline?.thread ?? current()
       baseline = undefined
@@ -6396,9 +6454,33 @@ export function start() {
   // A first launch may end in setup before a roster is available.
   if (!existingSettings && !installation) save('whatsNew', highlightsRelease)
   const stop = window.hq.listen(receive)
+  let hiddenSince: number | undefined
   const flushOnVisibility = () => {
     flushDeltas()
-    if (windowHidden()) flushPersistence()
+    if (windowHidden()) {
+      hiddenSince ??= Date.now()
+      clearTimeout(refreshTimer)
+      refreshTimer = 0
+      if (changedProfiles.size) planPreviews()
+      clearTimeout(groupTimer)
+      flushPersistence()
+      return
+    }
+    clearTimeout(refreshTimer)
+    refreshTimer = 0
+    if (previewsDirtyAll) {
+      previewsDirtyAll = false
+      changedProfiles.clear()
+      void refreshPreviews()
+    } else if (changedProfiles.size) {
+      const profiles = [...changedProfiles]
+      changedProfiles.clear()
+      void refreshPreviews(profiles)
+    }
+    if (roomsDirty) {
+      roomsDirty = false
+      void syncGroups()
+    }
   }
   onVisibilityChange(flushOnVisibility)
   window.addEventListener('pagehide', flushPersistence)
@@ -6682,29 +6764,37 @@ export function start() {
     if (s.prefs.muteUntil !== old.prefs.muteUntil) expireMutes()
   })
   expireMutes()
+  const FOCUS_REFRESH_COOLDOWN_MS = 12_000
   let lastCheck = Date.now()
   let pendingFocus: number | undefined
-  const refreshAfterIdle = () => {
+  const refreshAfterIdle = (fromVisibility = false) => {
     window.clearTimeout(pendingFocus)
     if (windowHidden()) return
     expireMutes()
-    // Coalesce focus and visibility events without dropping a change from another device.
-    const remaining = 500 - (Date.now() - lastCheck)
-    if (remaining > 0) {
-      pendingFocus = window.setTimeout(refreshAfterIdle, remaining)
+    const awayMs = hiddenSince !== undefined ? Date.now() - hiddenSince : 0
+    const bypassCooldown = awayMs >= 5000
+    if (!bypassCooldown && Date.now() - lastCheck < FOCUS_REFRESH_COOLDOWN_MS) {
+      if (fromVisibility) hiddenSince = undefined
       return
     }
+    hiddenSince = undefined
     lastCheck = Date.now()
     void refreshRosterPreviews()
     void syncGroups()
   }
   const onFocus = () => {
     readVisibleChats()
-    refreshAfterIdle()
+    refreshAfterIdle(false)
   }
+  const onVisibilityFocus = () => {
+    if (windowHidden()) return
+    readVisibleChats()
+    refreshAfterIdle(true)
+  }
+  const onResumedInteraction = () => refreshAfterIdle(false)
   window.addEventListener('focus', onFocus)
-  onVisibilityChange(onFocus)
-  document.addEventListener(resumedInteraction, refreshAfterIdle)
+  onVisibilityChange(onVisibilityFocus)
+  document.addEventListener(resumedInteraction, onResumedInteraction)
   let backoff = 0
   let reconnect: ReturnType<typeof setTimeout> | undefined
   const canAttemptNow = (s: State) =>
@@ -6820,12 +6910,15 @@ export function start() {
     clearInterval(rooms)
     clearTimeout(refreshTimer)
     refreshTimer = 0
+    allowHiddenRefresh = false
+    roomsDirty = false
+    previewsDirtyAll = false
     changedProfiles.clear()
     pendingPreviews.clear()
     clearTimeout(groupTimer)
     window.clearTimeout(pendingFocus)
     window.removeEventListener('focus', onFocus)
-    offVisibilityChange(onFocus)
-    document.removeEventListener(resumedInteraction, refreshAfterIdle)
+    offVisibilityChange(onVisibilityFocus)
+    document.removeEventListener(resumedInteraction, onResumedInteraction)
   }
 }

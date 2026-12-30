@@ -11,6 +11,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs'
+import { appendFile, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { record, string } from '../src/shared/identity'
 import { redactDiagnostic, redactLogLine } from '../src/shared/diagnosticRedactor'
@@ -80,6 +81,13 @@ export class AppDiagnostics {
   onLine?: (category: string, message: string, gateway?: string) => void
   private held = ''
   private timer?: NodeJS.Timeout
+  private flushScheduled = false
+  private logQueue: Promise<void> = Promise.resolve()
+  private pendingErrors?: Entry[]
+  private errorsScheduled = false
+  private errorsGen = 0
+  private errorsQueue: Promise<void> = Promise.resolve()
+  private cachedHosts?: { at: number; fn: () => string[]; list: string[]; ttl: number }
   constructor(
     readonly dir: string,
     private version: string,
@@ -103,7 +111,8 @@ export class AppDiagnostics {
     this.crashes = this.load<Crash>('crashes.json')
       .filter((row) => typeof row.kind === 'string' && Number.isFinite(row.at))
       .slice(-20)
-    this.store('errors.json', [])
+    this.errorsGen++
+    this.storeSync('errors.json', [])
     // The mark is removed on a normal quit. One still there means the last run ended some other way.
     const mark = join(dir, 'running')
     try {
@@ -132,55 +141,141 @@ export class AppDiagnostics {
       return []
     }
   }
-  private store(name: string, rows: unknown[]) {
+  private storeSync(name: string, rows: unknown[]) {
     try {
       writeFileSync(join(this.dir, name), JSON.stringify(rows), { mode: 0o600 })
     } catch {
       /* This launch only. */
     }
   }
+  private scheduleStoreErrors() {
+    this.pendingErrors = this.errors.slice()
+    this.errorsGen++
+    if (this.errorsScheduled) return
+    this.errorsScheduled = true
+    queueMicrotask(() => {
+      this.errorsScheduled = false
+      const snapshot = this.pendingErrors
+      this.pendingErrors = undefined
+      if (!snapshot) return
+      const gen = this.errorsGen
+      const payload = JSON.stringify(snapshot)
+      const target = join(this.dir, 'errors.json')
+      const temp = `${target}.${gen}.tmp`
+      this.errorsQueue = this.errorsQueue.then(async () => {
+        if (gen !== this.errorsGen) return
+        try {
+          await writeFile(temp, payload, { mode: 0o600 })
+          if (gen !== this.errorsGen) {
+            await rm(temp, { force: true }).catch(() => {})
+            return
+          }
+          await rename(temp, target)
+        } catch {
+          await rm(temp, { force: true }).catch(() => {})
+          /* This launch only. */
+        }
+      })
+    })
+  }
+  private flushPendingErrorsSync() {
+    this.errorsScheduled = false
+    this.errorsGen++
+    const snapshot = this.pendingErrors
+    this.pendingErrors = undefined
+    if (snapshot) this.storeSync('errors.json', snapshot)
+  }
   /** Addresses of saved gateways, masked wherever an error names one. */
   hosts: () => string[] = () => []
-  private wash(text: string) {
-    let hosts: string[] = []
+  private sanitizedHosts(): string[] {
+    const now = this.now()
+    const cached = this.cachedHosts
+    if (cached && cached.fn === this.hosts && now - cached.at < cached.ttl) return cached.list
     try {
-      hosts = this.hosts()
+      const list = this.hosts().filter((host) => host.length > 3 && host !== 'localhost' && host !== '127.0.0.1')
+      this.cachedHosts = { at: now, fn: this.hosts, list, ttl: 5000 }
+      return list
     } catch {
       /* The saved gateways are locked. */
+      this.cachedHosts = { at: now, fn: this.hosts, list: [], ttl: 1000 }
+      return []
     }
+  }
+  private wash(text: string) {
+    const hosts = this.sanitizedHosts()
     let line = redactLogLine(text)
       // A quoted phrase in an error is what someone wrote, not the error's own words.
       .replace(/(["“‘])(?:[^"“”‘’\n]*\s){2}[^"“”‘’\n]*(["”’])/g, '$1[redacted]$2')
-    for (const host of hosts)
-      if (host.length > 3 && host !== 'localhost' && host !== '127.0.0.1')
-        line = line.replaceAll(host, '[address]')
+    for (const host of hosts) line = line.replaceAll(host, '[address]')
     return line
   }
   closed() {
     if (!this.running) return
     this.note('launch', 'quit')
+    this.flushSync()
+    this.flushPendingErrorsSync()
     rmSync(join(this.dir, 'running'), { force: true })
+  }
+  private emitNote(category: string, washedMessage: string, gateway?: string, shared?: string, flushNow = false) {
+    if (!this.running) return
+    this.line(category, washedMessage)
+    if (flushNow) this.flushSync()
+    else this.scheduleFlush()
+    if (this.onLine) {
+      const out = shared === undefined ? washedMessage : this.wash(shared)
+      this.onLine(category, tagIds(out), gateway)
+    }
   }
   note(category: string, message: string, gateway?: string, shared = message) {
     if (!this.running) return
-    this.line(category, this.wash(message))
-    this.flush()
-    this.onLine?.(category, tagIds(this.wash(shared)), gateway)
+    const washed = this.wash(message)
+    this.emitNote(category, washed, gateway, shared === message ? undefined : shared)
   }
   /** A detailed line. It isn't even built while Detailed Logging is off. */
   trace(category: string, message: () => string, gateway?: string) {
     if (!this.detailed || !this.running) return
     const text = tagIds(this.wash(message()))
     this.line(category, text)
-    if (this.held.length >= 16 * 1024) this.flush()
-    else this.timer ??= setTimeout(() => this.flush(), 5000).unref()
+    if (this.held.length >= 16 * 1024) this.scheduleFlush()
+    else this.timer ??= setTimeout(() => this.scheduleFlush(), 5000).unref()
     this.onLine?.(category, text, gateway)
   }
   private line(category: string, text: string) {
     this.held +=
       iso(this.now()) + ' [' + category + '] ' + text.replace(/\s*\n\s*/g, ' ⏎ ').slice(0, 4000) + '\n'
   }
-  private flush() {
+  private scheduleFlush() {
+    clearTimeout(this.timer)
+    this.timer = undefined
+    if (this.flushScheduled || !this.held || this.failedWrite) return
+    this.flushScheduled = true
+    queueMicrotask(() => this.drainAsync())
+  }
+  private drainAsync() {
+    this.flushScheduled = false
+    clearTimeout(this.timer)
+    this.timer = undefined
+    const lines = this.held
+    this.held = ''
+    if (!lines || this.failedWrite) return
+    this.logQueue = this.logQueue.then(async () => {
+      if (this.failedWrite) return
+      try {
+        try {
+          const st = await stat(this.log)
+          if (st.size > rollAt) await rename(this.log, join(this.dir, 'app.1.log'))
+        } catch {
+          /* Log file does not exist yet. */
+        }
+        await appendFile(this.log, lines, { mode: 0o600 })
+      } catch {
+        // A full disk must never interrupt a chat.
+        this.failedWrite = true
+      }
+    })
+  }
+  private flushSync() {
+    this.flushScheduled = false
     clearTimeout(this.timer)
     this.timer = undefined
     const lines = this.held
@@ -206,20 +301,19 @@ export class AppDiagnostics {
     this.recent = this.recent.filter((at) => now - at < 60_000)
     if (this.recent.length >= 60) return
     this.recent.push(now)
-    const entry = { message: this.wash(where + ': ' + text), at: this.now() }
+    const washed = this.wash(where + ': ' + text)
+    const entry = { message: washed, at: this.now() }
     this.errors.push(entry)
     if (this.errors.length > 100) this.errors.shift()
-    this.store('errors.json', this.errors)
-    this.note('error', where + ': ' + text, gateway, where.replace(/[^\w.-]/g, '') + ' failed')
+    this.scheduleStoreErrors()
+    this.emitNote('error', washed, gateway, where.replace(/[^\w.-]/g, '') + ' failed')
   }
   crash(kind: string, reason: string, code?: number, at = this.now(), version = this.version) {
-    this.crashes = [
-      ...this.crashes,
-      { kind, reason: this.wash(reason).slice(0, 4000), code, at, version },
-    ].slice(-20)
-    this.store('crashes.json', this.crashes)
+    const washedReason = this.wash(reason).slice(0, 4000)
+    this.crashes = [...this.crashes, { kind, reason: washedReason, code, at, version }].slice(-20)
+    this.storeSync('crashes.json', this.crashes)
     const exit = code === undefined ? '' : ' · exit ' + code
-    this.note('crash', kind + ' · ' + reason + exit, undefined, kind + ' · ' + version + exit)
+    this.emitNote('crash', this.wash(kind + ' · ' + reason + exit), undefined, kind + ' · ' + version + exit, true)
   }
   hang() {
     this.hangs.push(this.now())
@@ -261,6 +355,8 @@ export class AppDiagnostics {
     address?: string
     reports?: DiagnosticReport[]
   }): Omit<DiagnosticsView, 'logging'> {
+    this.flushSync()
+    this.flushPendingErrorsSync()
     const link = this.connections.get(q.gateway)
     const mine = this.crashes.filter((row) => row.version === this.version)
     const last = this.crashes.at(-1)
@@ -367,7 +463,7 @@ export class AppDiagnostics {
   }
   saveSettings(next: { detailed: boolean; performance: boolean }) {
     this.detailed = next.detailed
-    this.store('settings.json', [next])
+    this.storeSync('settings.json', [next])
   }
   private text({ sections, errors, earlier, reports }: Omit<DiagnosticsView, 'text' | 'logging'>) {
     const lines = ['HQ diagnostics', iso(this.now()), '']
@@ -425,10 +521,59 @@ export class AppDiagnostics {
   }
   /** The files Share Logs sends, already redacted. */
   files(): string[] {
-    this.flush()
+    this.flushSync()
+    this.flushPendingErrorsSync()
     return ['app.log', 'app.1.log', 'crashes.json']
       .map((name) => join(this.dir, name))
       .filter((path) => existsSync(path))
+  }
+}
+
+const MAX_IPS_BYTES = 8 * 1024 * 1024
+const MAX_REPORT_CACHE = 32
+const reportCache = new Map<string, { stamp: string; report: DiagnosticReport | null }>()
+
+function putReportCache(path: string, stamp: string, report: DiagnosticReport | null) {
+  reportCache.delete(path)
+  reportCache.set(path, { stamp, report })
+  if (reportCache.size > MAX_REPORT_CACHE) {
+    const oldest = reportCache.keys().next().value
+    if (oldest !== undefined) reportCache.delete(oldest)
+  }
+}
+
+function parseSystemReport(raw: string, at: number): DiagnosticReport | null {
+  try {
+    const cut = raw.indexOf('\n')
+    if (cut < 0) return null
+    const head = record(JSON.parse(raw.slice(0, cut)))
+    const body = record(JSON.parse(raw.slice(cut + 1)))
+    const exception = record(body.exception)
+    const images = Array.isArray(body.usedImages)
+      ? body.usedImages.map((image) => string(record(image).name))
+      : []
+    const threads = Array.isArray(body.threads) ? body.threads.map(record) : []
+    const crashed = threads.find((thread) => thread.triggered === true)
+    const frames = Array.isArray(crashed?.frames) ? crashed.frames.slice(0, 30).map(record) : []
+    const text = [
+      'Version ' + string(head.app_version),
+      [string(exception.type), string(exception.signal), string(record(body.termination).indicator)]
+        .filter(Boolean)
+        .join(' · '),
+      ...frames.map(
+        (frame, i) =>
+          i +
+          ' ' +
+          (images[Number(frame.imageIndex)] || '?') +
+          ' ' +
+          (string(frame.symbol) || '+' + frame.imageOffset),
+      ),
+    ]
+      .map(redactLogLine)
+      .join('\n')
+    return { kind: 'macOS crash report', at, text }
+  } catch {
+    return null
   }
 }
 
@@ -442,47 +587,81 @@ export function systemReports(dir: string, app: string, limit = 3): DiagnosticRe
   }
   const rows = names
     .flatMap((name) => {
+      const path = join(dir, name)
       try {
-        return [{ path: join(dir, name), at: statSync(join(dir, name)).mtimeMs }]
+        const st = statSync(path)
+        return [{ path, at: st.mtimeMs, size: st.size }]
       } catch {
         return []
       }
     })
     .sort((a, b) => b.at - a.at)
     .slice(0, limit)
-  return rows.flatMap(({ path, at }) => {
+  return rows.flatMap(({ path, at, size }) => {
+    if (size > MAX_IPS_BYTES) return []
+    const stamp = `${at}:${size}`
+    const cached = reportCache.get(path)
+    if (cached && cached.stamp === stamp) {
+      reportCache.delete(path)
+      reportCache.set(path, cached)
+      return cached.report ? [cached.report] : []
+    }
     try {
-      if (statSync(path).size > 8 * 1024 * 1024) return []
-      const raw = readFileSync(path, 'utf8')
-      const cut = raw.indexOf('\n')
-      const head = record(JSON.parse(raw.slice(0, cut)))
-      const body = record(JSON.parse(raw.slice(cut + 1)))
-      const exception = record(body.exception)
-      const images = Array.isArray(body.usedImages)
-        ? body.usedImages.map((image) => string(record(image).name))
-        : []
-      const threads = Array.isArray(body.threads) ? body.threads.map(record) : []
-      const crashed = threads.find((thread) => thread.triggered === true)
-      const frames = Array.isArray(crashed?.frames) ? crashed.frames.slice(0, 30).map(record) : []
-      const text = [
-        'Version ' + string(head.app_version),
-        [string(exception.type), string(exception.signal), string(record(body.termination).indicator)]
-          .filter(Boolean)
-          .join(' · '),
-        ...frames.map(
-          (frame, i) =>
-            i +
-            ' ' +
-            (images[Number(frame.imageIndex)] || '?') +
-            ' ' +
-            (string(frame.symbol) || '+' + frame.imageOffset),
-        ),
-      ]
-        .map(redactLogLine)
-        .join('\n')
-      return [{ kind: 'macOS crash report', at, text }]
+      const report = parseSystemReport(readFileSync(path, 'utf8'), at)
+      putReportCache(path, stamp, report)
+      return report ? [report] : []
     } catch {
       return []
     }
   })
+}
+
+/** Non-blocking async variant of systemReports with bounded reads and event-loop yields between reports. */
+export async function systemReportsAsync(dir: string, app: string, limit = 3): Promise<DiagnosticReport[]> {
+  let names: string[]
+  try {
+    names = (await readdir(dir)).filter((name) => name.startsWith(app) && name.endsWith('.ips'))
+  } catch {
+    return []
+  }
+  const entries = (
+    await Promise.all(
+      names.map(async (name) => {
+        const path = join(dir, name)
+        try {
+          const st = await stat(path)
+          return { path, at: st.mtimeMs, size: st.size }
+        } catch {
+          return undefined
+        }
+      }),
+    )
+  )
+    .filter((row): row is { path: string; at: number; size: number } => !!row)
+    .sort((a, b) => b.at - a.at)
+    .slice(0, limit)
+
+  const out: DiagnosticReport[] = []
+  for (const { path, at, size } of entries) {
+    if (size > MAX_IPS_BYTES) continue
+    const stamp = `${at}:${size}`
+    const cached = reportCache.get(path)
+    if (cached && cached.stamp === stamp) {
+      reportCache.delete(path)
+      reportCache.set(path, cached)
+      if (cached.report) out.push(cached.report)
+      continue
+    }
+    try {
+      const raw = await readFile(path, 'utf8')
+      if (Buffer.byteLength(raw) > MAX_IPS_BYTES) continue
+      const report = parseSystemReport(raw, at)
+      putReportCache(path, stamp, report)
+      if (report) out.push(report)
+    } catch {
+      /* Ignore unreadable or removed report. */
+    }
+    await new Promise<void>((resolve) => setImmediate(resolve))
+  }
+  return out
 }

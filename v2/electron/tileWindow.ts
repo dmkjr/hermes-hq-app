@@ -23,6 +23,95 @@ export function allowedDesktopFile(url: string, type: string, entry: string) {
   return allowedTileRequest(url, dirname(entry))
 }
 
+type PooledSlot = {
+  name: string
+  session: Electron.Session
+  cleaning?: Promise<void>
+}
+
+const downloadBlocked = new WeakSet<Electron.Session>()
+
+export function blockSessionDownloads(site: Electron.Session) {
+  if (downloadBlocked.has(site)) return
+  downloadBlocked.add(site)
+  site.on('will-download', (event) => event.preventDefault())
+}
+
+export async function scrubSession(site: Electron.Session) {
+  await Promise.allSettled([
+    typeof site.clearData === 'function' ? site.clearData() : Promise.resolve(),
+    typeof site.clearStorageData === 'function' ? site.clearStorageData() : Promise.resolve(),
+    typeof site.clearCache === 'function' ? site.clearCache() : Promise.resolve(),
+    typeof site.clearAuthCache === 'function' ? site.clearAuthCache() : Promise.resolve(),
+    typeof site.closeAllConnections === 'function' ? site.closeAllConnections() : Promise.resolve(),
+  ])
+}
+
+/**
+ * Bounded reusable non-persistent Chromium StoragePartition pool.
+ * Electron has no session.destroy(), so minting a fresh UUID partition per open leaks native memory forever.
+ * Slots are never shared concurrently and are scrubbed on release before reuse.
+ */
+export class PartitionPool {
+  private free: PooledSlot[] = []
+  private total = 0
+  constructor(
+    private prefix: string,
+    private minDistinct = 1,
+  ) {}
+
+  async acquire(): Promise<{ name: string; session: Electron.Session; release: () => void }> {
+    let slot: PooledSlot
+    if (this.free.length > 0 && this.total >= this.minDistinct) {
+      slot = this.free.shift()!
+    } else {
+      this.total++
+      const name = this.prefix + randomUUID()
+      slot = { name, session: session.fromPartition(name, { cache: false }) }
+    }
+    if (slot.cleaning) {
+      await slot.cleaning
+      slot.cleaning = undefined
+    }
+    let released = false
+    const release = () => {
+      if (released) return
+      released = true
+      const cleaning = scrubSession(slot.session).finally(() => {
+        if (slot.cleaning === cleaning) slot.cleaning = undefined
+      })
+      slot.cleaning = cleaning
+      this.free.push(slot)
+    }
+    return { name: slot.name, session: slot.session, release }
+  }
+
+  acquireSync(): { name: string; session: Electron.Session; release: () => void } {
+    const idx = this.total >= this.minDistinct ? this.free.findIndex((s) => !s.cleaning) : -1
+    let slot: PooledSlot
+    if (idx >= 0) {
+      slot = this.free.splice(idx, 1)[0]
+    } else {
+      this.total++
+      const name = this.prefix + randomUUID()
+      slot = { name, session: session.fromPartition(name, { cache: false }) }
+    }
+    let released = false
+    const release = () => {
+      if (released) return
+      released = true
+      const cleaning = scrubSession(slot.session).finally(() => {
+        if (slot.cleaning === cleaning) slot.cleaning = undefined
+      })
+      slot.cleaning = cleaning
+      this.free.push(slot)
+    }
+    return { name: slot.name, session: slot.session, release }
+  }
+}
+
+const tileWindowPool = new PartitionPool('hq-tile-window-')
+
 export class TileWindow {
   private current?: { id: string; window: BrowserWindow; generation: number; visible: boolean }
   constructor(private emit: (event: TileWindowEvent) => void) {}
@@ -44,12 +133,12 @@ export class TileWindow {
       const rendererDir = resolve(__dirname, '../renderer')
       const entryFile = join(rendererDir, 'tiles.html')
       const entryURL = pathToFileURL(entryFile).href
-      const isolated = session.fromPartition('hq-tile-window-' + randomUUID(), { cache: false })
+      const { session: isolated, release } = await tileWindowPool.acquire()
       isolated.setPermissionCheckHandler(() => false)
       isolated.setPermissionRequestHandler((_web, _permission, reply) => reply(false))
       isolated.setDevicePermissionHandler(() => false)
       isolated.setDisplayMediaRequestHandler((_request, reply) => reply(null))
-      isolated.on('will-download', (event) => event.preventDefault())
+      blockSessionDownloads(isolated)
       isolated.webRequest.onBeforeRequest((details, done) => {
         done({ cancel: !allowedTileRequest(details.url, rendererDir) })
       })
@@ -128,7 +217,7 @@ export class TileWindow {
       window.once('closed', () => {
         clearInterval(visibilityCheck)
         isolated.webRequest.onBeforeRequest(null)
-        void isolated.clearStorageData().catch(() => {})
+        release()
         if (this.current === child) this.current = undefined
         this.emit({ id: child.id, state: 'closed', generation: child.generation })
       })

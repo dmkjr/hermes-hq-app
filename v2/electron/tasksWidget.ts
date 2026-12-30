@@ -137,7 +137,12 @@ export class TasksWidget {
   private accounts?: Map<string, Listed>
   private sources = new Map<string, TasksSource>()
   private work = new Map<string, Promise<unknown>>()
+  private dirtyRefresh = new Map<
+    string,
+    { name: string; words: WidgetWords; source: TasksSource; scheduled: Promise<void> }
+  >()
   private watching: FSWatcher[] = []
+  private watchTimers = new Set<ReturnType<typeof setTimeout>>()
   private retry?: ReturnType<typeof setTimeout>
   private round?: ReturnType<typeof setInterval>
   private stopped = false
@@ -158,10 +163,12 @@ export class TasksWidget {
   /** One read or save for each gateway at a time, so no tick is ever sent twice. */
   private each<T>(account: string, work: () => Promise<T>) {
     const next = (this.work.get(account) ?? Promise.resolve()).then(work, work)
-    this.work.set(
-      account,
-      next.catch(() => {}),
-    )
+    const tracked = next
+      .catch(() => {})
+      .finally(() => {
+        if (this.work.get(account) === tracked) this.work.delete(account)
+      })
+    this.work.set(account, tracked)
     return next
   }
   private async save(name: string, data: string) {
@@ -202,9 +209,19 @@ export class TasksWidget {
       try {
         this.watching.push(
           watch(this.path(name), (_event, file) => {
+            if (this.stopped) return
             if (name === 'tasks' && file && file !== 'wanted.json') return
-            clearTimeout(timer)
-            timer = setTimeout(act, 60)
+            if (timer) {
+              clearTimeout(timer)
+              this.watchTimers.delete(timer)
+            }
+            const next = setTimeout(() => {
+              this.watchTimers.delete(next)
+              if (!this.stopped) act()
+            }, 60)
+            next.unref?.()
+            timer = next
+            this.watchTimers.add(next)
           }),
         )
       } catch {
@@ -221,7 +238,11 @@ export class TasksWidget {
   stop() {
     this.stopped = true
     clearTimeout(this.retry)
+    this.retry = undefined
     clearInterval(this.round)
+    this.round = undefined
+    for (const timer of this.watchTimers) clearTimeout(timer)
+    this.watchTimers.clear()
     for (const row of this.watching.splice(0)) row.close()
   }
   /** Finishes what is ticked. A pass that already did leaves nothing here to do. */
@@ -279,9 +300,36 @@ export class TasksWidget {
   }
 
   /** A window's words and its way to the gateway. Reads the list and writes what the widgets show. */
-  async refresh(account: string, name: string, words: WidgetWords, source: TasksSource) {
+  refresh(account: string, name: string, words: WidgetWords, source: TasksSource) {
     const key = widgetKey(account)
     this.sources.set(key, source)
+    const pending = this.dirtyRefresh.get(key)
+    if (pending) {
+      pending.name = name
+      pending.words = words
+      pending.source = source
+      return pending.scheduled
+    }
+    const entry = { name, words, source, scheduled: Promise.resolve() }
+    if (this.work.has(key)) {
+      this.dirtyRefresh.set(key, entry)
+      entry.scheduled = this.each(key, async () => {
+        this.dirtyRefresh.delete(key)
+        if (!entry.source.current()) return
+        await this.serial(async () => {
+          const accounts = await this.open()
+          const old = accounts.get(key)
+          accounts.set(key, {
+            name: text(entry.name),
+            state: old?.state ?? 'noList',
+            views: old?.views ?? [],
+            words: entry.words,
+          })
+        })
+        await this.pass(key)
+      })
+      return entry.scheduled
+    }
     return this.each(key, async () => {
       if (!source.current()) return
       await this.serial(async () => {

@@ -2,16 +2,23 @@ import UIKit
 
 /// These transient shortcuts belong to the current gateway and stay out of the tab registry.
 @MainActor final class MoreUpdates {
+    /// Reuse OpenClaw update probe results across tab switches within this TTL.
+    static let cacheTTL: TimeInterval = 300
     private var visible = false
     private var probe: Task<Void, Never>?
     private weak var clawClient: (any GatewayClient)?
     private var handshake: OpenClawHandshakeInfo?
+    private var lastProbeAt: Date?
     private var gatewayUpdate = false
     private var pluginCount = 0
 
     func setVisible(_ visible: Bool) {
         self.visible = visible
-        if !visible { reset() }
+        if !visible {
+            // Cancel only any in-flight probe; retain cached update results across tab switches.
+            probe?.cancel()
+            probe = nil
+        }
     }
 
     private func reset() {
@@ -19,23 +26,31 @@ import UIKit
         probe = nil
         clawClient = nil
         handshake = nil
+        lastProbeAt = nil
         gatewayUpdate = false
         pluginCount = 0
     }
 
     // More reloads when a connection finishes negotiating. Read once per visible
-    // connection, including when the handshake completes after opening More.
+    // connection (and reuse across tab switches within `cacheTTL`), including when the
+    // handshake completes after opening More.
     private func refresh(_ client: any GatewayClient, info: OpenClawHandshakeInfo, in host: MoreViewController) {
-        guard clawClient !== client || handshake != info else { return }
-        reset()
-        clawClient = client
-        handshake = info
+        if clawClient === client && handshake == info {
+            if probe != nil { return }
+            if let lastProbeAt, Date().timeIntervalSince(lastProbeAt) < Self.cacheTTL { return }
+        } else {
+            reset()
+            clawClient = client
+            handshake = info
+        }
         probe = Task { [weak self, weak host] in
             async let status = Self.read("update.status", client, allowed: info.supportsMethod("update.status")
                                          && info.hasScope("operator.admin"))
             async let list = Self.read("plugins.list", client, allowed: client.openClawMarketplace.plugins)
             let (update, inventory) = await (status, list)
             guard !Task.isCancelled, let self, let host, clawClient === client else { return }
+            self.probe = nil
+            self.lastProbeAt = Date()
             gatewayUpdate = update?["updateAvailable"]?.object != nil
             pluginCount = (inventory?["plugins"]?.array ?? []).count { item in
                 item["installed"]?.bool == true && item["updateAvailable"]?.bool == true

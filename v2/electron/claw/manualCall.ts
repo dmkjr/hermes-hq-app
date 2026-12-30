@@ -14,21 +14,43 @@ export function rpcParams(raw: string): Data {
   return value as Data
 }
 const visible = 128000
+const copyInlineLimit = 768 * 1024
 const response = (method: string, answer: unknown) => {
   const whole = JSON.stringify(scrub(answer, 0, true) ?? null, null, 2)
-  return screen(method, (page) =>
+  return screen(method, (page) => {
+    const large = whole.length > copyInlineLimit
+    const copyAction =
+      large && page.host.copy
+        ? page.edit(
+            'Copy response',
+            method,
+            [],
+            'Copy the full scrubbed response to the clipboard.',
+            async () => {
+              await page.host.copy!(whole)
+              return 'Response copied.'
+            },
+            { grant: 'read' },
+          )
+        : undefined
     page.group('Response', [
       {
-        ...body('Response', whole.slice(0, visible)),
+        ...body('Response', whole.slice(0, visible), copyAction),
         detail:
           whole.length > visible
-            ? 'Secrets hidden. This is the first part. Copy response takes all of it.'
+            ? copyAction || !large
+              ? 'Secrets hidden. This is the first part. Copy response takes all of it.'
+              : 'Secrets hidden. This response was truncated to fit.'
             : 'Secrets hidden',
         ours: true,
-        copy: { label: 'Copy response', text: whole },
+        ...(!large
+          ? { copy: { label: 'Copy response', text: whole } }
+          : !copyAction
+            ? { copy: { label: 'Copy response', text: whole.slice(0, visible) } }
+            : {}),
       },
-    ]),
-  )
+    ])
+  })
 }
 export function manualCall(
   p: Page,

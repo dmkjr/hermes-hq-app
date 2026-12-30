@@ -35,17 +35,20 @@ private class PluginApi(
 
 @Composable internal fun DiscoverPlugins(m: HqModel) {
     if (m.engine == Engine.OPENCLAW) return
-    val gateway = m.api ?: return
+    val gateway = m.workspaceApi() ?: return
+    val accountId = m.account?.key ?: return
     val roster = m.pluginRoster()
-    val needed = m.nav.page in setOf("more", "edit-tabs", "plugin-pages") ||
-        m.savedPins.any(::isPluginPageDestination) || isPluginPageDestination(m.nav.page)
+    val direct = m.nav.page == "plugin-pages" || isPluginPageDestination(m.nav.page)
+    val needed = direct || m.nav.page in setOf("more", "edit-tabs") ||
+        m.savedPins.any(::isPluginPageDestination)
     val active = m.inForeground && m.online && !m.credentialsForm
-    LaunchedEffect(gateway, roster, needed, active) {
+    LaunchedEffect(accountId, m.workEpoch, roster, needed, active) {
         if (!active || !needed || roster.isEmpty()) return@LaunchedEffect
+        if (!direct) kotlinx.coroutines.delay(400)
         val source = PluginApi(gateway, roster)
         try {
             val index = discoverPluginPages(source)
-            if (m.api === gateway && m.currentGateway(gateway) && m.pluginRoster() == roster) {
+            if (m.currentGateway(gateway) && m.pluginRoster() == roster) {
                 m.acceptPluginPages(index)
             }
         } catch (e: CancellationException) {

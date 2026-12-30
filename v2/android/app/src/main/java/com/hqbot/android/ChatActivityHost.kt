@@ -40,8 +40,8 @@ private class ActivityCursor {
 }
 
 @Composable internal fun WithChatTeam(m: HqModel, content: @Composable () -> Unit) {
-    val access = m.teamAccess()
-    val data = m.chat?.activity
+    val state by remember(m) { derivedStateOf { m.teamAccess() to m.chat?.activity } }
+    val (access, data) = state
     val controller = if (access != null && data != null) rememberChatTeam(m, access, data) else null
     // Keep the subtree stable while a snapshot attaches or the connection changes.
     CompositionLocalProvider(LocalChatTeam provides controller) { content() }

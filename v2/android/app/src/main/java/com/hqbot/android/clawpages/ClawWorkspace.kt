@@ -273,7 +273,7 @@ private fun WorkspaceBody(route: String, profile: String, reader: () -> ClawRead
                     state = root.tabList, contentPadding = PaddingValues(horizontal = gutter),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    itemsIndexed(root.children) { index, child ->
+                    itemsIndexed(root.children, key = { index, child -> "tab:$index:${child.link.title}" }) { index, child ->
                         FilterChip(selected = root.selected == index, onClick = {
                             focus.clearFocus()
                             root.selected = index
@@ -384,7 +384,7 @@ private fun WorkspaceList(
                             modifier = Modifier.semantics { contentDescription = "${page.filterName}, show all" },
                             label = { Text("All") })
                     }
-                    itemsIndexed(tags) { _, label ->
+                    itemsIndexed(tags, key = { _, label -> "tag:$label" }) { _, label ->
                         FilterChip(selected = filter == label, onClick = { frame.filter = if (label == filter) null else label },
                             label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 208.dp)) })
                     }
@@ -406,7 +406,9 @@ private fun WorkspaceList(
                         }
                     }
                     page.layout == ClawLayout.Gallery -> {
-                        itemsIndexed(block.rows.chunked(columns)) { _, cards ->
+                        itemsIndexed(block.rows.chunked(columns), key = { idx, cards ->
+                            "gallery:${block.title}:$idx:${cards.firstOrNull()?.label.orEmpty()}"
+                        }) { _, cards ->
                             Row(Modifier.fillMaxWidth().padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                                 cards.forEach { card ->
                                     Box(Modifier.weight(1f)) { ClawListRow(card, true, true, open, reader) }
@@ -417,8 +419,10 @@ private fun WorkspaceList(
                     }
                     else -> {
                         val cards = page.layout == ClawLayout.Board
-                        item { ClawHeading(if (cards) "${block.title} · ${block.rows.size}" else block.title) }
-                        itemsIndexed(block.rows) { i, row ->
+                        item(key = "heading:${block.title}") { ClawHeading(if (cards) "${block.title} · ${block.rows.size}" else block.title) }
+                        itemsIndexed(block.rows, key = { i, row ->
+                            "row:${block.title}:$i:${row.label}:${row.detail.orEmpty()}"
+                        }) { i, row ->
                             if (cards && i > 0) Spacer(Modifier.height(8.dp))
                             ClawListRow(row, cards || i == 0, cards || i == block.rows.lastIndex, open, reader)
                         }

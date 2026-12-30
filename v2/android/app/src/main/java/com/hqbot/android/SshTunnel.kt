@@ -239,6 +239,7 @@ internal class SshTunnel(private val signIn: SshSignIn) : SocketFactory(), Close
         if (!retired.compareAndSet(false, true)) return
         client.dispatcher.cancelAll()
         client.connectionPool.evictAll()
+        client.dispatcher.executorService.shutdown()
         link?.disconnect()
         link = null
     }

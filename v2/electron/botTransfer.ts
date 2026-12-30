@@ -16,10 +16,11 @@ type Call = {
 }
 /** One gateway. Refusals reject with GatewayHttpError and carry the gateway's own sentence. */
 export type TransferEnd = (call: Call) => Promise<Record<string, unknown>>
-export type TransferTiming = { sleep: (ms: number) => Promise<void> }
+export type TransferTiming = { sleep: (ms: number) => Promise<void>; now?: () => number }
 
 const pack = '/api/ops/transfer/pack'
 const profiles = '/api/ops/transfer/profiles'
+const followDeadlineMs = 30 * 60_000
 // In base64 this stays under the largest reply the app reads from a gateway.
 const chunk = 4 * 1024 * 1024
 const damaged = 'The copy did not arrive complete. Nothing was added. Try again.'
@@ -126,6 +127,7 @@ export async function transferOffer(source: TransferEnd, target: TransferEnd): P
 export class BotTransfer {
   job?: TransferJob
   private stop?: AbortController
+  private closed?: AbortController
   private run?: { target: TransferEnd; id: string }
   private copied?: Promise<void>
   private swept = -Infinity
@@ -139,9 +141,11 @@ export class BotTransfer {
       address, phase: 'packing', created: [], failed: [], messagingOff: [], routinesPaused: 0, signIns: [],
     }
     const stop = new AbortController()
-    const before = { job: this.job, run: this.run }
+    const closed = new AbortController()
+    const before = { job: this.job, run: this.run, closed: this.closed }
     this.job = job
     this.stop = stop
+    this.closed = closed
     this.run = undefined
     let copied: Promise<void>
     try {
@@ -153,12 +157,13 @@ export class BotTransfer {
         throw Error('The bots on this gateway changed. Open this page again.')
       if (names.some((name) => nameProblem(name, names, offer.taken)))
         throw Error('One of the new names is already used there. Choose another name.')
-      copied = this.copy(job, target, choices, stop.signal)
+      copied = this.copy(job, target, choices, stop.signal, closed.signal)
     } catch (error) {
       Object.assign(this, before)
       throw error
     }
     this.copied = copied.catch((error) => {
+      if (closed.signal.aborted && job.phase === 'adding') return
       job.phase = stop.signal.aborted ? 'cancelled' : 'failed'
       if (!stop.signal.aborted) job.error = explained(error)
     })
@@ -170,9 +175,16 @@ export class BotTransfer {
   /** Stops a copy that is closing with its window, and gives it a moment to delete its archive. */
   async close(limit = 5000) {
     this.cancel()
+    this.closed?.abort()
     let timer: NodeJS.Timeout | undefined
-    if (this.job && ['packing', 'copying'].includes(this.job.phase))
-      await Promise.race([this.copied, new Promise((resolve) => { timer = setTimeout(resolve, limit) })])
+    if (this.job && ['packing', 'copying', 'adding'].includes(this.job.phase))
+      await Promise.race([
+        this.copied,
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, limit)
+          timer.unref?.()
+        }),
+      ])
     clearTimeout(timer)
   }
   /** Deletes archives an earlier copy left behind. Called when the gateway connects. */
@@ -204,7 +216,13 @@ export class BotTransfer {
     }
   }
 
-  private async copy(job: TransferJob, target: TransferEnd, choices: TransferChoice[], signal: AbortSignal) {
+  private async copy(
+    job: TransferJob,
+    target: TransferEnd,
+    choices: TransferChoice[],
+    signal: AbortSignal,
+    closeSignal: AbortSignal,
+  ) {
     let archive = ''
     let sent: { size: number; upload: string }
     const packed: { name: string; signIns: string[] }[] = []
@@ -234,7 +252,8 @@ export class BotTransfer {
       profiles: choices.map((choice) => ({ archive_root: choice.id, name: choice.name })),
       request_key: key, size: sent.size, upload_id: sent.upload,
     })
-    const done = await this.follow(target, id)
+    const done = await this.follow(target, id, closeSignal)
+    if (!done) return
     const result = record(done.result)
     this.run = { target, id }
     job.created = rows(result.created).map(record).filter((row) => row.pending !== true).map((row) => string(row.name)).filter(Boolean)
@@ -340,14 +359,33 @@ export class BotTransfer {
       // No answer. Follow the run by its id to learn whether it began.
     }
   }
-  private async follow(target: TransferEnd, id: string) {
+  private async follow(target: TransferEnd, id: string, closeSignal: AbortSignal) {
+    const now = () => this.timing.now?.() ?? Date.now()
+    const began = now()
+    const deadline = began + followDeadlineMs
     for (let misses = 0; ; ) {
-      await this.timing.sleep(1000)
+      if (closeSignal.aborted) return undefined
+      const elapsed = now() - began
+      const delay = elapsed < 30_000 ? 1000 : elapsed < 5 * 60_000 ? 2000 : 5000
       try {
-        const now = await target({ path: profiles + '/status', query: { action_id: id } })
+        await stopped(this.timing.sleep(delay), closeSignal)
+      } catch {
+        if (closeSignal.aborted) return undefined
+        throw Error('The hosted agent stopped before it added every bot.')
+      }
+      if (closeSignal.aborted) return undefined
+      if (now() >= deadline) {
+        this.run = { target, id }
+        if (this.job) this.job.undo = 'ready'
+        throw Error('The hosted agent took too long to finish adding the bots. Check the hosted agent, or undo the copy.')
+      }
+      try {
+        const reply = await target({ path: profiles + '/status', query: { action_id: id } })
+        if (closeSignal.aborted) return undefined
         misses = 0
-        if (now.interrupted === true || now.running !== true) return now
+        if (reply.interrupted === true || reply.running !== true) return reply
       } catch (error) {
+        if (closeSignal.aborted) return undefined
         if (status(error) === 404) throw Error('The hosted agent did not start adding the bots. Nothing was added.')
         if (++misses > 30) {
           this.run = { target, id }

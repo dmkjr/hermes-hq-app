@@ -4,9 +4,12 @@ import { canOpenWork } from '../shared/availability'
 import { cardLine, cardRunning, indexCards, type ChatCard } from '../shared/kanbanCards'
 import { get, navigate, set, useHQ } from '../store'
 import { offVisibilityChange, onVisibilityChange, windowHidden } from '../windowVisibility'
+import { useVisibleInterval } from '../useVisibleInterval'
 import { watchActivity } from './activityReads'
 import { useChatVisibility } from './useChatVisibility'
 import './helpers.css'
+
+export const KANBAN_STARTUP_DELAY_MS = 2500
 
 // The Kanban store is shared across profiles. One reader feeds the open chat and Sessions,
 // independently of message generation (a card must never enable Stop or queue a message).
@@ -34,9 +37,10 @@ export function useKanbanCards() {
         const next = indexCards(rows)
         if (JSON.stringify(get().chatCards.cards) !== JSON.stringify(next.cards)) set({ chatCards: next })
         watch([...new Set(next.cards.map((card) => card.board))].sort())
-        return next.cards.some(cardRunning) ? 10000 : 20000
+        return next.running.size > 0 ? 20_000 : next.cards.length > 0 ? 45_000 : 60_000
       },
       () => true,
+      KANBAN_STARTUP_DELAY_MS,
     )
     const stop = window.hq.listen((event) => {
       if (event.kind === 'awake' || event.kind === 'boardChanged') reader.refresh()
@@ -65,12 +69,10 @@ export function CardList({ cards, profile, threadKey }: {
   const [now, tick] = useState(Date.now)
   const { visible } = useChatVisibility(threadKey)
   const running = cards.some(cardRunning)
-  useEffect(() => {
-    if (!visible || !running) return
-    tick(Date.now())
-    const timer = setInterval(() => tick(Date.now()), 1000)
-    return () => clearInterval(timer)
-  }, [visible, running])
+  useVisibleInterval(() => tick(Date.now()), visible && running ? 1000 : null, {
+    runOnVisible: true,
+    runImmediately: true,
+  })
   return (
     <div className="helpers">
       {cards.map((card) => {

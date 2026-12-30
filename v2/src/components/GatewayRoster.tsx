@@ -1,7 +1,8 @@
 import { uiText } from '../shared/localization'
-import { useEffect, useState, type DragEvent, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type DragEvent, type ReactNode } from 'react'
 import { ArrowDown, ArrowUp, ChevronDown, ChevronRight, EyeOff, Info, KeyRound, MessageCircle, MoreHorizontal, Pencil, RefreshCw, Server, Settings2, Shapes, Zap } from 'lucide-react'
 import { pref, set, toast, useHQ } from '../store'
+import { startVisibleInterval } from '../useVisibleInterval'
 import { windowHidden, onVisibilityChange, offVisibilityChange } from '../windowVisibility'
 import { Button, anchor, keyboardContext, Menu, useResource, type Action, type MenuPoint } from './ui'
 import { LinkedFace, openLinkedBot, openLinkedProfile } from './LinkedBots'
@@ -23,6 +24,9 @@ import type { Bot } from '../shared/types'
 import { errorText } from '../shared/identity'
 import { moveGateway } from '../shared/rosterView'
 
+export const GATEWAY_ROSTER_STARTUP_DELAY_MS = 1200
+const GATEWAY_ROSTER_FOCUS_COOLDOWN_MS = 15_000
+
 // The shared strip owns the opt-in and the gateway labels. Rows only navigate
 // to the owning window. Messages, editors and permissions stay there.
 export function useOtherGateways() {
@@ -31,27 +35,68 @@ export function useOtherGateways() {
   const enabled = !!names.length
   const own = shared?.gateways.find((g) => g.id === shared.id)?.name ?? ''
   const ids = JSON.stringify(names.map((g) => g.id))
+  const started = useRef(false)
+  const startupPending = useRef(true)
+  const lastReload = useRef(0)
   const { value, error, reload } = useResource(
-    async () => (!enabled || windowHidden() ? [] : window.hq.call('gatewayDirectory', { refresh: false })),
+    async (signal) => {
+      if (!enabled || windowHidden()) return []
+      if (!started.current) {
+        started.current = true
+        startupPending.current = true
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, GATEWAY_ROSTER_STARTUP_DELAY_MS)
+          signal.addEventListener(
+            'abort',
+            () => {
+              clearTimeout(timer)
+              resolve()
+            },
+            { once: true },
+          )
+        })
+        if (signal.aborted || windowHidden()) return []
+      }
+      startupPending.current = false
+      lastReload.current = Date.now()
+      return window.hq.call('gatewayDirectory', { refresh: false })
+    },
     [ids],
     true,
   )
   useEffect(() => {
-    if (!enabled) return
-    const refresh = () => {
-      if (!windowHidden() && document.hasFocus()) reload()
+    if (!enabled) {
+      started.current = false
+      startupPending.current = true
+      return
     }
-    const timer = setInterval(refresh, 25_000)
+    const refresh = () => {
+      if (!windowHidden() && document.hasFocus()) {
+        startupPending.current = false
+        lastReload.current = Date.now()
+        reload()
+      }
+    }
+    const onFocus = () => {
+      if (windowHidden() || !document.hasFocus() || startupPending.current) return
+      if (Date.now() - lastReload.current < GATEWAY_ROSTER_FOCUS_COOLDOWN_MS) return
+      refresh()
+    }
+    const stopPoll = startVisibleInterval(refresh, 25_000, { runOnVisible: false })
     const stop = window.hq.listen((event) => {
-      if (event.kind === 'gatewayRosterChanged' && !windowHidden()) reload()
+      if (event.kind === 'gatewayRosterChanged' && !windowHidden()) {
+        startupPending.current = false
+        lastReload.current = Date.now()
+        reload()
+      }
     })
-    window.addEventListener('focus', refresh)
-    onVisibilityChange(refresh)
+    window.addEventListener('focus', onFocus)
+    onVisibilityChange(onFocus)
     return () => {
       stop()
-      clearInterval(timer)
-      window.removeEventListener('focus', refresh)
-      offVisibilityChange(refresh)
+      stopPoll()
+      window.removeEventListener('focus', onFocus)
+      offVisibilityChange(onFocus)
     }
   }, [enabled, reload])
   return { enabled, own, names, sections: value, error, reload }

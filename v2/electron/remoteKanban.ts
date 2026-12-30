@@ -145,10 +145,29 @@ export function remoteKanban(
   writable: () => boolean = () => true,
 ) {
   const secret = randomBytes(32)
-  let queue: Promise<unknown> = Promise.resolve()
-  const serialized = <T>(fn: () => Promise<T>): Promise<T> => {
-    const work = queue.catch(() => {}).then(fn)
-    queue = work
+  const chatCardsTtlMs = 5_000
+  let writeQueue: Promise<unknown> = Promise.resolve()
+  let writeEpoch = 0
+  let chatCardsCache: { identity: string; epoch: number; at: number; cards: ChatCard[] } | undefined
+  let chatCardsFlight: { identity: string; epoch: number; promise: Promise<ChatCard[]> } | undefined
+  const invalidateChatCards = () => {
+    chatCardsCache = undefined
+    chatCardsFlight = undefined
+  }
+  const serializedWrite = <T>(fn: () => Promise<T>): Promise<T> => {
+    writeEpoch++
+    invalidateChatCards()
+    const work = writeQueue.catch(() => {}).then(async () => {
+      writeEpoch++
+      invalidateChatCards()
+      try {
+        return await fn()
+      } finally {
+        writeEpoch++
+        invalidateChatCards()
+      }
+    })
+    writeQueue = work
     return work
   }
 
@@ -199,28 +218,60 @@ export function remoteKanban(
 
   // The default Bot rarely changes. Read it at most once a minute, and say nothing when it cannot be read.
   let settings: { identity: string; at: number; fallback?: string } | undefined
+  let settingsFlight: { identity: string; promise: Promise<string | undefined> } | undefined
   async function defaultBot(profile: string) {
     const identity = ensureOwner(profile)
     if (settings?.identity === identity && Date.now() - settings.at < 60_000) return settings.fallback
-    const raw = await json(profile, '/orchestration').catch(() => undefined)
-    const fallback = raw && string(raw.default_assignee).trim()
-    settings = { identity, at: Date.now(), fallback }
-    return fallback
+    if (settingsFlight?.identity === identity) return settingsFlight.promise
+    const flight = json(profile, '/orchestration')
+      .catch(() => undefined)
+      .then((raw) => {
+        const fallback = raw && string(raw.default_assignee).trim()
+        if ((owner('default') ?? owner(profile)) === identity) {
+          settings = { identity, at: Date.now(), fallback }
+        }
+        return fallback
+      })
+    const entry = { identity, promise: flight }
+    settingsFlight = entry
+    try {
+      return await flight
+    } finally {
+      if (settingsFlight === entry) settingsFlight = undefined
+    }
   }
 
   async function readBoardInfo(profile: string, choice: string | undefined, archived: boolean, offset: number): Promise<BoardInfo> {
     const identity = ensureOwner(profile)
-    const listed = await json(profile, '/boards')
+    const listedPromise = json(profile, '/boards')
+    const optimisticSlug = choice && validBoard(choice) ? choice : undefined
+    const optimisticBoardPromise = optimisticSlug
+      ? json(profile, '/board', 'GET', {
+          ...(optimisticSlug !== 'default' ? { board: optimisticSlug } : {}),
+          ...(archived ? { include_archived: 'true' } : {}),
+        }).then(
+          (value) => ({ ok: true as const, value }),
+          (error: unknown) => ({ ok: false as const, error }),
+        )
+      : undefined
+    const fallbackPromise = defaultBot(profile)
+    const [listed, fallback] = await Promise.all([listedPromise, fallbackPromise])
     const boards = rows(listed.boards)
       .map((b) => ({ slug: string(b.slug), name: safe(b.name, 90) || string(b.slug) }))
       .filter((b) => !!b.slug)
     const current = string(listed.current) || 'default'
     const slug = choice && boards.some((b) => b.slug === choice) ? choice : boards.some((b) => b.slug === current) ? current : 'default'
-    const raw = await json(profile, '/board', 'GET', {
-      ...(slug !== 'default' ? { board: slug } : {}),
-      ...(archived ? { include_archived: 'true' } : {}),
-    })
-    const fallback = await defaultBot(profile)
+    let raw: Row
+    if (optimisticBoardPromise && slug === optimisticSlug) {
+      const outcome = await optimisticBoardPromise
+      if (!outcome.ok) throw outcome.error
+      raw = outcome.value
+    } else {
+      raw = await json(profile, '/board', 'GET', {
+        ...(slug !== 'default' ? { board: slug } : {}),
+        ...(archived ? { include_archived: 'true' } : {}),
+      })
+    }
     const all = boardTasks(raw, archived)
     const page = all.slice(offset, offset + 500)
     const instance = digest(identity, 'board-instance', slug)
@@ -240,11 +291,12 @@ export function remoteKanban(
   async function readTaskDetail(profile: string, board: string, tid: string) {
     const identity = ensureOwner(profile)
     const query = board && board !== 'default' ? { board } : undefined
-    const raw = await json(profile, `/tasks/${seg(tid)}`, 'GET', query)
-    const logRes = await json(profile, `/tasks/${seg(tid)}/log`, 'GET', { ...(query ?? {}), tail: '20000' }).catch(
+    const rawPromise = json(profile, `/tasks/${seg(tid)}`, 'GET', query)
+    const logPromise = json(profile, `/tasks/${seg(tid)}/log`, 'GET', { ...(query ?? {}), tail: '20000' }).catch(
       () => ({ content: '' }),
     )
-    const fallback = await defaultBot(profile)
+    const fallbackPromise = defaultBot(profile)
+    const [raw, logRes, fallback] = await Promise.all([rawPromise, logPromise, fallbackPromise])
     const task = record(raw.task)
     const comments = rows(raw.comments)
     const events = rows(raw.events)
@@ -324,14 +376,36 @@ export function remoteKanban(
     return { detail, rawTask: task, attachments }
   }
 
+  const readProjects = (profile: string) =>
+    json(profile, '/projects', 'GET')
+      .catch(() => undefined)
+      .then((found) =>
+        (Array.isArray(found?.projects) ? found.projects : [])
+          .slice(0, 200)
+          .map(record)
+          .map((p) => ({ id: string(p.id), name: safe(p.name, 120) }))
+          .filter((p) => p.id && p.id.length <= 128 && p.name),
+      )
+
   return {
-    agentBoard: (q: AgentOps['agentBoard'][0]): Promise<BoardInfo> =>
-      serialized(async () => {
-        if ([q.newBoard, q.create, q.manage].filter((v) => v != null).length > 1)
-          throw Error('Choose one board operation.')
-        if (q.create?.assignee && !profiles.known(q.create.assignee))
-          throw Error('Choose an existing Bot.')
-        const offset = Number.isInteger(q.offset) && (q.offset ?? 0) >= 0 ? q.offset! : 0
+    agentBoard: async (q: AgentOps['agentBoard'][0]): Promise<BoardInfo> => {
+      if ([q.newBoard, q.create, q.manage].filter((v) => v != null).length > 1)
+        throw Error('Choose one board operation.')
+      if (q.create?.assignee && !profiles.known(q.create.assignee))
+        throw Error('Choose an existing Bot.')
+      const offset = Number.isInteger(q.offset) && (q.offset ?? 0) >= 0 ? q.offset! : 0
+      if (!q.newBoard && !q.create && !q.manage) {
+        if (q.choices) {
+          const [result, projects] = await Promise.all([
+            readBoardInfo(q.profile, q.board, q.archived === true, offset),
+            readProjects(q.profile),
+          ])
+          result.projects = projects
+          return result
+        }
+        return readBoardInfo(q.profile, q.board, q.archived === true, offset)
+      }
+      return serializedWrite(async () => {
         if (q.newBoard) {
           if (!writable()) throw Error('This board is read only.')
           const slug = q.newBoard.slug,
@@ -432,26 +506,25 @@ export function remoteKanban(
           saved = { id, status: status || 'unconfirmed', replayed: false }
           if (lane === 'ready' && validTaskId(id)) await nudge(q.profile, info.board)
         }
-        const result = await readBoardInfo(q.profile, q.board, q.archived === true, offset)
-        if (q.choices) {
-          const found = await json(q.profile, '/projects', 'GET').catch(() => undefined)
-          result.projects = (Array.isArray(found?.projects) ? found.projects : []).slice(0, 200).map(record)
-            .map((p) => ({ id: string(p.id), name: safe(p.name, 120) })).filter((p) => p.id && p.id.length <= 128 && p.name)
-        }
+        const [result, projects] = q.choices
+          ? await Promise.all([readBoardInfo(q.profile, q.board, q.archived === true, offset), readProjects(q.profile)])
+          : [await readBoardInfo(q.profile, q.board, q.archived === true, offset), undefined]
+        if (projects) result.projects = projects
         return saved ? { ...result, saved } : result
-      }),
+      })
+    },
 
-    agentTask: (q: AgentOps['agentTask'][0]): Promise<TaskDetail> =>
-      serialized(async () => {
-        if (!validTaskId(q.id)) throw Error('Select a card on this board.')
-        const board = q.board || 'default'
-        const query = board !== 'default' ? { board } : undefined
-        if (!q.change) return (await readTaskDetail(q.profile, board, q.id)).detail
+    agentTask: async (q: AgentOps['agentTask'][0]): Promise<TaskDetail> => {
+      if (!validTaskId(q.id)) throw Error('Select a card on this board.')
+      const board = q.board || 'default'
+      const query = board !== 'default' ? { board } : undefined
+      if (!q.change) return (await readTaskDetail(q.profile, board, q.id)).detail
+      return serializedWrite(async () => {
         if (!writable()) throw Error('This board is read only.')
         const { detail, rawTask } = await readTaskDetail(q.profile, board, q.id)
-        if (q.change.revision !== detail.revision)
+        if (q.change!.revision !== detail.revision)
           throw Error('The task changed. Refresh before editing it.')
-        const c = q.change
+        const c = q.change!
         const currentStatus = string(rawTask.status) || 'todo'
         const archivedAction = currentStatus === 'archived' && (c.action === 'delete' || c.action === 'restore')
         const activeAction =
@@ -588,7 +661,8 @@ export function remoteKanban(
           throw Error('Unknown task action.')
         }
         return (await readTaskDetail(q.profile, board, q.id)).detail
-      }),
+      })
+    },
 
     agentCardEstimate: async (q: AgentOps['agentCardEstimate'][0]): Promise<CardEstimate> => {
       if (!validTaskId(q.id)) throw Error('Select a card on this board.')
@@ -632,45 +706,75 @@ export function remoteKanban(
       return { name: safe(file.filename, 200) || 'attachment', data: data.toString('base64') }
     },
 
-    agentChatCards: async ({ profile }: AgentOps['agentChatCards'][0]): Promise<ChatCard[]> => {
-      ensureOwner(profile)
-      const listed = await json(profile, '/boards')
-      const slugs = rows(listed.boards).map((b) => string(b.slug)).filter(Boolean)
-      const cards: ChatCard[] = []
-      const active = new Set(['running', 'review', 'ready', 'todo', 'scheduled'])
-      let next = 0
-      async function worker() {
-        while (next < slugs.length) {
-          const slug = slugs[next++]
-          const raw = await json(profile, '/board', 'GET', slug !== 'default' ? { board: slug } : undefined).catch(() => undefined)
-          if (!raw) continue
-          const all = boardTasks(raw, false)
-          const byId = new Map(all.map((t) => [string(t.id), t]))
-          for (const task of all) {
-            const sid = string(task.session_id)
-            const status = string(task.status)
-            if (!sid || !active.has(status)) continue
-            if ((status === 'todo' || status === 'scheduled') && !string(task.assignee)) continue
-            const waitingOn =
-              status === 'todo' && Array.isArray(task.parents)
-                ? task.parents.map((p) => string(byId.get(string(p))?.title)).find(Boolean) ?? ''
-                : ''
-            cards.push({
-              board: slug,
-              id: string(task.id),
-              sessionId: sid,
-              title: safe(task.title, 512),
-              status: status as ChatCard['status'],
-              assignee: string(task.assignee) || null,
-              startedAt: typeof task.current_run_started_at === 'number' ? task.current_run_started_at : num(task.started_at) || null,
-              createdAt: num(task.created_at) || null,
-              waitingOn: safe(waitingOn, 512),
-            })
+    agentChatCards: async ({ profile, refresh }: AgentOps['agentChatCards'][0] & { refresh?: boolean }): Promise<ChatCard[]> => {
+      const identity = ensureOwner(profile)
+      if (refresh) {
+        writeEpoch++
+        invalidateChatCards()
+      }
+      const epoch = writeEpoch
+      if (
+        !refresh &&
+        chatCardsCache &&
+        chatCardsCache.identity === identity &&
+        chatCardsCache.epoch === epoch &&
+        Date.now() - chatCardsCache.at < chatCardsTtlMs
+      ) {
+        return chatCardsCache.cards
+      }
+      if (!refresh && chatCardsFlight && chatCardsFlight.identity === identity && chatCardsFlight.epoch === epoch) {
+        return chatCardsFlight.promise
+      }
+      const fetchCards = async (): Promise<ChatCard[]> => {
+        const listed = await json(profile, '/boards')
+        const slugs = rows(listed.boards).map((b) => string(b.slug)).filter(Boolean)
+        const cards: ChatCard[] = []
+        const active = new Set(['running', 'review', 'ready', 'todo', 'scheduled'])
+        let next = 0
+        async function worker() {
+          while (next < slugs.length) {
+            const slug = slugs[next++]
+            const raw = await json(profile, '/board', 'GET', slug !== 'default' ? { board: slug } : undefined).catch(() => undefined)
+            if (!raw) continue
+            const all = boardTasks(raw, false)
+            const byId = new Map(all.map((t) => [string(t.id), t]))
+            for (const task of all) {
+              const sid = string(task.session_id)
+              const status = string(task.status)
+              if (!sid || !active.has(status)) continue
+              if ((status === 'todo' || status === 'scheduled') && !string(task.assignee)) continue
+              const waitingOn =
+                status === 'todo' && Array.isArray(task.parents)
+                  ? task.parents.map((p) => string(byId.get(string(p))?.title)).find(Boolean) ?? ''
+                  : ''
+              cards.push({
+                board: slug,
+                id: string(task.id),
+                sessionId: sid,
+                title: safe(task.title, 512),
+                status: status as ChatCard['status'],
+                assignee: string(task.assignee) || null,
+                startedAt: typeof task.current_run_started_at === 'number' ? task.current_run_started_at : num(task.started_at) || null,
+                createdAt: num(task.created_at) || null,
+                waitingOn: safe(waitingOn, 512),
+              })
+            }
           }
         }
+        await Promise.all(Array.from({ length: Math.min(3, slugs.length) }, worker))
+        if (writeEpoch === epoch && (owner('default') ?? owner(profile)) === identity) {
+          chatCardsCache = { identity, epoch, at: Date.now(), cards }
+        }
+        return cards
       }
-      await Promise.all(Array.from({ length: Math.min(3, slugs.length) }, worker))
-      return cards
+      const promise = fetchCards()
+      const entry = { identity, epoch, promise }
+      if (!refresh) chatCardsFlight = entry
+      try {
+        return await promise
+      } finally {
+        if (chatCardsFlight === entry) chatCardsFlight = undefined
+      }
     },
   } satisfies {
     [K in 'agentBoard' | 'agentTask' | 'agentCardEstimate' | 'agentCardEvidence' | 'agentChatCards']: (

@@ -1,17 +1,23 @@
-import { randomUUID } from 'node:crypto'
-import { BrowserWindow, session } from 'electron'
+import { BrowserWindow } from 'electron'
 import { authorizationPage } from './authorizationPage'
+import { blockSessionDownloads, PartitionPool } from './tileWindow'
+
+const connectorPool = new PartitionPool('connector-')
 
 // A fresh, unprivileged session for each account switch. No HQ cookies, preload or opener.
 export async function connectorSignIn(parent: BrowserWindow | undefined, url: string) {
   if (!parent || parent.isDestroyed()) throw Error('Reopen the connector.')
   const page = authorizationPage(url)
-  const isolated = session.fromPartition('connector-' + randomUUID(), { cache: false })
+  const { session: isolated, release } = await connectorPool.acquire()
+  if (parent.isDestroyed()) {
+    release()
+    throw Error('Reopen the connector.')
+  }
   isolated.setPermissionRequestHandler((_wc, _permission, reply) => reply(false))
   isolated.setPermissionCheckHandler(() => false)
   isolated.setDevicePermissionHandler(() => false)
   isolated.setDisplayMediaRequestHandler((_request, reply) => reply(null))
-  isolated.on('will-download', event => event.preventDefault())
+  blockSessionDownloads(isolated)
   isolated.webRequest.onBeforeRequest((details, done) => {
     try {
       authorizationPage(details.url)
@@ -45,7 +51,7 @@ export async function connectorSignIn(parent: BrowserWindow | undefined, url: st
   win.once('closed', () => {
     clearTimeout(timer)
     isolated.webRequest.onBeforeRequest(null)
-    void isolated.clearStorageData().catch(() => {})
+    release()
   })
   void win.loadURL(page.url).catch(() => { if (!win.isDestroyed() && !win.webContents.getURL()) close() })
   return close

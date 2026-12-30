@@ -25,7 +25,8 @@ internal class JobBadge(private val model: HqModel, private val source: MobileGa
     val count get() = rows.attention(now, dismissed,
         if (model.prefs.optBoolean(JOBS_WHEN_SEEN)) notices.toSet() else emptySet()).size
     val running get() = rows.count { it.state == "running" }
-    val active get() = model.api === source && model.currentGateway(source) && model.inForeground && !model.switching
+    val active get() = model.currentGateway(source) && model.inForeground && !model.switching &&
+        (model.workspaceApi() === source || model.api === source)
 
     fun replace(signals: List<JobSignal>) {
         if (!active) return
@@ -74,6 +75,7 @@ internal class JobBadge(private val model: HqModel, private val source: MobileGa
     suspend fun observe() {
         val client = WorkClient(source)
         val repo = JobRepository(client)
+        delay(600)
         while (active && model.nav.page != "jobs") {
             val started = scheduleRevision
             val snapshot = try {
@@ -89,11 +91,11 @@ internal class JobBadge(private val model: HqModel, private val source: MobileGa
 
 @Composable
 internal fun rememberJobBadge(m: HqModel): JobBadge? {
-    val source = m.api ?: return null
+    val source = m.workspaceApi() ?: return null
     if (m.engine == Engine.OPENCLAW || !m.currentGateway(source) || m.switching) return null
     val viewing = m.nav.page == "jobs"
     if (!viewing && "jobs" !in m.pins) return null
-    val badge = remember(source) { JobBadge(m, source) }
+    val badge = remember(source, m.workEpoch) { JobBadge(m, source) }
     if (m.inForeground) {
         LaunchedEffect(badge, badge.readings) { badge.clock() }
         // The open page supplies authoritative list reads, including after edits. Stop the dock poll first.

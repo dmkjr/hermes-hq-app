@@ -46,6 +46,13 @@ export class Outbox {
   ) {
     this.file = new SealedFile(root, cipher, outboxFile)
   }
+  private peekState(): Readonly<State> {
+    const saved = this.file.peek()
+    if (!saved) return { owners: {}, items: [] }
+    if (!Array.isArray(saved.items) || typeof saved.owners !== 'object' || !saved.owners)
+      throw Error('Could not read the queued messages.')
+    return saved
+  }
   private read(): State {
     const saved = this.file.read()
     if (!saved) return { owners: {}, items: [] }
@@ -53,7 +60,7 @@ export class Outbox {
       throw Error('Could not read the queued messages.')
     return saved
   }
-  private owner(state: State, profile: string) {
+  private owner(state: Readonly<State>, profile: string) {
     const home = this.home(profile)
     if (home)
       return createHash('sha256')
@@ -61,25 +68,34 @@ export class Outbox {
         .digest('hex')
     return Object.hasOwn(state.owners, profile) ? state.owners[profile] : undefined
   }
-  private own(state: State) {
+  private own(state: Readonly<State>) {
     return state.items.filter((item) => item.owner === this.owner(state, item.profile))
   }
   /** Remember who owns each Bot while the roster is verified. Without it, a cold offline start could not queue. */
   note(profiles: Iterable<string>) {
     const state = this.read()
     const owners = { ...state.owners }
-    for (const profile of profiles) if (this.home(profile)) owners[profile] = this.owner(state, profile)!
+    let ownersChanged = false
+    for (const profile of profiles) {
+      if (this.home(profile)) {
+        const nextOwner = this.owner(state, profile)!
+        if (owners[profile] !== nextOwner) {
+          owners[profile] = nextOwner
+          ownersChanged = true
+        }
+      }
+    }
     // A crash between the journal and the handoff leaves a copy here. The journal decides what happened to it.
     const journal = state.items.length ? this.journaled() : new Set<string>()
     const items = state.items.filter((item) => !journal.has(item.id))
-    if (items.length !== state.items.length || JSON.stringify(owners) !== JSON.stringify(state.owners))
+    if (items.length !== state.items.length || ownersChanged)
       this.file.save({ owners, items })
   }
   fileIds() {
-    return this.read().items.flatMap((item) => item.grants.map((grant) => grant.file.id))
+    return this.peekState().items.flatMap((item) => item.grants.map((grant) => grant.file.id))
   }
   list(): OutboxItem[] {
-    const items = this.own(this.read())
+    const items = this.own(this.peekState())
     if (!items.length) return []
     const journal = this.journaled()
     return items
@@ -204,7 +220,7 @@ export class Outbox {
     this.active.add(q.id)
   }
   private find(profile: string, id: string) {
-    const state = this.read()
+    const state = this.peekState()
     const item = this.own(state).find((row) => row.id === id && row.profile === profile)
     if (!item || this.journaled().has(id)) throw Error(gone)
     return { state, item }

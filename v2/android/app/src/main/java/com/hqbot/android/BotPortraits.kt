@@ -71,6 +71,38 @@ internal fun appearanceWrite(row: JSONObject, before: Bot, after: Bot): Appearan
     return AppearanceWrite(metaChange(row, updates), asset)
 }
 
+internal data class AvatarCacheKey(
+    val accountId: String,
+    val botKey: String,
+    val headRevision: Long,
+    val profileRevision: Long,
+)
+
+/** Bounded per-account cache for Bot avatar assets keyed by revision to avoid redundant WS transfers. */
+internal class AvatarRevisionCache(private val maxEntries: Int = 64) {
+    private val entries = LinkedHashMap<AvatarCacheKey, String>(32, 0.75f, true)
+
+    @Synchronized
+    fun get(key: AvatarCacheKey): String? = entries[key]
+
+    @Synchronized
+    fun put(key: AvatarCacheKey, photo: String) {
+        entries[key] = photo
+        while (entries.size > maxEntries) {
+            val eldest = entries.keys.firstOrNull() ?: break
+            entries.remove(eldest)
+        }
+    }
+
+    @Synchronized
+    fun clearAccount(accountId: String) {
+        entries.keys.removeAll { it.accountId == accountId }
+    }
+
+    @Synchronized
+    fun clear() = entries.clear()
+}
+
 internal suspend fun HqApi.readAvatar(key: String): String {
     val response = rpc("profiles.get_asset", obj("name" to key, "asset" to "avatar"))
     if (response.text("name").let { it.isNotBlank() && it != key } || response.opt("found") != true) return ""

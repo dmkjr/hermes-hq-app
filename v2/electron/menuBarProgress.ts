@@ -1,4 +1,5 @@
 import { readFileSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import type { MenuItemConstructorOptions as Item } from 'electron'
 import { uiText } from '../src/shared/localization'
 import {
@@ -45,23 +46,60 @@ export function progressLine(row: LiveRow, now: number) {
   )
 }
 
+type PowerSource = {
+  on(event: string, listener: () => void): unknown
+  off?(event: string, listener: () => void): unknown
+  removeListener?(event: string, listener: () => void): unknown
+}
+
+function defaultPowerMonitor(): PowerSource | undefined {
+  if (!process.versions.electron) return undefined
+  try {
+    const mod = createRequire(import.meta.url)('electron') as { powerMonitor?: PowerSource }
+    return mod.powerMonitor
+  } catch {
+    return undefined
+  }
+}
+
 type Entry = { key: string; gateway: string; row?: LiveRow; talk?: LiveTalk }
+type RenderedItem = { item: BarItem; title?: string; tip?: string }
 /** The menu bar's live progress: running replies and jobs from every HQ window, with a voice call on top. */
 export class MenuBarProgress {
   private windows = new Map<string, { progress: LiveProgress; window: Window }>()
-  private items = new Map<string, BarItem>()
+  private items = new Map<string, RenderedItem>()
   private timer?: ReturnType<typeof setInterval>
   private choice: LiveChoice = { on: true, grouped: true }
+  private paused = false
+  private power?: PowerSource
+  private readonly onSleep = () => {
+    this.paused = true
+    clearInterval(this.timer)
+    this.timer = undefined
+  }
+  private readonly onWake = () => {
+    if (!this.paused) return
+    this.paused = false
+    this.draw()
+  }
   constructor(
     private file: string,
     private create: () => BarItem,
     private quit: () => void,
+    power: PowerSource | undefined = defaultPowerMonitor(),
   ) {
     try {
       const saved = JSON.parse(readFileSync(file, 'utf8')) as Partial<LiveChoice>
       this.choice = { on: saved?.on !== false, grouped: saved?.grouped !== false }
     } catch {
       /* On and grouped until someone chooses. */
+    }
+    this.power = power
+    if (this.power) {
+      this.power.on('lock-screen', this.onSleep)
+      this.power.on('suspend', this.onSleep)
+      this.power.on('unlock-screen', this.onWake)
+      this.power.on('resume', this.onWake)
     }
   }
   settings(change?: Partial<LiveChoice>): LiveChoice {
@@ -84,6 +122,16 @@ export class MenuBarProgress {
     if (this.windows.delete(gateway)) this.draw()
   }
   dispose() {
+    if (this.power) {
+      const off = this.power.off?.bind(this.power) ?? this.power.removeListener?.bind(this.power)
+      if (off) {
+        off('lock-screen', this.onSleep)
+        off('suspend', this.onSleep)
+        off('unlock-screen', this.onWake)
+        off('resume', this.onWake)
+      }
+      this.power = undefined
+    }
     this.windows.clear()
     this.draw()
   }
@@ -174,31 +222,39 @@ export class MenuBarProgress {
   private draw() {
     const groups = this.groups(),
       now = Date.now()
-    for (const [key, item] of this.items)
+    for (const [key, slot] of this.items)
       if (!groups.has(key)) {
         this.items.delete(key)
-        item.destroy()
+        slot.item.destroy()
       }
     for (const [key, entries] of groups) {
-      let item = this.items.get(key)
-      if (!item) {
-        item = this.create()
+      let slot = this.items.get(key)
+      if (!slot) {
+        const item = this.create()
         item.onOpen(() => this.menu(key))
-        this.items.set(key, item)
+        slot = { item }
+        this.items.set(key, slot)
       }
-      item.setTitle(this.title(entries, now))
-      item.setToolTip(
-        entries
-          .slice(0, rowLimit)
-          .map(({ row, talk }) =>
-            row
-              ? progressLine(row, now)
-              : fill('Talking with %@ · %@', talk!.name, elapsed(now - talk!.since)),
-          )
-          .join('\n'),
-      )
+      const nextTitle = this.title(entries, now)
+      if (nextTitle !== slot.title) {
+        slot.title = nextTitle
+        slot.item.setTitle(nextTitle)
+      }
+      const nextTip = entries
+        .slice(0, rowLimit)
+        .map(({ row, talk }) =>
+          row
+            ? progressLine(row, now)
+            : fill('Talking with %@ · %@', talk!.name, elapsed(now - talk!.since)),
+        )
+        .join('\n')
+      if (nextTip !== slot.tip) {
+        slot.tip = nextTip
+        slot.item.setToolTip(nextTip)
+      }
     }
-    const ticking = [...groups.values()].flat().some(({ row, talk }) => talk || row?.state === 'running')
+    const ticking =
+      !this.paused && [...groups.values()].flat().some(({ row, talk }) => talk || row?.state === 'running')
     if (ticking && !this.timer) {
       this.timer = setInterval(() => this.draw(), 1000)
       this.timer.unref?.()

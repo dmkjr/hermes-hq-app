@@ -35,10 +35,17 @@ const changed = 'This reference changed. Remove it and review it again before se
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 const leaf = (path: string) => basename(path.replaceAll('\\', '/'))
 
+const MAX_GRANTS = 256
+
 // Renderer input names a live chat or a folder picker ticket, never a root.
 // A saved draft holds the sealed ticket and fingerprint, not a copy of a patch.
 export class ComposerReferences {
   private grants = new Map<string, FileGrant>()
+  private storeGrant(id: string, grant: FileGrant) {
+    this.grants.delete(id)
+    this.grants.set(id, grant)
+    while (this.grants.size > MAX_GRANTS) this.grants.delete(this.grants.keys().next().value!)
+  }
   constructor(
     private files: Files,
     private picked: Folders | RemoteFolders,
@@ -120,18 +127,23 @@ export class ComposerReferences {
     const value = await this.read(source)
     this.files.checkSize(value.bytes)
     const file = { id: randomUUID(), mime: referenceMime, name: value.name, bytes: value.bytes }
-    this.grants.set(file.id, { file, fingerprint: value.fingerprint, reference: source })
+    this.storeGrant(file.id, { file, fingerprint: value.fingerprint, reference: source })
     return { ...file }
   }
   grant(id: string) {
-    return this.grants.get(id)
+    const found = this.grants.get(id)
+    if (found) {
+      this.grants.delete(id)
+      this.grants.set(id, found)
+    }
+    return found
   }
   restore(grant: FileGrant) {
     const s = grant.reference
     // A draft can be restored before session.resume. Defer all I/O until
     // review/send, but never restore a ticket to a different account.
     if (!s || this.scope({ profile: s.profile }).owner !== s.owner) throw Error(expired)
-    this.grants.set(grant.file.id, grant)
+    this.storeGrant(grant.file.id, grant)
     return { ...grant.file }
   }
   private async read(s: ReferenceSource): Promise<Snapshot> {
@@ -237,7 +249,11 @@ export class ComposerReferences {
     const { root, name, text } = await this.verify(id, profile, sid)
     return { root, name, text, remote: !!this.remote }
   }
-  forget(profile: string) {
+  forget(profile?: string) {
+    if (profile === undefined) {
+      this.grants.clear()
+      return
+    }
     for (const [id, grant] of this.grants) if (grant.reference?.profile === profile) this.grants.delete(id)
   }
 }

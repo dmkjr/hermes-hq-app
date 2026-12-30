@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { chmod, mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { record } from '../src/shared/identity'
 import {
@@ -60,7 +60,17 @@ export class TileWidgets {
   private asked = new Set<string>()
   /** What each picture was drawn from, so a page that didn't change isn't drawn again. */
   private drawn = new Map<string, string>()
+  private cachedPlan?: { at: number; mtimeMs: number; plan: Map<string, Spec[]> }
   constructor(private host: WidgetHost) {}
+
+  private invalidatePlan() {
+    this.cachedPlan = undefined
+  }
+  private async wantsMtime(): Promise<number> {
+    return stat(join(this.host.folder, 'wants'))
+      .then((info) => info.mtimeMs)
+      .catch(() => -1)
+  }
 
   private serial<T>(work: () => Promise<T>) {
     const next = this.tail.then(work, work)
@@ -167,10 +177,19 @@ export class TileWidgets {
     return kept
   }
   /** Every placed widget at its own size, the default tile and the asked ones at the usual three, and a few ahead. */
-  private async plan() {
+  private async plan(useCache = false) {
+    const now = this.now()
+    const mtimeMs = await this.wantsMtime()
+    if (useCache && this.cachedPlan && now - this.cachedPlan.at < 5_000 && this.cachedPlan.mtimeMs === mtimeMs) {
+      return this.cachedPlan.plan
+    }
     const wants = await this.wants()
     // Nobody placed a widget or asked for one. The gallery shows its sample, and nothing is drawn.
-    if (!wants.length && !this.asked.size) return new Map<string, Spec[]>()
+    if (!wants.length && !this.asked.size) {
+      const empty = new Map<string, Spec[]>()
+      this.cachedPlan = { at: now, mtimeMs: await this.wantsMtime(), plan: empty }
+      return empty
+    }
     const tiles = [...(await this.open())].flatMap(([, row]) => row.tiles).filter((tile) => !tile.off)
     const known = new Set(tiles.map((tile) => tile.id))
     const standard = this.standard(tiles)
@@ -191,6 +210,7 @@ export class TileWidgets {
     for (const want of wants) add(want.tile ?? standard, want.family)
     for (const tile of [standard, ...this.asked, ...tiles.slice(0, ahead).map((row) => row.id)])
       for (const family of first) add(tile, family)
+    this.cachedPlan = { at: now, mtimeMs: await this.wantsMtime(), plan }
     return plan
   }
   private async sweep(plan: Map<string, Spec[]>) {
@@ -236,8 +256,9 @@ export class TileWidgets {
           ]
         })
         accounts.set(key, { name: text(name), tiles })
+        this.invalidatePlan()
         const changed = await this.publish()
-        const plan = await this.plan()
+        const plan = await this.plan(false)
         if ((await this.sweep(plan)) || changed) await this.host.reload()
         return { draw: [...plan.keys()].flatMap((id) => pins.get(id) ?? []) }
       }
@@ -245,6 +266,7 @@ export class TileWidgets {
       const id = widgetTileId(account, input.pin)
       if (input.action === 'add') {
         this.asked.add(id)
+        this.invalidatePlan()
         return {}
       }
       if (input.action !== 'draw') throw Error('Choose a tile.')
@@ -262,7 +284,7 @@ export class TileWidgets {
       )
         return {}
       let changed = false
-      for (const { family, width, height } of (await this.plan()).get(id) ?? [])
+      for (const { family, width, height } of (await this.plan(true)).get(id) ?? [])
         for (const dark of [false, true]) {
           const file = [id, family, dark ? 'd' : 'l', 'jpg'].join('.')
           const stamp = createHash('sha256')
@@ -299,6 +321,7 @@ export class TileWidgets {
     return this.serial(async () => {
       const key = widgetKey(account)
       if (!(await this.open()).delete(key)) return
+      this.invalidatePlan()
       for (const id of this.asked) if (id.startsWith(key)) this.asked.delete(id)
       await this.publish()
       for (const name of await readdir(join(this.host.folder, 'pictures')))

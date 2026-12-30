@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync } from 'node:fs'
+import { mkdir, readFile, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { record } from '../src/shared/identity'
@@ -89,19 +89,33 @@ export function reconcileModels(raw:ModelView, store:Store, catalog:Catalog, bas
   if (values[keys[3]] !== undefined || publishVisibility) {
     const visible = new Set(list(read(3,'[]')))
     const known = new Set(list(read(4,'[]')))
-    const existing = new Set([...visible].map(normalize))
+    const existing = new Set<string>()
+    const existingGroups = new Set<string>()
+    const visibleByGroup = new Map<string, string[]>()
+    for (const id of visible) {
+      const norm = normalize(id)
+      existing.add(norm)
+      const sep = norm.indexOf('::')
+      if (sep >= 0) {
+        const g = norm.slice(0, sep + 2)
+        existingGroups.add(g)
+        const bucket = visibleByGroup.get(g)
+        if (bucket) bucket.push(id)
+        else visibleByGroup.set(g, [id])
+      }
+    }
     const seen = new Set([...known].map(normalize))
     for (const provider of catalog) {
       const slug = provider.slug, group = slug.toLowerCase()+'::', off = group+'*'
       const models = families(provider)
       if (!models.size) continue
-      const stored = [...existing].some(k=>k.startsWith(group))
+      const stored = existingGroups.has(group)
       const hasVisibility = values[keys[3]] !== undefined
       const edited = (k:string)=>base && priorHidden.has(k)!==hidden.has(k)
       const apply = (k:string,on:boolean)=>{ if (on) hidden.add(k); else hidden.delete(k) }
       if (hasVisibility && !edited(off)) apply(off,existing.has(group))
-      for (const id of visible) if (normalize(id).startsWith(group) &&
-        (id.endsWith('::') || models.has(id.slice(group.length)))) visible.delete(id)
+      for (const id of visibleByGroup.get(group) ?? [])
+        if (id.endsWith('::') || models.has(id.slice(group.length))) visible.delete(id)
       let count = 0, index = 0
       for (const [family,ids] of models) {
         const id = slug+'::'+family
@@ -137,13 +151,14 @@ function snapshot(value:unknown, http = false): Store {
   return obj as Store
 }
 const token = ()=>randomBytes(8).toString('hex')
-export function localModels(path:string, merge:(store:Store)=>ReturnType<typeof reconcileModels>) {
+export async function localModels(path:string, merge:(store:Store)=>ReturnType<typeof reconcileModels>) {
   const lock = path+'.lock', owner = join(lock,'owner'), id = token(), temp = path+'.tmp-'+id
-  mkdirSync(lock,{mode:0o700})
+  await mkdir(lock,{mode:0o700})
   try {
-    writeFileSync(owner,id,{mode:0o600,flag:'wx'})
-    if (existsSync(path) && statSync(path).size > 8*1024*1024) throw Error(invalid)
-    const store = existsSync(path) ? snapshot(JSON.parse(readFileSync(path,'utf8').replace(/^\uFEFF/,''))) : {values:{}} as Store
+    await writeFile(owner,id,{mode:0o600,flag:'wx'})
+    const info = await stat(path).catch(() => undefined)
+    if (info && info.size > 8*1024*1024) throw Error(invalid)
+    const store = info ? snapshot(JSON.parse((await readFile(path,'utf8')).replace(/^\uFEFF/,''))) : {values:{}} as Store
     const {changes,view} = merge(store)
     if (Object.keys(changes).length) {
       for (const [key,value] of Object.entries(changes)) {
@@ -154,14 +169,18 @@ export function localModels(path:string, merge:(store:Store)=>ReturnType<typeof 
       if (Object.keys(store.values).length>512 || JSON.stringify(store.values).length>2097152) throw Error(invalid)
       store.generation ||= token()
       store.revision = (store.revision ?? 0)+1
-      writeFileSync(temp,JSON.stringify({...store,version:1}),{mode:0o600,flag:'wx'})
-      if (readFileSync(owner,'utf8')!==id) throw Error(invalid)
-      renameSync(temp,path)
+      await writeFile(temp,JSON.stringify({...store,version:1}),{mode:0o600,flag:'wx'})
+      if (await readFile(owner,'utf8')!==id) throw Error(invalid)
+      await rename(temp,path)
     }
     return {view,generation:store.generation}
   } finally {
-    rmSync(temp,{force:true})
-    if (existsSync(owner) && readFileSync(owner,'utf8')===id) { rmSync(owner); rmdirSync(lock) }
+    await rm(temp,{force:true}).catch(() => {})
+    const held = await readFile(owner,'utf8').catch(() => undefined)
+    if (held === id) {
+      await rm(owner,{force:true}).catch(() => {})
+      await rmdir(lock).catch(() => {})
+    }
   }
 }
 
@@ -187,7 +206,7 @@ export class DesktopPreferences {
       }
       const channel = this.channel
       let next:Omit<Baseline,'owner'>
-      if (typeof channel === 'string') next = localModels(channel,merge)
+      if (typeof channel === 'string') next = await localModels(channel,merge)
       else {
         const send = async (changes?:Record<string,string|null>, seed=false)=>{
           check()
@@ -209,7 +228,7 @@ export class DesktopPreferences {
         next = {view,generation:latest.generation}
       }
       check()
-      this.storage.save({owner,...next})
+      await this.storage.saveAsync({owner,...next})
       return next.view
     } finally { this.busy=false }
   }

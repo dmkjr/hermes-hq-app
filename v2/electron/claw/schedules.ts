@@ -3,7 +3,9 @@ import { record } from '../../src/shared/identity'
 import type { ClawField, ClawRow } from '../../src/shared/clawTools'
 import { everyRun, outcome, runHistory, scheduler, schedulerWords, scratchpad } from './cronRuns'
 import {
+  cronContext,
   editableTarget,
+  invalidateJobList,
   modelChoices,
   targetWords,
   type Models,
@@ -145,6 +147,7 @@ function detail(agentId: string, id: string) {
               'admin',
             )
             if (result.updated === false) throw Error(updated)
+            invalidateJobList(p.wire.scope ?? p.scope ?? p.wire)
             return 'Schedule updated.'
           },
           {
@@ -268,6 +271,7 @@ function detail(agentId: string, id: string) {
               const result = await p.call('cron.run', { id, mode: 'force' }, 'admin', 60000)
               if (result.ran === false || result.queued === false)
                 throw Error('The gateway did not start a new run. Check run history before retrying.')
+              invalidateJobList(p.wire.scope ?? p.scope ?? p.wire)
               return 'Run requested. Check run history for the result.'
             },
             { sensitive: true },
@@ -286,6 +290,7 @@ function detail(agentId: string, id: string) {
               await fresh(p, job, agentId)
               const result = await p.call('cron.remove', { id }, 'admin')
               if (result.removed === false) throw Error(updated)
+              invalidateJobList(p.wire.scope ?? p.scope ?? p.wire)
               return { notice: 'Scheduled job removed.', next: 'back' }
             },
             { danger: true },
@@ -332,6 +337,7 @@ function create(p: Page, title: string, agentId: string, offered: Offers, from: 
         throw Error(updated)
       const result = await p.call('cron.add', build(v, owner(v), from), 'admin')
       if (result.created === false) throw Error('The gateway did not create a scheduled job.')
+      invalidateJobList(p.wire.scope ?? p.scope ?? p.wire)
       if (v.now !== 'true') return 'Scheduled job created.'
       const id = jobID(record(result.job ?? result))
       try {
@@ -377,7 +383,7 @@ function everyJob(agentId: string) {
     p.watch('cron.changed', 'cron')
     const canAdd = p.can('cron.add', 'admin')
     const [list, agents, offered] = await Promise.all([
-      jobList(p.call.bind(p)),
+      jobList(p.call.bind(p), undefined, cronContext(p)),
       p.optional('agents.list'),
       canAdd ? offers(p) : { channels: [], models: [] },
     ])
@@ -401,7 +407,7 @@ export async function schedules(p: Page, agentId = p.profile) {
   p.watch('cron.changed', 'cron')
   const canAdd = p.can('cron.add', 'admin')
   const [list, agents, offered, status] = await Promise.all([
-    jobList(p.call.bind(p)),
+    jobList(p.call.bind(p), undefined, cronContext(p)),
     p.optional('agents.list'),
     canAdd ? offers(p) : { channels: [], models: [] },
     scheduler(p),

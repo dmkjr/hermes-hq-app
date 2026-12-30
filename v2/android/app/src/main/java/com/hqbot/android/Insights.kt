@@ -128,6 +128,9 @@ internal suspend fun usageFor(api: HqApi, owners: List<String>, days: Int): List
     reports
 }
 
+private val usageMediumDateFormat = DateTimeFormatter.ofLocalizedDate(java.time.format.FormatStyle.MEDIUM)
+private val usageShortDayFormat = DateTimeFormatter.ofPattern("M/d")
+
 @Composable internal fun UsagePage(m: HqModel, api: HqApi) {
     var period by remember { mutableIntStateOf(1) }
     var all by remember { mutableStateOf(true) }
@@ -137,12 +140,14 @@ internal suspend fun usageFor(api: HqApi, owners: List<String>, days: Int): List
         Segments(listOf("7 days", "30 days", "90 days", "Year"), period) { period = it }
         if (api.profiles.size > 1) Segments(listOf("All Bots", m.bot?.name ?: api.profile), if (all) 0 else 1) { all = it == 0 }
         Remote(api, days, profiles, read = { usageFor(api, profiles, days) }) { reports, reload ->
-            val daily = groupedUsage(reports.flatMap { it.daily }).sortedBy { it.label }
-            val models = groupedUsage(reports.flatMap { it.models }).sortedByDescending { it.tokens }
-            val bots = reports.map { it.bot }.sortedByDescending { it.tokens }
-            val skills = reports.flatMap { it.skills }.groupBy { it.first }.map { entry ->
-                entry.key to entry.value.sumOf { it.second }
-            }.sortedByDescending { it.second }
+            val daily = remember(reports) { groupedUsage(reports.flatMap { it.daily }).sortedBy { it.label } }
+            val models = remember(reports) { groupedUsage(reports.flatMap { it.models }).sortedByDescending { it.tokens } }
+            val bots = remember(reports) { reports.map { it.bot }.sortedByDescending { it.tokens } }
+            val skills = remember(reports) {
+                reports.flatMap { it.skills }.groupBy { it.first }.map { entry ->
+                    entry.key to entry.value.sumOf { it.second }
+                }.sortedByDescending { it.second }
+            }
             LazyColumn {
                 item {
                     Section(if (api.demo) "Sample usage" else "Usage · " + reports.size + " of " + profiles.size + " Bots") {
@@ -178,15 +183,17 @@ internal suspend fun usageFor(api: HqApi, owners: List<String>, days: Int): List
                     }
                 }
                 listOf("Bots" to bots, "Models" to models).forEach { (label, rows) ->
-                    if (rows.isNotEmpty()) item { Section(label) }
-                    items(rows) { value ->
+                    if (rows.isNotEmpty()) item(key = "section:$label") { Section(label) }
+                    items(rows, key = { value -> "$label:${value.label}" }) { value ->
                         val name = if (label == "Bots") m.bots.find { it.key == value.label }?.name ?: value.label else value.label
                         LinkRow(name, detail = value.tokens.countText() + " tokens",
                             trailing = { Text(value.cost.costText(), color = muted) })
                     }
                 }
-                if (skills.isNotEmpty()) item { Section("Skills") }
-                items(skills) { (name, count) -> LinkRow(name, trailing = { Text(count.countText() + " uses") }) }
+                if (skills.isNotEmpty()) item(key = "section:Skills") { Section("Skills") }
+                items(skills, key = { (name, _) -> "skill:$name" }) { (name, count) ->
+                    LinkRow(name, trailing = { Text(count.countText() + " uses") })
+                }
             }
         }
     }
@@ -205,7 +212,7 @@ internal fun busiestDay(days: List<UsageLine>, sessions: Boolean): Int =
     val scroll = rememberLazyListState(initialFirstVisibleItemIndex = (peak - 2).coerceAtLeast(0))
     LaunchedEffect(peak, sessions) { scroll.scrollToItem((peak - 2).coerceAtLeast(0)) }
     val item = days[chosen]
-    val date = LocalDate.parse(item.label).format(DateTimeFormatter.ofLocalizedDate(java.time.format.FormatStyle.MEDIUM))
+    val date = remember(item.label) { LocalDate.parse(item.label).format(usageMediumDateFormat) }
     val metricLabel = if (sessions) "sessions" else "tokens"
     if (days.any { it.sessions != null }) {
         Box(Modifier.testTag("usage.metric")) {
@@ -228,7 +235,7 @@ internal fun busiestDay(days: List<UsageLine>, sessions: Boolean): Int =
                 val value = day.metric()
                 val height = (4 + value.toFloat() / max * 96).dp
                 val fraction = if (day.tokens > 0) day.output?.toFloat()?.div(day.tokens)?.coerceIn(0f, 1f) else null
-                val short = LocalDate.parse(day.label).format(DateTimeFormatter.ofPattern("M/d"))
+                val short = remember(day.label) { LocalDate.parse(day.label).format(usageShortDayFormat) }
                 Column(Modifier.width(50.dp).fillMaxHeight().semantics {
                     contentDescription = day.label + ", " + value.countText() + " " + metricLabel
                     selected = i == chosen
@@ -332,7 +339,9 @@ internal fun HqModel.maintenanceBusy(): Boolean = refreshing || switching || cha
                 Text(connections.summary, Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
                     color = muted, style = MaterialTheme.typography.bodyMedium)
             }
-            items(connections.channels) { channel -> LinkRow(channel.name, detail = channel.status) }
+            itemsIndexed(connections.channels, key = { i, channel -> "channel:${channel.name}:$i" }) { _, channel ->
+                LinkRow(channel.name, detail = channel.status)
+            }
             item {
                 Section("Maintenance")
                 LinkRow("Recent Logs", "status", "Review the latest 200 entries for this Bot.", { logs = true })
@@ -356,13 +365,16 @@ internal fun HqModel.maintenanceBusy(): Boolean = refreshing || switching || cha
             if (api.demo) obj("subagents" to JSONArray().put(obj("name" to "Materials", "status" to "completed", "result" to "Oak samples are ready.")))
             else api.rpc("spawn_tree.load", obj("path" to path))
         }) { data, reload ->
+            val subagents = remember(data) { data.rows("subagents") }
             LazyColumn {
                 item {
                     TextButton({ selection = null }) { Text("All runs") }
                     Section(current.text("label").ifBlank { "Delegated run" }) { ActionIcon("Refresh run", Icons.Rounded.Refresh, reload) }
                 }
-                if (data.rows("subagents").isEmpty()) item { EmptyState("No helpers", "This run has no recorded child sessions.") }
-                items(data.rows("subagents")) { helper ->
+                if (subagents.isEmpty()) item { EmptyState("No helpers", "This run has no recorded child sessions.") }
+                itemsIndexed(subagents, key = { i, helper ->
+                    helper.text("id", "session_id").ifEmpty { "helper:$i:${helper.text("name", "label")}" }
+                }) { _, helper ->
                     var expanded by remember { mutableStateOf(false) }
                     val details = listOf(helper.text("task", "goal"), helper.text("result", "summary")).filter { it.isNotBlank() }
                     LinkRow(maskFields(helper.text("name", "label", "role", "id").ifBlank { "Helper" }), "spawn",
@@ -378,10 +390,10 @@ internal fun HqModel.maintenanceBusy(): Boolean = refreshing || switching || cha
     }) { entries, refresh ->
         Column {
             Section("Runs · " + api.profile) { ActionIcon("Refresh runs", Icons.Rounded.Refresh, refresh) }
-            val rows = entries.filter { it.text("label", "session_id").contains(filter, true) }
+            val rows = remember(entries, filter) { entries.filter { it.text("label", "session_id").contains(filter, true) } }
             LazyColumn(Modifier.weight(1f)) {
                 if (rows.isEmpty()) item { EmptyState("No runs", "Delegated sessions matching this search will appear here.") }
-                items(rows) { run ->
+                itemsIndexed(rows, key = { i, run -> run.text("path").ifEmpty { "run:$i" } }) { _, run ->
                     LinkRow(maskFields(run.text("label").ifBlank { "Delegated run" }), "spawn",
                         run.optInt("count").toString() + " helpers", { selection = run })
                 }

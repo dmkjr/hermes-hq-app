@@ -34,6 +34,7 @@ export type WidgetView = {
   valid: () => boolean
   close: () => void
   signal: AbortSignal
+  onInvalid?: (fn: () => void) => () => void
   invoke: (method: string, params: Data, confirm: Confirm) => Promise<unknown>
 }
 const key = (value: unknown) => {
@@ -164,11 +165,22 @@ export function widgetView(p: Page, ref: BoardRef, widget: Data, inline = false)
       busy = false
     }
   }
+  const signal = inline ? life.signal : p.signal
   return {
     title,
     url: frame.href,
     valid,
-    signal: inline ? life.signal : p.signal,
+    signal,
+    onInvalid: (fn) => {
+      const off = wire.listen?.((name) => {
+        if (name === 'connection.closed' || !valid()) fn()
+      })
+      signal.addEventListener('abort', fn, { once: true })
+      return () => {
+        off?.()
+        signal.removeEventListener('abort', fn)
+      }
+    },
     invoke,
     close: () => {
       closed = true

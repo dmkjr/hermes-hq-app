@@ -183,11 +183,32 @@ function machine(type: 'node' | 'worker', id: string) {
     })
   })
 }
+const settle = <T,>(fn: () => Promise<T>) =>
+  fn().then(
+    (value) => ({ ok: true as const, value }),
+    (error: unknown) => ({ ok: false as const, error }),
+  )
 export async function systems(p: Page) {
   p.watch('node.hostStats', 'node.presence')
   p.refreshAfter = 8000
+  const [infoRes, envRes, nodesRes] = await Promise.all([
+    settle(() => p.optional('system.info')),
+    settle(async () => {
+      const response = await p.optional('environments.list', envParams)
+      const list = rows(response?.environments)
+      const local = list.find((e) => e.type === 'local')
+      const setup = record(local?.desktopSetup)
+      const base =
+        local && local.desktopSetup && setup.supported !== false && !setup.enabled
+          ? await optionalConfig(p)
+          : undefined
+      return { list, local, setup, base }
+    }),
+    settle(() => p.optional('node.list')),
+  ])
   await p.part('Gateway host', async () => {
-    const info = await p.optional('system.info')
+    if (!infoRes.ok) throw infoRes.error
+    const info = infoRes.value
     if (!info) return
     p.group('Gateway host', [
       row(
@@ -204,12 +225,9 @@ export async function systems(p: Page) {
     ])
   })
   await p.part('Environments', async () => {
-    const response = await p.optional('environments.list', envParams)
-    const list = rows(response?.environments)
-    const local = list.find((e) => e.type === 'local')
-    const setup = record(local?.desktopSetup)
+    if (!envRes.ok) throw envRes.error
+    const { list, local, setup, base } = envRes.value
     if (local && local.desktopSetup && setup.supported !== false) {
-      const base = setup.enabled ? undefined : await optionalConfig(p)
       p.group('Desktop', [
         row(
           setup.enabled ? 'Desktop access on' : 'Desktop access off',
@@ -243,7 +261,8 @@ export async function systems(p: Page) {
     )
   })
   await p.part('Nodes', async () => {
-    const response = await p.optional('node.list')
+    if (!nodesRes.ok) throw nodesRes.error
+    const response = nodesRes.value
     const list = rows(response?.nodes)
     if (response)
       p.group(

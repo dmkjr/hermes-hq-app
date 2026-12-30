@@ -5,7 +5,7 @@ import type { CanonicalSessionListRow } from '../../vendor/hermes/gateway-contra
 import type { Data, Values } from './fields'
 import type { Page, Screen } from './page'
 import { keyOf, sessionOf } from './sessions'
-import { current, groupId, groupName, sessionGroups, wake } from './sessionCatalog'
+import { current, groupId, groupName, invalidateSessionIndex, sessionGroups, wake } from './sessionCatalog'
 import { sessionEdits } from './sessionEdits'
 import { creationDefaults } from './sessionGroups'
 
@@ -56,6 +56,7 @@ export async function clawSession(
     const sid = keyOf(made)
     if (!sessionOf(sid, p.profile))
       throw Error('The gateway did not identify the new chat. Refresh Sessions before trying again.')
+    invalidateSessionIndex(p)
     p.wire.changedSession?.(sid, 'new')
     return { sid }
   }
@@ -103,10 +104,19 @@ export async function clawSession(
   }
   if (q.action === 'snooze' && q.until === null && wake(session) <= Date.now()) return {}
   let opened = ''
-  sessionEdits(p, session, groups, (key): Screen => {
-    opened = key
-    return { title: '', draw() {} }
-  })
+  const sensitiveAction = q.action === 'compact' || q.action === 'reset' || q.action === 'delete'
+  // Reuse the freshly verified row from line 92 when no approval dialog intervenes
+  // so snooze/wake/group/fork avoid a duplicate linear scan inside sessionEdits.
+  sessionEdits(
+    p,
+    session,
+    groups,
+    (key): Screen => {
+      opened = key
+      return { title: '', draw() {} }
+    },
+    { verified: !sensitiveAction },
+  )
   const control = [...p.controls.values()].find((c) => c.view.label === label)
   if (control?.op.kind !== 'edit') throw Error('The gateway does not offer this for this chat.')
   const { op } = control

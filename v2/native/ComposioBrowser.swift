@@ -1,10 +1,64 @@
 import SwiftUI
+import Synchronization
 
-struct ComposioFilters: Hashable {
-    enum Order: String, CaseIterable {
+/// Shared single-parse cache for `composioDirectory.json` so `ComposioFilters` and `ConnectAppsList`
+/// never decode the bundled directory twice or repeatedly block the MainActor.
+nonisolated enum ComposioDirectoryCache {
+    struct Snapshot: Sendable {
+        let index: [String: String]
+        let slugs: [String: String]
+        let directory: [ComposioToolkit]
+    }
+
+    private static let cached = Mutex<Snapshot?>(nil)
+    private static let warmTask = Mutex<Task<Snapshot, Never>?>(nil)
+
+    /// Returns the already-parsed snapshot if warmed, otherwise parses once and caches it.
+    static func snapshot() -> Snapshot {
+        if let hit = cached.withLock({ $0 }) { return hit }
+        let built = loadFromBundle()
+        cached.withLock { if $0 == nil { $0 = built } }
+        return cached.withLock { $0 } ?? built
+    }
+
+    /// Warms `composioDirectory.json` off the MainActor with singleflight coalescing.
+    static func warm() async -> Snapshot {
+        if let hit = cached.withLock({ $0 }) { return hit }
+        let task: Task<Snapshot, Never> = warmTask.withLock { existing in
+            if let existing { return existing }
+            let created = Task.detached(priority: .utility) {
+                let built = loadFromBundle()
+                cached.withLock { if $0 == nil { $0 = built } }
+                warmTask.withLock { $0 = nil }
+                return cached.withLock { $0 } ?? built
+            }
+            existing = created
+            return created
+        }
+        return await task.value
+    }
+
+    private static func loadFromBundle() -> Snapshot {
+        let featured = ComposioCatalog.featured
+        guard let url = Bundle.main.url(forResource: "composioDirectory", withExtension: "json"),
+              let data = try? Data(contentsOf: url),
+              let names = try? JSONDecoder().decode([String: String].self, from: data) else {
+            return Snapshot(index: [:], slugs: [:], directory: featured)
+        }
+        let known = Set(featured.map(\.slug))
+        let extra = names.compactMap { slug, name -> ComposioToolkit? in
+            guard !known.contains(slug) else { return nil }
+            return ComposioToolkit(slug: slug, name: name, logo: "", description: "", noAuth: false, account: nil)
+        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        return Snapshot(index: names, slugs: AppDirectory.slugs(names), directory: featured + extra)
+    }
+}
+
+nonisolated struct ComposioFilters: Hashable, Sendable {
+    enum Order: String, CaseIterable, Sendable {
         case standard = "Popular", ascending = "Name A–Z", descending = "Name Z–A"
     }
-    enum Scope: String, CaseIterable {
+    enum Scope: String, CaseIterable, Sendable {
         case all = "All apps", connected = "Connected", unconnected = "Not connected", noAuth = "No sign-in"
     }
 
@@ -42,19 +96,14 @@ struct ComposioFilters: Hashable {
         }
     }
 
+    @concurrent
+    static func applyAsync(_ filters: ComposioFilters, to apps: [ComposioToolkit]) async -> [ComposioToolkit] {
+        filters.apply(to: apps)
+    }
+
     #if !targetEnvironment(macCatalyst)
     // This bundled index only suggests names. Project data comes from the verified session.
-    private static let directory: [ComposioToolkit] = {
-        let featured = ComposioCatalog.featured
-        guard let url = Bundle.main.url(forResource: "composioDirectory", withExtension: "json"),
-              let data = try? Data(contentsOf: url),
-              let names = try? JSONDecoder().decode([String: String].self, from: data) else { return featured }
-        let known = Set(featured.map(\.slug))
-        return featured + names.compactMap { slug, name -> ComposioToolkit? in
-            guard !known.contains(slug) else { return nil }
-            return ComposioToolkit(slug: slug, name: name, logo: "", description: "", noAuth: false, account: nil)
-        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-    }()
+    private static var directory: [ComposioToolkit] { ComposioDirectoryCache.snapshot().directory }
 
     func suggestions(for query: String) -> [ComposioToolkit] {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -138,6 +187,11 @@ struct ComposioFilterBar: View {
 /// reuses the same pages. An obsolete search cannot contribute rows to a newer one.
 @MainActor @Observable
 final class ComposioPages {
+    /// Hard cap on automatic full-catalog page walks so large Composio catalogs never trigger a 50-page waterfall.
+    static let maxPages = 20
+    /// Publish accumulated pages to `@Observable items` in batches instead of triggering SwiftUI re-sorts per page.
+    private static let publishBatchSize = 5
+
     struct Request: Equatable {
         let session: String
         let search: String
@@ -152,6 +206,7 @@ final class ComposioPages {
     private var cursor = ""
     private var visited = Set<String>()
     private var seen = Set<String>()
+    private var fetchedPageCount = 0
 
     private(set) var loading = false
     private var generation = 0
@@ -163,7 +218,7 @@ final class ComposioPages {
     }
 
     // Catalyst also uses this model. Its existing list doesn't have a
-    // pagination control, so it still follows the whole catalog.
+    // pagination control, so it still follows the catalog up to `maxPages`.
     func load(_ target: Request?, client: ComposioClient, all: Bool = true) async {
         guard !Task.isCancelled else { return }
         generation += 1
@@ -176,6 +231,7 @@ final class ComposioPages {
             cursor = ""
             visited = []
             seen = []
+            fetchedPageCount = 0
             complete = false
             requestedMore = false
             error = nil
@@ -183,24 +239,51 @@ final class ComposioPages {
         guard let target, !complete, all || cursor.isEmpty || requestedMore else { return }
         if error != nil && !requestedMore && !all { return }
         loading = true
-        defer { if ticket == generation { loading = false } }
+        var pending: [ComposioToolkit] = []
+        var pagesSincePublish = 0
+        func flushPending() {
+            guard !pending.isEmpty else { return }
+            items.append(contentsOf: pending)
+            pending.removeAll(keepingCapacity: true)
+            pagesSincePublish = 0
+        }
+        defer {
+            if ticket == generation {
+                flushPending()
+                loading = false
+            }
+        }
         error = nil
         if cursor.isEmpty && !target.search.isEmpty {
             do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
         }
         while !Task.isCancelled && ticket == generation {
+            if all && fetchedPageCount >= Self.maxPages {
+                complete = true
+                return
+            }
             do {
                 let page = try await client.toolkits(session: target.session, search: target.search, cursor: cursor,
                                                      limit: 50, connectedOnly: target.connected)
                 guard !Task.isCancelled, ticket == generation else { return }
                 requestedMore = false
-                items.append(contentsOf: page.items.filter { seen.insert($0.slug).inserted })
+                fetchedPageCount += 1
+                let added = page.items.filter { seen.insert($0.slug).inserted }
+                if all {
+                    pending.append(contentsOf: added)
+                    pagesSincePublish += 1
+                    if pagesSincePublish >= Self.publishBatchSize {
+                        flushPending()
+                    }
+                } else {
+                    items.append(contentsOf: added)
+                }
                 if !page.next.isEmpty && !visited.insert(page.next).inserted {
                     error = "Composio repeated a page. Refresh the list to try again."
                     return
                 }
                 cursor = page.next
-                complete = cursor.isEmpty
+                complete = cursor.isEmpty || (all && fetchedPageCount >= Self.maxPages)
                 if complete || !all { return }
             } catch {
                 if !Task.isCancelled && ticket == generation {

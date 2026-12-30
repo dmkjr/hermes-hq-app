@@ -18,32 +18,65 @@ import { WidgetFrames } from './widgetFrames'
 import { expired, Page, screen, type Screen, type HostOps, type ClawWire, type Edit } from './page'
 
 type Route = Screen & { parent?: Route }
-type OpenPage = { page: Page; route: Route; expires: number; depth: number }
+type OpenPage = { page: Page; route: Route; expires: number; depth: number; writable: boolean }
 type Pending = { page: string; op: Edit; values: Values; expires: number }
 export type Screens = Record<ClawTool, Screen['draw']> & {
   sessionWorkspace: (p: Page, sessionKey?: string) => Promise<void>
 }
 export class ClawService {
+  private readonly scope = {}
   private pages = new Map<string, OpenPage>()
   private reviews = new Map<string, Pending>()
   private applying = new Set<string>()
   private pruning?: ReturnType<typeof setTimeout>
   private frames: WidgetFrames
+  private makePage(
+    profile: string,
+    wire: ClawWire,
+    samples?: Map<string, { label: string; value: number }[]>,
+    visit?: Map<string, unknown>,
+  ) {
+    const page = new Page(profile, wire, this.host, this.writable, samples, visit)
+    page.scope = this.scope
+    return page
+  }
   private prune() {
     const now = Date.now()
-    for (const { page, expires } of this.pages.values())
-      if (expires <= now && !page.signal.aborted && !this.applying.has(page.wire.epoch)) {
-        // Drop the controls and keep the place, so Refresh can draw it again.
+    let earliest = Infinity
+    for (const { page, expires } of this.pages.values()) {
+      if (page.signal.aborted) continue
+      if (expires <= now && !this.applying.has(page.wire.epoch)) {
+        // Drop the controls and heavy payloads while keeping the route placeholder, so Refresh can draw it again.
         page.dispose()
         page.controls.clear()
+        page.widgets.clear()
+        page.groups = []
+        page.empty = undefined
+        page.dashboard = undefined
+        page.feed = undefined
+        page.log = undefined
+        page.scene = undefined
+        page.samples.clear()
         for (const [key, review] of this.reviews) if (review.page === page.id) this.reviews.delete(key)
+      } else {
+        const nextAt = expires <= now ? now + 15000 : expires
+        if (nextAt < earliest) earliest = nextAt
       }
-    for (const [key, r] of this.reviews) if (r.expires <= now) this.reviews.delete(key)
-    if (!this.pruning && (this.pages.size || this.reviews.size)) {
+    }
+    for (const [key, r] of this.reviews) {
+      if (r.expires <= now) this.reviews.delete(key)
+      else if (r.expires < earliest) earliest = r.expires
+    }
+    if (this.pruning) {
+      clearTimeout(this.pruning)
+      this.pruning = undefined
+    }
+    if (earliest < Infinity) {
+      const delay = Math.max(1000, Math.min(earliest - now, 2147483647))
       this.pruning = setTimeout(() => {
         this.pruning = undefined
         this.prune()
-      }, 15000)
+      }, delay)
       this.pruning.unref()
     }
   }
@@ -66,7 +99,7 @@ export class ClawService {
   }
   async ask(input: import('../../src/shared/clawAsk').ClawAskInput) {
     const q = structuredClone(input)
-    const page = new Page(q.profile, this.wire(q.profile), this.host, this.writable)
+    const page = this.makePage(q.profile, this.wire(q.profile))
     const { epoch } = page.wire
     if (q.action === 'read') return askPolicy(page, q).finally(() => page.dispose())
     if (this.applying.has(epoch)) throw Error('Wait for the current OpenClaw change to finish.')
@@ -81,7 +114,7 @@ export class ClawService {
   // Use the same grants as the management pages, without opening a panel,
   // refreshing a checkout, or reading configuration and update history.
   async updateNotices(profile: string) {
-    const page = new Page(profile, this.wire(profile), this.host, this.writable)
+    const page = this.makePage(profile, this.wire(profile))
     try {
       const [status, list] = await Promise.all([
         page.optional('update.status', {}, 'admin').catch(() => undefined),
@@ -107,7 +140,7 @@ export class ClawService {
   }
   // The same list Gateway status shows first, read without opening a panel.
   async attention(profile: string) {
-    const page = new Page(profile, this.wire(profile), this.host, this.writable)
+    const page = this.makePage(profile, this.wire(profile))
     try {
       const list = await needs(page)
       if (!page.wire.valid()) throw Error(expired)
@@ -118,7 +151,7 @@ export class ClawService {
   }
   /** One job request from Shortcuts, with the grants and account checks of the management pages. */
   async job(q: ClawJobRequest) {
-    const page = new Page(q.profile, this.wire(q.profile), this.host, this.writable)
+    const page = this.makePage(q.profile, this.wire(q.profile))
     try {
       const result = await shortcutJob(page, q)
       // A job that started stays started, whatever happened to the account since.
@@ -132,6 +165,7 @@ export class ClawService {
     this.pages.get(id)?.page.dispose()
     this.pages.delete(id)
     for (const [key, review] of this.reviews) if (review.page === id) this.reviews.delete(key)
+    this.prune()
   }
   closeLive(only?: string) {
     for (const [id, current] of this.pages)
@@ -171,18 +205,26 @@ export class ClawService {
     depth: number,
     previous?: string,
     notice?: string,
+    isRefresh = false,
   ): Promise<ClawResult> {
     const wire = this.wire(profile)
+    const writable = this.writable()
     const old = previous ? this.pages.get(previous) : undefined
-    const page = new Page(
+    const page = this.makePage(
       profile,
       wire,
-      this.host,
-      this.writable,
       old?.route === route ? old.page.samples : undefined,
       this.visit(route),
     )
-    page.renew = () => new Page(profile, this.wire(profile), this.host, this.writable)
+    page.canSkipUnchanged =
+      isRefresh &&
+      !!old &&
+      old.route === route &&
+      !old.page.signal.aborted &&
+      old.page.wire.epoch === wire.epoch &&
+      old.writable === writable &&
+      !notice
+    page.renew = () => this.makePage(profile, this.wire(profile))
     if (depth > 24) throw Error('Return to the main section before opening another detail.')
     try {
       await route.draw(page)
@@ -191,14 +233,20 @@ export class ClawService {
       page.dispose()
       throw e
     }
+    if (page.canSkipUnchanged && page.unchanged && old) {
+      old.expires = Date.now() + 1800000
+      page.dispose()
+      this.prune()
+      return {}
+    }
     const id = page.id
     const groups = page.finish()
     if (previous) this.close(previous)
     if (this.pages.size >= 24) this.close(this.pages.keys().next().value!)
-    this.pages.set(id, { page, route, depth, expires: Date.now() + 1800000 })
+    this.pages.set(id, { page, route, depth, expires: Date.now() + 1800000, writable })
     page.observe(id)
     this.prune()
-    const access = !this.writable()
+    const access = !writable
       ? 'Read-only'
       : wire.allows('admin', '')
         ? 'Management access'
@@ -242,7 +290,7 @@ export class ClawService {
     }
     if (q.action === 'ping') {
       // The round trip of one small read, measured where the socket is.
-      const page = new Page(profile, this.wire(profile), this.host, this.writable)
+      const page = this.makePage(profile, this.wire(profile))
       try {
         const start = performance.now()
         await page.call('last-heartbeat', {}, 'read', 8000)
@@ -287,7 +335,7 @@ export class ClawService {
       if (q.action !== 'back') throw Error(expired)
       page.dispose()
     }
-    if (q.action === 'refresh') return this.draw(profile, route, depth, q.page)
+    if (q.action === 'refresh') return this.draw(profile, route, depth, q.page, undefined, true)
     if (q.action === 'back' && route.parent) return this.draw(profile, route.parent, depth - 1, q.page)
     if (q.action === 'visit' || q.action === 'review') {
       const command = page.controls.get(q.id)
@@ -308,6 +356,7 @@ export class ClawService {
       const token = randomUUID()
       for (const [key, v] of this.reviews) if (v.page === q.page) this.reviews.delete(key)
       this.reviews.set(token, { page: q.page, op, values, expires: Date.now() + 120000 })
+      this.prune()
       const items: [string, string][] = view.fields.filter((f) => fieldShown(f, view.fields, values)).map((f) => {
         const value = values[f.key]
         if (f.kind === 'order')

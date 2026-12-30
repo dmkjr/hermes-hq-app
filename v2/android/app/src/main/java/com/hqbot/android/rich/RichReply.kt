@@ -71,13 +71,25 @@ internal fun RichReply(
     }
 }
 
+private data class InlineMarkwonKey(val appIdentity: Int, val densityDpi: Int)
+
+private val inlineMarkwonCache = android.util.LruCache<InlineMarkwonKey, Markwon>(4)
+
+internal fun cachedInlineMarkwon(context: android.content.Context): Markwon {
+    val appContext = context.applicationContext ?: context
+    val key = InlineMarkwonKey(System.identityHashCode(appContext), appContext.resources.configuration.densityDpi)
+    return synchronized(inlineMarkwonCache) {
+        inlineMarkwonCache.get(key) ?: Markwon.builder(appContext)
+            .usePlugin(StrikethroughPlugin.create()).build()
+            .also { inlineMarkwonCache.put(key, it) }
+    }
+}
+
 /** Render one mixed paragraph through inert Markwon. Substituting before parsing keeps TeX out of Markdown. */
 @Composable
 private fun InlineParagraph(piece: ReplyPiece.Inline, color: Color, onDraft: (String) -> Unit) {
     val context = LocalContext.current
-    val parser = remember(context) {
-        Markwon.builder(context).usePlugin(StrikethroughPlugin.create()).build()
-    }
+    val parser = remember(context) { cachedInlineMarkwon(context) }
     val textColor = if (color == Color.Unspecified) MaterialTheme.colorScheme.onSurface else color
     val palette = scenePalette(textColor)
     val body = MaterialTheme.typography.bodyLarge

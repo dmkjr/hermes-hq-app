@@ -5,15 +5,32 @@ import { waitClock, waitingText } from '../shared/chat-steps'
 import { networkWait } from '../shared/providerActivity'
 import type { Bot, Message, Thread } from '../shared/types'
 import { useHQ } from '../store'
+import { offVisibilityChange, onVisibilityChange, windowHidden } from '../windowVisibility'
 import { ToolGroup } from './Message'
+
+const LIVE_TOOL_CAP = 12
 
 function useElapsed(since?: number) {
   const [start] = useState(Date.now)
   const from = since ?? start
   const [now, setNow] = useState(Date.now)
   useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 1000)
-    return () => window.clearInterval(timer)
+    let timer: ReturnType<typeof setInterval> | undefined
+    const sync = () => {
+      if (timer !== undefined) {
+        clearInterval(timer)
+        timer = undefined
+      }
+      if (windowHidden()) return
+      setNow(Date.now())
+      timer = setInterval(() => setNow(Date.now()), 1000)
+    }
+    onVisibilityChange(sync)
+    sync()
+    return () => {
+      offVisibilityChange(sync)
+      if (timer !== undefined) clearInterval(timer)
+    }
   }, [])
   return Math.max(0, Math.floor((now - from) / 1000))
 }
@@ -61,6 +78,7 @@ export function TypingContent({
 
 function Waiting({ bot, t, calls, onOpen }: Props) {
   const layout = useHQ((s) => s.prefs.toolLayout)
+  const [showAll, setShowAll] = useState(false)
   const label =
     t.activity === 'Stopping…'
       ? t.activity
@@ -68,7 +86,9 @@ function Waiting({ bot, t, calls, onOpen }: Props) {
         ? 'Thinking…'
         : t.compacting
           ? 'Summarizing earlier messages…'
-          : t.waitingReason === networkWait ? uiText(networkWait) : t.waitingReason
+          : t.waitingReason === networkWait
+            ? uiText(networkWait)
+            : t.waitingReason
   // ChatAnnouncements owns live updates. Keep the current step available on demand.
   const content = (
     <TypingContent
@@ -81,13 +101,20 @@ function Waiting({ bot, t, calls, onOpen }: Props) {
   )
   if (!calls.length) return <div className="working-indicator">{content}</div>
   if (layout === 'rows' || layout === 'bubbles') {
+    const hidden = showAll ? 0 : Math.max(0, calls.length - LIVE_TOOL_CAP)
+    const visible = hidden ? calls.slice(-LIVE_TOOL_CAP) : calls
     return (
       <div className={'live-tool-list ' + layout}>
-        {calls.map((m) => (
-          <ToolGroup key={m.id} rows={[m]} live />
+        {hidden > 0 && (
+          <button type="button" className="reveal-steps" onClick={() => setShowAll(true)}>
+            {uiText('Show')} {hidden} {hidden === 1 ? 'earlier step' : 'earlier steps'}
+          </button>
+        )}
+        {visible.map((m) => (
+          <ToolGroup key={m.id} row={m} live />
         ))}
         {onOpen ? (
-          <button type="button" className="working-indicator" title={uiText("View tool calls")} onClick={onOpen}>
+          <button type="button" className="working-indicator" title={uiText('View tool calls')} onClick={onOpen}>
             {content}
             <ChevronRight size={14} />
           </button>
@@ -100,7 +127,7 @@ function Waiting({ bot, t, calls, onOpen }: Props) {
   // A thread occupies the inspector. Keep its steps in that same conversation.
   if (!onOpen) return <ToolGroup rows={calls} indicator={content} />
   return (
-    <button type="button" className="working-indicator" title={uiText("View tool calls")} onClick={onOpen}>
+    <button type="button" className="working-indicator" title={uiText('View tool calls')} onClick={onOpen}>
       {content}
       <ChevronRight size={14} aria-hidden="true" />
     </button>

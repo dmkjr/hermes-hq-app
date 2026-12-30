@@ -352,6 +352,10 @@ private fun TaskActions(state: Planner, plan: PlanSnapshot) {
     }
 }
 
+private val taskWeekRangeFormat = DateTimeFormatter.ofPattern("MMM d")
+private val taskWeekdayFormat = DateTimeFormatter.ofPattern("EEE")
+private val taskTodayDateFormat = DateTimeFormatter.ofLocalizedDate(java.time.format.FormatStyle.MEDIUM)
+
 @Composable
 private fun ColumnScope.TaskList(state: Planner, plan: PlanSnapshot) {
     val today = LocalDate.now()
@@ -360,12 +364,17 @@ private fun ColumnScope.TaskList(state: Planner, plan: PlanSnapshot) {
     val groups = remember(plan, query, view, state.filter, state.selectedDay, today) {
         plan.groups(view, query, state.filter, today, state.selectedDay)
     }
-    val foundGoals = if (query.isBlank()) emptyList() else plan.goals.filter { goalMatches(it, query, plan) }
-    val all = groups.flatMap { it.tasks }
-    val waiting = all.filter { it.waiting(today) }
+    val foundGoals = remember(plan, query) {
+        if (query.isBlank()) emptyList() else plan.goals.filter { goalMatches(it, query, plan) }
+    }
+    val all = remember(groups) { groups.flatMap { it.tasks } }
+    val waiting = remember(all, today) { all.filter { it.waiting(today) } }
+    val tasksBySection = remember(plan) { plan.tasks.groupBy { it.str("section") } }
     val isToday = view == "today" && query.isBlank()
     val focused = isToday && state.waitingOnly && waiting.isNotEmpty()
-    val shown = if (focused) listOf(TaskGroup("Waiting on you", waiting)) else groups
+    val shown = remember(focused, waiting, groups) {
+        if (focused) listOf(TaskGroup("Waiting on you", waiting)) else groups
+    }
     val showCapture = plan.canWrite && !state.selecting &&
         view !in setOf("lists", "ideas", "bots", "logbook") && (!view.startsWith("list:") || plan.section(view.removePrefix("list:")) != null)
     val progress = isToday && all.isNotEmpty() && !state.selecting
@@ -403,8 +412,8 @@ private fun ColumnScope.TaskList(state: Planner, plan: PlanSnapshot) {
             }
             if (view == "lists" && query.isEmpty()) {
                 item { if (plan.supportsListsEdit()) Action("New list") { state.editList() } }
-                items(plan.sections) { list ->
-                    val tasks = plan.tasks.filter { it.str("section") == list.id }
+                items(plan.sections, key = { list -> "section:${list.id}" }) { list ->
+                    val tasks = tasksBySection[list.id].orEmpty()
                     WorkRow(list.str("name"), parts("${tasks.count { !it.done }} open", "${tasks.count { it.done }} done",
                         if (!list.optBoolean("today", true)) "Hidden from Today" else null), onClick = { state.show("list:${list.id}") },
                         trailing = {
@@ -417,7 +426,7 @@ private fun ColumnScope.TaskList(state: Planner, plan: PlanSnapshot) {
             } else {
                 if (foundGoals.isNotEmpty()) {
                     item { Heading("Goals") }
-                    items(foundGoals) { GoalRow(state, plan, it) }
+                    items(foundGoals, key = { goal -> "goal:${goal.id}" }) { GoalRow(state, plan, it) }
                 }
                 if (view.startsWith("list:") && query.isBlank()) item {
                     val list = plan.section(view.removePrefix("list:"))
@@ -474,7 +483,10 @@ private fun LazyListScope.taskGroup(state: Planner, plan: PlanSnapshot, group: T
             else -> group.name
         })
     } else item { Spacer(Modifier.height(6.dp)) }
-    itemsIndexed(group.tasks) { index, task ->
+    itemsIndexed(group.tasks, key = { index, task ->
+        val id = task.id
+        if (id.isNotEmpty()) "${group.name}:$id" else "${group.name}:idx:$index"
+    }) { index, task ->
         val separated = state.filter.sort == "Manual" && plan.canWrite && !state.selecting
         TaskRow(state, plan, task, selection = state.selecting, first = separated || index == 0, highlighted = task.id == firstMatch,
             last = separated || index == group.tasks.lastIndex, dayImplicit = state.view == "today" && group.name == "Today")
@@ -588,13 +600,15 @@ internal fun TaskRow(
 @Composable
 private fun Upcoming(state: Planner, plan: PlanSnapshot, today: LocalDate) {
     val start = today.plusWeeks(state.week.toLong())
-    val counts = plan.tasks.filter(state.filter::matches).mapNotNull { it.planDay(today) }.groupingBy { it }.eachCount()
+    val counts = remember(plan, state.filter, today) {
+        plan.tasks.filter(state.filter::matches).mapNotNull { it.planDay(today) }.groupingBy { it }.eachCount()
+    }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         WorkIcon(Icons.Outlined.ChevronLeft, "Previous week", state.week > 0) {
             state.week--
             state.selectedDay = null
         }
-        Text("${start.format(DateTimeFormatter.ofPattern("MMM d"))} – ${start.plusDays(6).format(DateTimeFormatter.ofPattern("MMM d"))}",
+        Text("${start.format(taskWeekRangeFormat)} – ${start.plusDays(6).format(taskWeekRangeFormat)}",
             Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
         Action("All dates") { state.week = 0; state.selectedDay = null }
         WorkIcon(Icons.Outlined.ChevronRight, "Next week") { state.week++; state.selectedDay = null }
@@ -606,7 +620,7 @@ private fun Upcoming(state: Planner, plan: PlanSnapshot, today: LocalDate) {
             FilterChip(selected = state.selectedDay == day, onClick = { state.selectedDay = day.takeUnless { it == state.selectedDay } },
                 label = {
                     Column(Modifier.padding(vertical = 6.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(day.format(DateTimeFormatter.ofPattern("EEE")))
+                        Text(day.format(taskWeekdayFormat))
                         Text(day.dayOfMonth.toString(), fontWeight = FontWeight.SemiBold)
                         Text(count.toString(), style = MaterialTheme.typography.labelSmall)
                     }
@@ -622,7 +636,7 @@ private fun TaskQuickEntry(state: Planner, plan: PlanSnapshot) {
     val form = state.defaultForm(parsed)
     val title = when {
         state.view.startsWith("list:") -> "Add to " + plan.section(state.view.removePrefix("list:"))?.str("name")
-        state.view == "today" -> "Add task for " + LocalDate.now().format(DateTimeFormatter.ofLocalizedDate(java.time.format.FormatStyle.MEDIUM))
+        state.view == "today" -> "Add task for " + LocalDate.now().format(taskTodayDateFormat)
         else -> "Add a task"
     }
     fun save() {

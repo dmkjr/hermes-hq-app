@@ -8,6 +8,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -96,15 +98,20 @@ internal fun validateChange(target: Project?, change: ProjectChange) {
 }
 
 internal interface ProjectSource {
+    val accountId: String get() = ""
+    val cacheScope: String get() = ""
     val profile: String
     val profiles: List<String>
     fun forProject(project: Project?): ProjectSource = this
+    fun restoreDirectory(directory: ProjectDirectory) {}
     suspend fun directory(includeRecents: Boolean = true): ProjectDirectory
     suspend fun preferences(): ProjectPreferences
     suspend fun settings(key: String, before: ProjectOptions, next: ProjectOptions): ProjectPreferences
     suspend fun reorder(before: List<String>, next: List<String>): ProjectPreferences
     suspend fun change(project: Project?, action: ProjectChange): Project?
     suspend fun chats(project: Project, previous: ChatPage? = null): ChatPage
+    suspend fun chats(project: Project, previous: ChatPage? = null, onActive: (suspend (ChatPage) -> Unit)?): ChatPage =
+        chats(project, previous).also { onActive?.invoke(it) }
     suspend fun search(text: String, directory: ProjectDirectory, scoped: Project?): ChatSearch
     suspend fun folder(path: String?, typed: String = ""): FolderPage
     suspend fun models(profile: String): List<ProjectModel>
@@ -122,12 +129,19 @@ internal const val REVIEW_ROOT = "/api/plugins/hermes-hq-push/sessions/"
 internal const val ADD_ON_REQUIRED = "Repository links and pull requests need the HQ add-on on this gateway."
 internal const val VERIFY_CHANGE = "Hermes didn’t confirm the change. Refresh projects before trying again."
 internal fun encoded(value: String): String = URLEncoder.encode(value, "UTF-8").replace("+", "%20")
+private const val MAX_SEARCH_HYDRATION = 8
 
 private class GatewayProjects(private val api: HqApi) : ProjectSource {
     @Volatile private var directoryIndex: ProjectIndex? = null
     @Volatile private var hiddenKeys: Set<String> = emptySet()
+    override val accountId = api.accountId
     override val profile = api.profile
     override val profiles = (listOf(profile) + api.profiles).filter(::validIdentifier).distinct()
+
+    override fun restoreDirectory(directory: ProjectDirectory) {
+        directoryIndex = ProjectIndex(directory.projects)
+        hiddenKeys = directory.hiddenKeys
+    }
 
     // The parent supplies the connection for this profile. Never switch it by injecting a profile into an RPC.
     private fun requireOwner(project: Project) {
@@ -136,9 +150,9 @@ private class GatewayProjects(private val api: HqApi) : ProjectSource {
 
     override suspend fun preferences() = readSessionDocument(api).preferences()
     override suspend fun settings(key: String, before: ProjectOptions, next: ProjectOptions) =
-        updateSettings(api, key, before, next)
+        updateSettings(api, key, before, next).also { ProjectDirectoryCache.invalidate(accountId) }
     override suspend fun reorder(before: List<String>, next: List<String>) =
-        updateSessionDocument(api) { it.reordered(before, next) }
+        updateSessionDocument(api) { it.reordered(before, next) }.also { ProjectDirectoryCache.invalidate(accountId) }
 
     private suspend fun saved() = readListing(api.rpc("projects.list"), profile, false)
 
@@ -227,7 +241,7 @@ private class GatewayProjects(private val api: HqApi) : ProjectSource {
 
     override suspend fun change(project: Project?, action: ProjectChange): Project? {
         validateChange(project, action)
-        if (action is ProjectChange.Create) return create(action)
+        if (action is ProjectChange.Create) return create(action).also { ProjectDirectoryCache.invalidate(accountId) }
         val target = project ?: throw ProjectFailure("Choose a project.")
         requireOwner(target)
         val current = saved().firstOrNull { it.id == target.id } ?: throw ProjectFailure("This project is no longer available.")
@@ -238,12 +252,15 @@ private class GatewayProjects(private val api: HqApi) : ProjectSource {
         when (action) {
             is ProjectChange.Archive -> {
                 val reply = api.rpc("projects.archive", params.put("restore", !action.archived))
-                return readListing(reply, profile, false).firstOrNull { it.id == target.id && it.archived == action.archived }
+                val updated = readListing(reply, profile, false).firstOrNull { it.id == target.id && it.archived == action.archived }
                     ?: throw ProjectFailure(VERIFY_CHANGE)
+                ProjectDirectoryCache.invalidate(accountId)
+                return updated
             }
             ProjectChange.Delete -> {
                 val after = readListing(api.rpc("projects.delete", params), profile, false)
                 if (after.any { it.id == target.id }) throw ProjectFailure(VERIFY_CHANGE)
+                ProjectDirectoryCache.invalidate(accountId)
                 return null
             }
             is ProjectChange.Activate -> {
@@ -251,6 +268,7 @@ private class GatewayProjects(private val api: HqApi) : ProjectSource {
                 val reply = api.rpc("projects.set_active", json("id" to target.id.takeIf { action.enabled }))
                 if (!reply.has("active_id") || reply.word("active_id") != target.id.takeIf { action.enabled })
                     throw ProjectFailure(VERIFY_CHANGE)
+                ProjectDirectoryCache.invalidate(accountId)
                 return current.copy(active = action.enabled)
             }
             else -> Unit
@@ -279,10 +297,15 @@ private class GatewayProjects(private val api: HqApi) : ProjectSource {
             else -> true
         }
         if (!consistent) throw ProjectFailure(VERIFY_CHANGE)
+        ProjectDirectoryCache.invalidate(accountId)
         return result
     }
 
-    override suspend fun chats(project: Project, previous: ChatPage?): ChatPage = coroutineScope {
+    override suspend fun chats(project: Project, previous: ChatPage?): ChatPage = chats(project, previous, null)
+
+    override suspend fun chats(
+        project: Project, previous: ChatPage?, onActive: (suspend (ChatPage) -> Unit)?,
+    ): ChatPage = coroutineScope {
         requireOwner(project)
         val cursor = previous?.cursor
         val limit = if (cursor == null) ((previous?.limit ?: 0) + 50).coerceAtMost(500) else 50
@@ -291,19 +314,26 @@ private class GatewayProjects(private val api: HqApi) : ProjectSource {
         if (cursor != null) params.put("cursor", cursor).put("limit", limit) else params.put("session_limit", limit)
         val archived = if (previous == null && !project.home) async { optionalRead { recent(archived = true) } } else null
         val page = readChatPage(api.rpc("projects.project_sessions", params), project, limit)
-        val older = archived?.await()
         val index = directoryIndex ?: ProjectIndex(listOf(project))
         val hidden = hiddenKeys + page.hiddenKeys + previous?.hiddenKeys.orEmpty()
+        val activeChats = mergeChats(previous?.chats.orEmpty(), page.chats).filterNot { it.key in hidden }
+        val stalled = page.hasMore && ((cursor != null && cursor == page.cursor) || (page.cursor == null && limit >= 500))
+        val repos = mergedRepos(previous?.repos.orEmpty(), page.repos)
+        val activePage = page.copy(
+            chats = activeChats, hasMore = page.hasMore && !stalled, hiddenKeys = hidden, repos = repos,
+            warning = if (stalled) "This gateway couldn’t page further. Search to find older chats." else null,
+        )
+        if (archived != null && onActive != null) onActive(activePage)
+        val older = archived?.await()
+        if (archived == null) return@coroutineScope activePage
         val combined = mergeChats(previous?.chats.orEmpty(), page.chats, older.orEmpty().filter { chat ->
             index.owner(chat)?.selection == project.selection
         }).filterNot { it.key in hidden }
-        val stalled = page.hasMore && ((cursor != null && cursor == page.cursor) || (page.cursor == null && limit >= 500))
-        page.copy(
-            chats = combined, hasMore = page.hasMore && !stalled, hiddenKeys = hidden,
-            repos = mergedRepos(previous?.repos.orEmpty(), page.repos),
+        activePage.copy(
+            chats = combined,
             warning = when {
                 stalled -> "This gateway couldn’t page further. Search to find older chats."
-                archived != null && older == null -> "Older archived chats couldn’t be checked."
+                older == null -> "Older archived chats couldn’t be checked."
                 else -> null
             },
         )
@@ -354,12 +384,19 @@ private class GatewayProjects(private val api: HqApi) : ProjectSource {
                 hit.cwd.isBlank() && hit.projectId == null -> unresolved += hit
             }
         }
-        for (batch in unresolved.chunked(4)) {
+        val toResolve = if (unresolved.size > MAX_SEARCH_HYDRATION) {
+            partial = true
+            unresolved.take(MAX_SEARCH_HYDRATION)
+        } else unresolved
+        if (toResolve.isNotEmpty()) {
+            val gate = Semaphore(3)
             val records = coroutineScope {
-                batch.map { hit ->
+                toResolve.map { hit ->
                     async {
-                        val record = optionalRead { api.request("/api/sessions/" + encoded(hit.id), profile = hit.profile) }
-                        hit to record
+                        gate.withPermit {
+                            val record = optionalRead { api.request("/api/sessions/" + encoded(hit.id), profile = hit.profile) }
+                            hit to record
+                        }
                     }
                 }.awaitAll()
             }
@@ -492,6 +529,7 @@ private class GatewayProjects(private val api: HqApi) : ProjectSource {
                 (confirmed.word("profile") ?: confirmed.word("profile_name") ?: chat.profile) != chat.profile
             ) throw ProjectFailure(VERIFY_CHANGE)
         }
+        ProjectDirectoryCache.invalidate(accountId)
     }
 
     override suspend fun move(chat: ProjectChat, target: Project) {
@@ -501,5 +539,6 @@ private class GatewayProjects(private val api: HqApi) : ProjectSource {
             throw ProjectFailure("Choose a current project for this Bot with a working folder.")
         val reply = api.rpc("session.workspace.move", json("session_key" to chat.id, "cwd" to target.root))
         if (normalized(reply.word("cwd").orEmpty()) != normalized(target.root)) throw ProjectFailure(VERIFY_CHANGE)
+        ProjectDirectoryCache.invalidate(accountId)
     }
 }

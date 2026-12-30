@@ -320,9 +320,14 @@ function TaskWorkspace({ bot, protect, titleSlot, showSearch }: Props) {
       return () => protect()
     }
   }, [dirty, linkDraft, protect, listing])
+  const lastFocusReload = useRef(0)
   useEffect(() => {
     if (busy || dirty || held || selection) return
-    const refresh = () => data.reload()
+    const refresh = () => {
+      if (document.hidden || Date.now() - lastFocusReload.current < 15_000) return
+      lastFocusReload.current = Date.now()
+      data.reload()
+    }
     window.addEventListener('focus', refresh)
     return () => window.removeEventListener('focus', refresh)
   }, [busy, dirty, held, selection])

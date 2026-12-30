@@ -66,7 +66,9 @@ import type {Bot, HostInfo} from '../shared/types'
 import {get,hasUnread,newChatFor,openSessionDraft,openAgent,pref,selectBot,set,startDraft,toast,toggle,useHQ} from '../store'
 import {hasSessionDraft,sessionListMarks,changeSession,currentNavigationGeneration,nextNavigationGeneration,type SessionRow} from '../sessionActions'
 import {useSessionChanges} from '../sessionChanges'
-import {gatewayScope,pairKey,readCached,shallowEqualRecords} from '../sessionReads'
+import {gatewayScope,pairKey,shallowEqualRecords,collect,fetchShared,readCached} from '../sessionReads'
+import { useVisibleInterval } from '../useVisibleInterval'
+import { windowHidden } from '../windowVisibility'
 import { SavedCopy, savedSince } from './SavedCopy'
 import {anchor,keyboardContext,Button,Feedback,highlightMatch,Row,Section,Select} from './ui'
 import {Face,faceSize} from './Face'
@@ -78,11 +80,12 @@ import {
   fetchProjectsList,
   fetchSessionsPage,
   projectBotChoice,
+  readProjectsSwr,
   useDirectory,
   useProfileActivity,
-  useProjectPreview,
   useProfileResults,
   useProjectStatus,
+  writeProjectsSwr,
 } from './sessionDirectory'
 function Query({q,change,refresh,hint,submit}:{q:string;change:(s:string)=>void;refresh:()=>void;hint:string;submit?:()=>void}){
  return <div className="library-search"><label className="search-field">
@@ -124,16 +127,15 @@ export function sessionDetail(row: Pick<SessionRow, 'preview' | 'last_reply'>, t
 export function useDayKey(format: Intl.DateTimeFormat, sections = false) {
   const read = () => sections ? listDay(Date.now(), time => format.format(time)) : format.format(Date.now())
   const [day, setDay] = useState(read)
+  const update = useCallback(() => setDay(read()), [format, sections])
+  useVisibleInterval(update, 60_000, { runOnVisible: true, runImmediately: true })
   useEffect(() => {
-    const update = () => setDay(read())
-    update()
-    const timer = setInterval(update, 60_000)
-    window.addEventListener('focus', update)
-    return () => {
-      clearInterval(timer)
-      window.removeEventListener('focus', update)
+    const onFocus = () => {
+      if (!windowHidden()) update()
     }
-  }, [format])
+    window.addEventListener('focus', onFocus)
+    return () => window.removeEventListener('focus', onFocus)
+  }, [update])
   return day
 }
 
@@ -384,7 +386,6 @@ export function AllChats({workspace = false, visible = true, wide, enter = 0, on
   // Keep successful pages even if another session source fails.
   const unavailable:string[]=[]
   const archivedIds=new Set<string>()
-  let archiveCursor:string|undefined
 
   const readStored=async()=>{
     try{
@@ -424,39 +425,32 @@ export function AllChats({workspace = false, visible = true, wide, enter = 0, on
         ()=>{live=false;return [] as SessionRow[]},
       )
     : Promise.resolve([] as SessionRow[])
-  const readArchived=includeArchive
-    ? (async()=>{
-        const collected:SessionRow[]=[]
-        try{
-          for(let i=0;i<limit;i++){
-            const page=await archivedPage(profile,search,archiveCursor,includeRuns,signal)
-            if(page.partial)partial=true
-            collected.push(...page.sessions)
-            archiveCursor=page.next_cursor||undefined
-            if(!archiveCursor)break
-          }
-        }catch{
-          unavailable.push('Archived chats')
-          archiveCursor=undefined
-        }
-        return collected
-      })()
-    : Promise.resolve([] as SessionRow[])
-
-  const [,liveRows,archivedRows]=await Promise.all([readStored(),readLive,readArchived])
+  const [,liveRows]=await Promise.all([readStored(),readLive])
   signal.throwIfAborted()
   // A saved copy says so itself. It never claims to know what runs now.
   if(!live&&!savedAt)unavailable.push('Live chats')
   rows.push(...liveRows)
-  if(includeArchive&&archivedRows.length){
-    const present=new Set(rows.map(storedId))
-    for(const row of archivedRows){
-      const id=storedId(row)
-      if(id&&!present.has(id)){archivedIds.add(id);rows.push(row)}
+  return {rows,cursor,archivedIds,partial,unavailable,savedAt}
+ },[owner,scope,search,includeRuns,limit])
+ const loadAllArchived=useCallback(async (profile:string,signal:AbortSignal)=>{
+  const collected:SessionRow[]=[]
+  let archiveCursor:string|undefined
+  let partial=false
+  let failed=false
+  try{
+    for(let i=0;i<limit;i++){
+      const page=await archivedPage(profile,search,archiveCursor,includeRuns,signal)
+      if(page.partial)partial=true
+      collected.push(...page.sessions)
+      archiveCursor=page.next_cursor||undefined
+      if(!archiveCursor)break
     }
+  }catch{
+    failed=true
+    archiveCursor=undefined
   }
-  return {rows,cursor:cursor||archiveCursor,archivedIds,partial,unavailable,savedAt}
- },[owner,scope,search,includeRuns,includeArchive,limit])
+  return {rows:collected,cursor:archiveCursor,partial,failed}
+ },[search,includeRuns,limit])
  const retainKey=JSON.stringify([signature,scope,includeArchive,includeRuns])
  const list=useProfileResults(
    profiles,
@@ -465,11 +459,26 @@ export function AllChats({workspace = false, visible = true, wide, enter = 0, on
    [search,limit,version],
    visible&&text===search,
    {
-     id:'allchats:'+scope+':'+Number(includeArchive)+':'+Number(includeRuns)+':'+queryKey,
+     id:'allchats:'+scope+':'+Number(includeRuns)+':'+queryKey,
      domain:'sessions',
      ttlMs:SESSIONS_TTL_MS,
      dirty:activity,
      retainKey,
+     deferActivity:true,
+   },
+ )
+ const archivedList=useProfileResults(
+   profiles,
+   loadAllArchived,
+   [signature,scope,includeRuns,...(!workspace||claw?[queryKey]:[])],
+   [search,limit,version],
+   visible&&includeArchive&&text===search,
+   {
+     id:'allchats.archived:'+scope+':'+Number(includeRuns)+':'+queryKey,
+     domain:'sessions',
+     ttlMs:SESSIONS_TTL_MS,
+     dirty:activity,
+     deferActivity:true,
    },
  )
  // Only loading older chats holds its button. A background refresh leaves it alone.
@@ -489,9 +498,30 @@ export function AllChats({workspace = false, visible = true, wide, enter = 0, on
  const includeArchived=filter==='all'&&sources?.archive!==false
  const fullText=useProfileResults(profiles,
    profile=>window.hq.call('searchMessages',{profile,query:term,scope,includeArchived}),
-   [signature,term,scope,includeArchived],[version,activity.revision],visible&&!!term)
+   [signature,term,scope,includeArchived],[version],visible&&!!term,
+   {id:'allchats.search:'+scope+':'+Number(includeArchived)+':'+term,domain:'search',ttlMs:SESSIONS_TTL_MS,dirty:activity,deferActivity:true})
  const hits=fullText.value
- const results=list.value?.results
+ const rawResults=list.value?.results
+ const archivedResults=archivedList.value?.results
+ const results=useMemo(()=>{
+   if(!rawResults&&!(includeArchive&&archivedResults))return rawResults
+   if(!includeArchive||!archivedResults?.size)return rawResults
+   const merged=new Map(rawResults??[])
+   for(const [profile,arch] of archivedResults){
+     const base=merged.get(profile)
+     if(!base)continue
+     const rows=[...base.rows]
+     const archivedIds=new Set(base.archivedIds)
+     const present=new Set(rows.map(storedId))
+     for(const row of arch.rows){
+       const id=storedId(row)
+       if(id&&!present.has(id)){archivedIds.add(id);rows.push(row)}
+     }
+     const unavailable=arch.failed&&!base.unavailable.includes('Archived chats')?[...base.unavailable,'Archived chats']:base.unavailable
+     merged.set(profile,{...base,rows,archivedIds,cursor:base.cursor||arch.cursor,partial:base.partial||arch.partial,unavailable})
+   }
+   return merged
+ },[rawResults,archivedResults,includeArchive])
  const warnings=useMemo(()=>{
    const map=new Map<string,string[]>()
    for(const [profile,result] of results??[]){
@@ -741,7 +771,7 @@ export function AllChats({workspace = false, visible = true, wide, enter = 0, on
  return <div className="library other-sessions" ref={root}>
   {menu.view}{saveds.view}
   {wide===undefined&&<div className={workspace ? 'sessions-tools' : undefined}>
-   <Query q={q} change={write} submit={enterSearch} refresh={()=>{list.reload();fullText.reload();if(saveds.active)saveds.reload()}} hint={picked?uiText("Search")+' '+picked.name:uiText("Search all chats")}/>
+   <Query q={q} change={write} submit={enterSearch} refresh={()=>{list.reload();if(includeArchive)archivedList.reload();fullText.reload();if(saveds.active)saveds.reload()}} hint={picked?uiText("Search")+' '+picked.name:uiText("Search all chats")}/>
    {narrowed&&!!text&&<SearchScope label={picked&&!count&&chosenFilter==='all'?picked.name:uiText("Filtered chats")} wide={everywhere} change={widen}/>}
    <div className="session-filters">
     {!workspace && <span>{entries.length} {uiText("chats")}</span>}
@@ -952,9 +982,19 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
  const colorMap=useMemo(()=>record(p.colors),[p.colors])
  const favorites=useMemo(()=>stringList(p.favoriteProjects),[p.favoriteProjects])
  const favoriteSet=useMemo(()=>new Set(favorites),[favorites])
+ const hydratedProjectsRef=useRef<{owner:string;profiles:Set<string>}>({owner:'',profiles:new Set()})
  const loadProjects=useCallback(
-   (profile:string,_signal:AbortSignal,force:boolean)=>fetchProjectsList(owner,profile,force),
-   [owner],
+   async (profile:string,_signal:AbortSignal,force:boolean)=>{
+     if(hydratedProjectsRef.current.owner!==owner){
+       hydratedProjectsRef.current={owner,profiles:new Set()}
+     }
+     const revalidate=force||!hydratedProjectsRef.current.profiles.has(profile)
+     const res=await fetchProjectsList(owner,profile,revalidate)
+     if(hydratedProjectsRef.current.owner===owner)hydratedProjectsRef.current.profiles.add(profile)
+     writeProjectsSwr(owner,profile,res,profiles)
+     return res
+   },
+   [owner,profiles],
  )
  const list=useProfileResults(
    profiles,
@@ -964,6 +1004,20 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
    visible,
    {id:'projects.list',domain:'projects',ttlMs:PROJECTS_TTL_MS},
  )
+ const swrProjects=useMemo(()=>readProjectsSwr(owner),[owner])
+ const effectiveProjectResults=useMemo(()=>{
+   const map=new Map<string,ProjectInfo[]>()
+   for(const profile of profiles){
+     const authoritative=list.value?.results.get(profile)
+     if(authoritative){
+       map.set(profile,authoritative.projects)
+     }else if(swrProjects&&Object.hasOwn(swrProjects,profile)){
+       // SWR placeholder ONLY before authoritative projects.list resolves for this profile.
+       map.set(profile,swrProjects[profile].projects)
+     }
+   }
+   return map
+ },[list.value,profiles,swrProjects])
  useEffect(()=>{
    if(!list.value)return
    const existing=get().prefs.projectRoots
@@ -974,37 +1028,13 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
    }
    if(!shallowEqualRecords(projectRoots,existing))pref({projectRoots})
  },[list.value])
- const persistedProjects=useMemo(()=>{
-   try{
-     const raw=localStorage.getItem('hq.projects.swr.v1:'+owner)
-     if(!raw)return undefined
-     const parsed=JSON.parse(raw) as [string,ProjectInfo[]][]
-     if(!Array.isArray(parsed))return undefined
-     return new Map<string,ProjectInfo[]>(parsed.filter((e):e is [string,ProjectInfo[]]=>Array.isArray(e)&&typeof e[0]==='string'&&Array.isArray(e[1])))
-   }catch{return undefined}
- },[owner])
- useEffect(()=>{
-   if(list.pending||!list.value?.results.size)return
-   try{
-     const entries=[...list.value.results].map(([profile,value])=>[profile,value.projects] as const)
-     localStorage.setItem('hq.projects.swr.v1:'+owner,JSON.stringify(entries))
-   }catch{}
- },[owner,list.pending,list.value])
- const saved=useMemo(()=>{
-   const map=new Map<string,ProjectInfo[]>(persistedProjects)
-   for(const [profile,value] of list.value?.results??[])map.set(profile,value.projects)
-   return savedProjects(profiles,map)
- },[list.value,persistedProjects,profiles])
+ const saved=useMemo(()=>savedProjects(profiles,effectiveProjectResults),[effectiveProjectResults,profiles])
  const projects=useMemo(()=>new Map<string,Holder[]>(saved.map(project=>[project.key,project.holders])),[saved])
  // Chats in no project have a page of their own. It is no folder and no Bot's project.
  // A Bot's own panel lists projects alone, like the drawer on iPhone.
  const home=key===homeProject&&!claw&&workspace
  const group=home?noHolders:projects.get(key)
  const selected=home?{profile:bot.id,item:{id:homeProject,name:uiText('Home'),slug:homeProject,created_at:0} as ProjectInfo}:group?.find(r=>r.profile===bot.id)??group?.[0]
- const holderKey=useMemo(
-   ()=>group?group.map(h=>pairKey(h.profile,h.item.id)).join('|'):'',
-   [group],
- )
  const {status:liveStatus,ready:liveReady,reload:reloadOwners}=useProjectStatus(bots,signature,projects,threads,needs,visible&&!selected&&(!!projects.size||workspace&&!claw&&!!list.value),workspace&&!claw)
  // A project's own page keeps the order the list last had.
  const listStatus=useRef(liveStatus)
@@ -1034,11 +1064,12 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
    return {filtered:all,starred:all.filter(item=>item.favorite),others:all.filter(item=>!item.favorite)}
  },[placed,current,term])
  const [limit,more]=useState(32)
- const activity=useProfileActivity(profiles,signature,visible&&!!selected)
  const chatProfiles=useMemo(
    ()=>!selected||!group?[]:absoluteFolder(key)||home?home?profiles.filter(profile=>list.value?.results.has(profile)):profiles:[...new Set(group.map(h=>h.profile))],
    [selected?.profile,group,key,profiles,home,list.value],
  )
+ const chatProfilesSignature=useMemo(()=>JSON.stringify([owner,chatProfiles]),[owner,chatProfiles])
+ const activity=useProfileActivity(chatProfiles,chatProfilesSignature,visible&&!!selected)
  const {roots:projectRootsList,own:projectFolders}=useMemo(()=>{
    const folders=folderKeys(projects)
    return {roots:[...folders.keys()],own:new Set([...folders].flatMap(([folder,owner])=>owner===key?[folder]:[]))}
@@ -1047,27 +1078,58 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
  const finder=useMemo(()=>projectFinder(saved,membership),[saved,membership])
  const findProject=useRef(finder)
  findProject.current=finder
- const {publish,rows:previewRows}=useProjectPreview(signature,key,holderKey)
+ const loadProfileTree=useCallback(async (profile:string,signal:AbortSignal,force:boolean)=>{
+   const profileHolders=(group??[]).filter(h=>h.profile===profile)
+   if(!profileHolders.length)return {chats:[] as ReturnType<typeof treeChats>,more:false,failed:false,holderIds:[] as string[]}
+   const out=await collect(
+     profileHolders.map(h=>h.item.id),
+     async (id)=>{
+       try{
+         const {chats,more}=await fetchShared(
+           owner,
+           JSON.stringify(['project.tree',profile,id,limit]),
+           ()=>loadProjectPage(profile,id,limit,undefined,force),
+           {ttlMs:3000,profile,domain:'sessions',force},
+         )
+         signal.throwIfAborted()
+         return {chats,more,failed:false}
+       }catch{
+         return {chats:[] as ReturnType<typeof treeChats>,more:false,failed:true}
+       }
+     },
+     signal,
+     undefined,
+     {concurrency:3},
+   )
+   signal.throwIfAborted()
+   const chats: ReturnType<typeof treeChats> = []
+   let hasMore=false, failed=out.failures.length>0
+   for(const res of out.results.values()){
+     chats.push(...res.chats)
+     hasMore||=res.more
+     failed||=res.failed
+   }
+   return {chats,more:hasMore,failed,holderIds:profileHolders.map(h=>h.item.id)}
+ },[group,limit,owner])
+ // Phase 1 (fast provisional paint): projects.project_sessions + cached working.sessions seed,
+ // never blocked on archived, stored pagination, or unread scans.
+ const loadProjectPreview=useCallback(async (profile:string,signal:AbortSignal,force:boolean)=>{
+   const treeRes=await loadProfileTree(profile,signal,force)
+   signal.throwIfAborted()
+   const cachedWorking=readCached<{rows:[string,SessionRow][]}>(owner,'working.sessions\0'+profile,{profile,domain:'sessions'})
+   const seededListed=cachedWorking?.value.rows.map(([,row])=>row)??[]
+   const marks=sessionListMarks(profile)
+   const rows=home
+     ? homeConversations(seededListed,[],marks,row=>findProject.current(profile,row))
+     : projectConversations(profile,key,projectRootsList,seededListed,treeRes.chats,marks,projectFolders,undefined,treeRes.holderIds)
+   return {rows,more:treeRes.more,partial:treeRes.failed,owner:key,limit,provisional:true as const}
+ },[loadProfileTree,owner,home,key,projectRootsList,projectFolders])
+ // Phase 2 (authoritative active chats): tree + stored + live + bounded unread reconciliation.
  const loadProjectChats=useCallback(async (profile:string,signal:AbortSignal,force:boolean)=>{
    const readAt=Date.now()
    const listed: SessionRow[] = []
-   const tree: ReturnType<typeof treeChats> = []
    let hasMore = false, partial = false
-   const profileHolders=(group??[]).filter(h=>h.profile===profile)
-   const treeTask=Promise.all(profileHolders.map(async({item})=>{
-     try {
-       const {chats,more}=await loadProjectPage(profile,item.id,limit,signal)
-       return {chats,more,failed:false}
-     } catch {
-       return {chats:[] as ReturnType<typeof treeChats>,more:false,failed:true}
-     }
-   })).then(results=>{
-     if(!signal.aborted&&!home&&results.some(r=>r.chats.length)){
-       const rows=projectConversations(profile,key,projectRootsList,[],results.flatMap(r=>r.chats),sessionListMarks(profile),projectFolders)
-       publish(profile,rows,signal)
-     }
-     return results
-   })
+   const treeTask=loadProfileTree(profile,signal,force)
    const storedTask=absoluteFolder(key)||home
      ? (async()=>{
          const rows:SessionRow[]=[]
@@ -1097,30 +1159,10 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
          ()=>({rows:[] as SessionRow[],failed:true}),
        )
      : Promise.resolve(undefined)
-   // Done is the project's archived chats, the same ones the iPhone lists there.
-   const archiveTask=(async()=>{
-     const rows:SessionRow[]=[]
-     let cursor:string|undefined,failed=false
-     try {
-       for(let page=0;page<Math.ceil(limit/50);page++){
-         const next=await archivedPage(profile,'',cursor,false,signal)
-         rows.push(...next.sessions)
-         failed||=next.partial
-         cursor=next.next_cursor||undefined
-         if(!cursor)break
-       }
-     } catch { failed=true }
-     return {rows,more:!!cursor,failed}
-   })()
-   // Paint active/recent project chats immediately when tree+stored+live arrive,
-   // without waiting for archived history or unread-index decoration.
-   const [treeResults,storedRes,liveRes]=await Promise.all([treeTask,storedTask,liveTask])
+   const [treeRes,storedRes,liveRes]=await Promise.all([treeTask,storedTask,liveTask])
    signal.throwIfAborted()
-   for(const res of treeResults){
-     tree.push(...res.chats)
-     hasMore||=res.more
-     partial||=res.failed
-   }
+   hasMore||=treeRes.more
+   partial||=treeRes.failed
    if(storedRes){
      listed.push(...storedRes.rows)
      hasMore||=storedRes.moreRows
@@ -1131,43 +1173,131 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
      partial||=liveRes.failed
    }
    const marks=sessionListMarks(profile)
-   const known=get().prefs.projectMembership
-   if(!signal.aborted&&(listed.length||tree.length)){
-     const fast=home?homeConversations(listed,[],marks,row=>findProject.current(profile,row)):projectConversations(profile,key,projectRootsList,listed,tree,marks,projectFolders,
-       {rows:[],member:id=>projectFolders.has(known?.[JSON.stringify([profile,id])]??'')},profileHolders.map(h=>h.item.id))
-     publish(profile,fast,signal)
-   }
-   const archive=await archiveTask
-   signal.throwIfAborted()
-   const members=home?homeConversations(listed,archive.rows,marks,row=>findProject.current(profile,row)):projectConversations(profile,key,projectRootsList,listed,tree,marks,projectFolders,
-     {rows:archive.rows,member:id=>projectFolders.has(known?.[JSON.stringify([profile,id])]??'')},profileHolders.map(h=>h.item.id))
+   const members=home?homeConversations(listed,[],marks,row=>findProject.current(profile,row)):projectConversations(profile,key,projectRootsList,listed,treeRes.chats,marks,projectFolders,
+     undefined,treeRes.holderIds)
    const rows=claw?members:await projectDetailUnreads(profile,members,signal)
-   return {rows,more:hasMore||archive.more,partial,donePartial:archive.failed,owner:key,limit,marks,readAt}
- },[group,key,home,limit,owner,projectRootsList,projectFolders,claw,publish])
+   return {rows,listed,tree:treeRes.chats,holderIds:treeRes.holderIds,more:hasMore,partial,owner:key,limit,marks,readAt,provisional:false as const}
+ },[loadProfileTree,key,home,limit,owner,projectRootsList,projectFolders,claw])
+ // Phase 2b (non-blocking archive wave): Done list hydrates independently without delaying primary paint.
+ const loadProjectArchived=useCallback(async (profile:string,signal:AbortSignal)=>{
+   const rows:SessionRow[]=[]
+   let cursor:string|undefined,failed=false
+   try {
+     for(let page=0;page<Math.ceil(limit/50);page++){
+       const next=await archivedPage(profile,'',cursor,false,signal)
+       rows.push(...next.sessions)
+       failed||=next.partial
+       cursor=next.next_cursor||undefined
+       if(!cursor)break
+     }
+   } catch { failed=true }
+   return {rows,more:!!cursor,failed,owner:key,limit}
+ },[key,limit])
+ // Scope holder & chatProfiles updates per-profile so arriving projects.list profiles
+ // (including Home bots with 0 projects) load cleanly without aborting other bots,
+ // and remain idempotent under React StrictMode double-invocation.
+ const holderTracker=useRef<{
+   scopeKey:string
+   snapshotSig:string
+   byProfile:Map<string,string>
+   lastActivityRev:number
+   rev:number
+   result:{revision:number;profiles:ReadonlySet<string>}
+ }>({scopeKey:'',snapshotSig:'',byProfile:new Map(),lastActivityRev:-1,rev:0,result:{revision:0,profiles:new Set()}})
+ const chatsDirty=useMemo(()=>{
+   const tr=holderTracker.current
+   const scopeKey=key+'|'+owner+'|'+(home?'home':'proj')
+   const nextByProfile=new Map<string,string>()
+   for(const p of chatProfiles)nextByProfile.set(p,'')
+   for(const h of group??[]){
+     nextByProfile.set(h.profile,(nextByProfile.get(h.profile)??'')+'|'+h.item.id)
+   }
+   const entries=[...nextByProfile.entries()].sort(([a],[b])=>a<b?-1:a>b?1:0)
+   const snapshotSig=JSON.stringify([entries,activity.revision])
+   if(tr.scopeKey===scopeKey&&tr.snapshotSig===snapshotSig)return tr.result
+   if(tr.scopeKey!==scopeKey){
+     tr.scopeKey=scopeKey
+     tr.snapshotSig=snapshotSig
+     tr.byProfile=nextByProfile
+     tr.lastActivityRev=activity.revision
+     tr.rev=0
+     tr.result=activity
+     return tr.result
+   }
+   const changed=new Set<string>()
+   if(tr.byProfile.size>0){
+     for(const [profile,sig] of nextByProfile){
+       if(tr.byProfile.get(profile)!==sig)changed.add(profile)
+     }
+     for(const profile of tr.byProfile.keys()){
+       if(!nextByProfile.has(profile))changed.add(profile)
+     }
+   }
+   const activityChanged=activity.revision!==tr.lastActivityRev
+   tr.byProfile=nextByProfile
+   tr.lastActivityRev=activity.revision
+   tr.snapshotSig=snapshotSig
+   if(changed.size)tr.rev++
+   const nextDirty=new Set<string>()
+   if(changed.size)for(const p of changed)nextDirty.add(p)
+   if(activityChanged)for(const p of activity.profiles)nextDirty.add(p)
+   if(!nextDirty.size){
+     if(tr.rev===0&&activity.profiles.size===0)tr.result=activity
+     return tr.result
+   }
+   tr.result={revision:activity.revision+tr.rev*100_000,profiles:nextDirty}
+   return tr.result
+ },[chatProfiles,group,key,owner,home,activity])
+ const previewProfiles=useMemo(()=>!selected||!group?[]:home?chatProfiles:[...new Set(group.map(h=>h.profile))],[selected?.profile,group,home,chatProfiles])
+ const previewChats=useProfileResults(
+   previewProfiles,
+   loadProjectPreview,
+   [signature,key],
+   [limit,version],
+   visible&&!!selected&&!!group&&!home&&previewProfiles.length>0,
+   {id:'project.preview:'+key+':'+limit,domain:'sessions',ttlMs:SESSIONS_TTL_MS,dirty:chatsDirty,deferActivity:true},
+ )
  const chats=useProfileResults(
    chatProfiles,
    loadProjectChats,
    [signature,key],
-   [holderKey,limit,version,home&&saved.map(project=>project.key).join('|')],
-   visible&&!!selected&&!!group,
-   {id:'project.chats:'+key+':'+limit,deferActivity:true,domain:'sessions',ttlMs:SESSIONS_TTL_MS,dirty:activity},
+   [limit,version,home&&saved.map(project=>project.key).join('|')],
+   visible&&!!selected&&!!group&&chatProfiles.length>0,
+   {id:'project.chats:'+key+':'+limit,domain:'sessions',ttlMs:SESSIONS_TTL_MS,dirty:chatsDirty,deferActivity:true},
+ )
+ const archivedChats=useProfileResults(
+   chatProfiles,
+   loadProjectArchived,
+   [signature,key],
+   [limit,version],
+   visible&&!!selected&&!!group&&chatProfiles.length>0,
+   {id:'project.archived:'+key+':'+limit,domain:'sessions',ttlMs:SESSIONS_TTL_MS,dirty:chatsDirty,deferActivity:true},
  )
  const holders=useMemo(()=>new Set(group?.map(r=>r.profile)),[group])
  const choice=projectBotChoice(defaultBot,holders,selected?.profile??'ask')
  useEffect(()=>{
+   // CRITICAL INVARIANT: Never persist projectMembership from provisional/preview rows.
    if(!chats.value||home)return
    const existing=get().prefs.projectMembership
    const mapping={...existing}
    for(const [profile,result] of chats.value.results){
-     if(result.owner!==key)continue
-     if(!result.more&&!result.partial&&!result.donePartial)for(const id of Object.keys(mapping)){
+     if(result.owner!==key||result.provisional)continue
+     const arch=archivedChats.value?.results.get(profile)
+     const archiveAuthoritative=arch?.owner===key&&!arch.failed&&!arch.more
+     if(!result.more&&!result.partial&&archiveAuthoritative)for(const id of Object.keys(mapping)){
        if(mapping[id]===result.owner&&id.startsWith('['+JSON.stringify(profile)+','))delete mapping[id]
      }
      for(const row of result.rows)mapping[JSON.stringify([profile,row.id])]=result.owner
+     if(arch?.owner===key){
+       const known=existing
+       const archivedMembers=projectConversations(profile,key,projectRootsList,[],[],result.marks,projectFolders,
+         {rows:arch.rows,member:id=>projectFolders.has(known?.[JSON.stringify([profile,id])]??'')},result.holderIds)
+       for(const row of archivedMembers)mapping[JSON.stringify([profile,row.id])]=result.owner
+     }
    }
    const projectMembership=Object.fromEntries(Object.entries(mapping).slice(-3000))
    if(!shallowEqualRecords(projectMembership,existing))pref({projectMembership})
- },[chats.value,key])
+ },[chats.value,archivedChats.value,key,home,projectRootsList,projectFolders])
  const start=(profile:string)=>{
   const next=group?.find(h=>h.profile===profile)
   if(!next){
@@ -1184,39 +1314,55 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
  const onMerge=string(record(p.projectAutoDone)[key]).split('+').includes('merged')
  const coding=!!key&&!claw&&!home&&isCoding(p,key)
  const pulls=usePullMarks(owner,coding)
- const seededRows=useMemo(()=>{
-   if(!selected||!group||!chats.pending)return undefined
-   const seeded=new Map<string,ReturnType<typeof projectConversations>>()
-   const known=get().prefs.projectMembership
+ const {loadedRows,provisionalProfiles}=useMemo(()=>{
+   const map=new Map<string,ReturnType<typeof projectConversations>>()
+   const provisional=new Set<string>()
+   const known=membership
    for(const profile of chatProfiles){
-     const hit=readCached<{rows:[string,SessionRow][]}>(owner,'working.sessions\0'+profile,{profile,domain:'sessions'})
-     if(!hit?.value?.rows?.length)continue
-     const listed=hit.value.rows.map(([,row])=>row)
-     const marks=sessionListMarks(profile)
-     const profileHolders=(group??[]).filter(h=>h.profile===profile)
-     const rows=home
-       ? homeConversations(listed,[],marks,row=>findProject.current(profile,row))
-       : projectConversations(profile,key,projectRootsList,listed,[],marks,projectFolders,
-           {rows:[],member:id=>projectFolders.has(known?.[JSON.stringify([profile,id])]??'')},profileHolders.map(h=>h.item.id))
-     if(rows.length)seeded.set(profile,rows)
+     const auth=chats.value?.results.get(profile)
+     if(auth&&auth.owner===key){
+       const arch=archivedChats.value?.results.get(profile)
+       const baseRows=auth.rows
+       if(arch&&arch.owner===key&&arch.rows.length){
+         const activeIds=new Set(baseRows.map(r=>r.id))
+         const archMembers=home
+           ? homeConversations([],arch.rows,auth.marks,row=>findProject.current(profile,row))
+           : projectConversations(profile,key,projectRootsList,[],[],auth.marks,projectFolders,
+               {rows:arch.rows,member:id=>projectFolders.has(known?.[JSON.stringify([profile,id])]??'')},auth.holderIds)
+         const extra=archMembers.filter(r=>!activeIds.has(r.id))
+         map.set(profile,[...baseRows,...extra].filter(r=>!pendingSet.has(pairKey(profile,r.id))))
+       }else{
+         map.set(profile,baseRows.filter(r=>!pendingSet.has(pairKey(profile,r.id))))
+       }
+       continue
+     }
+     // Provisional progressive paint from fast preview or cached working.sessions.
+     const prev=previewChats.value?.results.get(profile)
+     if(prev&&prev.owner===key){
+       provisional.add(profile)
+       map.set(profile,prev.rows.filter(r=>!pendingSet.has(pairKey(profile,r.id))))
+       continue
+     }
+     const cachedWorking=readCached<{rows:[string,SessionRow][]}>(owner,'working.sessions\0'+profile,{profile,domain:'sessions'})
+     if(cachedWorking?.value.rows.length){
+       const seeded=cachedWorking.value.rows.map(([,r])=>r)
+       const marks=sessionListMarks(profile)
+       const seedRows=home
+         ? homeConversations(seeded,[],marks,row=>findProject.current(profile,row))
+         : projectConversations(profile,key,projectRootsList,seeded,[],marks,projectFolders,undefined,(group??[]).filter(h=>h.profile===profile).map(h=>h.item.id))
+       if(seedRows.length){
+         provisional.add(profile)
+         map.set(profile,seedRows.filter(r=>!pendingSet.has(pairKey(profile,r.id))))
+       }
+     }
    }
-   return seeded.size?seeded:undefined
- },[selected,group,chats.pending,chatProfiles,owner,home,key,projectRootsList,projectFolders])
- const loadedRows=useMemo(()=>{
-   const rows=new Map(chats.pending?seededRows:undefined)
-   // The project's own rows can arrive before the chats matched by folder. Add to what is shown, never shorten it.
-   if(chats.pending)for(const [profile,list] of previewRows??[]){
-     const ids=new Set(list.map(r=>r.id))
-     rows.set(profile,[...list,...(rows.get(profile)??[]).filter(r=>!ids.has(r.id))])
-   }
-   for(const [profile,page] of chats.value?.results??[])if(page.owner===key)rows.set(profile,page.rows)
-   for(const [profile,list] of rows)rows.set(profile,list.filter(r=>!pendingSet.has(pairKey(profile,r.id))))
-   return rows
- },[chats.value,chats.pending,seededRows,previewRows,key,pendingSet])
+   return {loadedRows:map,provisionalProfiles:provisional}
+ },[chatProfiles,chats.value,archivedChats.value,previewChats.value,key,home,pendingSet,membership,projectRootsList,projectFolders,owner,group])
  // A chat started or written in here shows at once, not only when the gateway next lists the project.
  // Nothing to add keeps the same rows, so other chats' activity doesn't rebuild the page.
- const rowsByProfile=useMemo(()=>{
-   if(!selected||!group)return loadedRows
+ const {rowsByProfile,provisionalOpenIds}=useMemo(()=>{
+   const openIds=new Set<string>()
+   if(!selected||!group)return {rowsByProfile:loadedRows,provisionalOpenIds:openIds}
    const open=openProjectChats(threads,{
      profiles:chatProfiles,
      listed:profile=>loadedRows.get(profile),
@@ -1233,16 +1379,49 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
        : projectConversations(profile,key,projectRootsList,listed,[],marks,projectFolders,undefined,
            group.filter(h=>h.profile===profile).map(h=>h.item.id))
      if(!mine.length)continue
+     for(const row of mine)openIds.add(pairKey(profile,row.id))
      if(rows===loadedRows)rows=new Map(loadedRows)
      rows.set(profile,[...mine,...(loadedRows.get(profile)??[])])
    }
-   return rows
+   return {rowsByProfile:rows,provisionalOpenIds:openIds}
  },[loadedRows,selected,group,chatProfiles,threads,cards,needs,chats.value,home,finder,key,projectRootsList,projectFolders,pendingSet])
  const mergedProfiles=useMemo(()=>[...rowsByProfile.keys()],[rowsByProfile])
- const mergedRowsKey=useMemo(
-   ()=>JSON.stringify([...rowsByProfile].map(([id,rows])=>[id,rows.filter(ordinaryChat).map(r=>r.id)])),
-   [rowsByProfile],
- )
+ const mergedTracker=useRef<{
+   key:string
+   snapshotSig:string
+   byProfile:Map<string,string>
+   rev:number
+   result:{revision:number;profiles:ReadonlySet<string>}
+ }>({key:'',snapshotSig:'',byProfile:new Map(),rev:0,result:{revision:0,profiles:new Set()}})
+ const mergedDirty=useMemo(()=>{
+   const tr=mergedTracker.current
+   const scopeKey=key+'|'+owner
+   const nextByProfile=new Map<string,string>()
+   for(const [id,rows] of rowsByProfile){
+     nextByProfile.set(id,rows.filter(ordinaryChat).map(r=>r.id).join('\0'))
+   }
+   const snapshotSig=JSON.stringify([...nextByProfile.entries()].sort(([a],[b])=>a<b?-1:a>b?1:0))
+   if(tr.key===scopeKey&&tr.snapshotSig===snapshotSig)return tr.result
+   if(tr.key!==scopeKey){
+     tr.key=scopeKey
+     tr.snapshotSig=snapshotSig
+     tr.byProfile=nextByProfile
+     tr.rev=0
+     tr.result={revision:0,profiles:new Set()}
+     return tr.result
+   }
+   const changed=new Set<string>()
+   for(const [id,sig] of nextByProfile){
+     if(tr.byProfile.get(id)!==sig)changed.add(id)
+   }
+   tr.byProfile=nextByProfile
+   tr.snapshotSig=snapshotSig
+   if(changed.size){
+     tr.rev++
+     tr.result={revision:tr.rev,profiles:changed}
+   }
+   return tr.result
+ },[rowsByProfile,key,owner])
  const merged=useProfileResults(mergedProfiles,async (profile,signal)=>{
    const ids=(rowsByProfile.get(profile)??[]).filter(ordinaryChat).map(r=>r.id)
    const result=new Set<string>()
@@ -1250,7 +1429,8 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
      for(const id of await window.hq.call('mergedChats',{profile,ids:ids.slice(i,i+32)}))result.add(id)
    }
    return result
- },[signature,key,onMerge],[mergedRowsKey,version],visible&&onMerge&&!coding&&!!chats.value)
+ },[signature,key,onMerge],[version],visible&&onMerge&&!coding&&!!rowsByProfile.size,
+ {id:'project.merged:'+key,domain:'sessions',ttlMs:SESSIONS_TTL_MS,dirty:mergedDirty,deferActivity:true})
  const branch=record(p.projectBranchRows)[key]===true
  const localPins=record(p.projectPinsLocal)[key]===true
  const pins=useMemo(()=>stringList(record(p.projectPins)[key]),[p.projectPins,key])
@@ -1314,13 +1494,13 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
        const match=found?.get(row.id)
        const archived=!!(row.archived||match?.archived||mark?.archived||savedDone(done,key,profile,row.id))
        // An archived chat with work or an unread reply is back among the active ones until it is quiet.
-       return {live:liveLine(thread,waiting,!!busy),profile,row:match?.archived?{...row,archived:true}:row,id,pinKey,pinned,pinnedAll,pinnedHere,waiting,busy:!!busy,unread:!!unread,archived,excerpt:match?.excerpt,pull,main,
+       return {live:liveLine(thread,waiting,!!busy),profile,provisional:provisionalProfiles.has(profile)||provisionalOpenIds.has(pairKey(profile,row.id)),row:match?.archived?{...row,archived:true}:row,id,pinKey,pinned,pinnedAll,pinnedHere,waiting,busy:!!busy,unread:!!unread,archived,excerpt:match?.excerpt,pull,main,
          time:millis(row.last_active??row.started_at),started:millis(row.started_at),
          tokens:Number(row.input_tokens??0)+Number(row.output_tokens??0),cost:Number(row.actual_cost_usd??row.estimated_cost_usd??0)||0,
          completed:archived?!waiting&&!busy&&!unread:automatic}
      })
    })
- },[listed,matches,key,botMap,threads,sideUnread,merged.value,pinSet,cards,days,onMerge,needs,done,localRevision,workspace,claw,coding,pulls,held,scope])
+ },[listed,matches,key,botMap,threads,sideUnread,merged.value,pinSet,cards,days,onMerge,needs,done,localRevision,workspace,claw,coding,pulls,held,scope,provisionalProfiles,provisionalOpenIds])
  useEffect(()=>{
    const fresh=entries.filter(e=>(e.waiting||e.unread)&&!held.has(e.id)).map(e=>e.id)
    if(visible&&fresh.length)hold(old=>new Set([...old,...fresh]))
@@ -1367,7 +1547,7 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
  useEffect(()=>showHomeSettings(false),[key])
  const pageMenu=useProjectPageMenu(selected?saved.find(project=>project.key===key):undefined,bots,repo?.state==='loaded'||repo?.state==='failed',home?()=>showHomeSettings(true):undefined)
  const history=useCodingHistory(workspace)
- const refreshAll=()=>{list.reload();chats.reload();if(searched)search.reload();if(coding){refreshPulls();repository.reload()}}
+ const refreshAll=()=>{list.reload();previewChats.reload();chats.reload();archivedChats.reload();if(searched)search.reload();if(coding){refreshPulls();repository.reload()}}
  // The label is HQ’s own. Nothing changes on GitHub.
  const closeWork=(profile:string,id:string,pull?:PullStatus)=>{
    if(!coding||repo?.state!=='loaded'||!pull)return undefined
@@ -1457,7 +1637,13 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
  const tried=useRef(new Set<string>())
  useEffect(()=>{
    if(!done||readOnly||moving.current)return
-   const seen=entries.filter(e=>chats.value?.results.has(e.profile)&&e.id in done)
+   // CRITICAL INVARIANT: Never auto-archive or prune projectDone until BOTH authoritative
+   // active+unread data AND archive data for that profile have resolved.
+   const authoritative=(profile:string)=>
+     chats.value?.results.get(profile)?.owner===key&&
+     !chats.value.results.get(profile)?.provisional&&
+     archivedChats.value?.results.get(profile)?.owner===key
+   const seen=entries.filter(e=>!e.provisional&&authoritative(e.profile)&&e.id in done)
    const settled=seen.filter(e=>!done[e.id]||e.row.archived).map(e=>e.id)
    if(settled.length)return pref({projectDone:withoutSavedDone(done,settled)})
    const next=seen.find(e=>!e.waiting&&!e.busy&&!e.unread&&!tried.current.has(e.id)&&
@@ -1467,10 +1653,11 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
    tried.current.add(next.id)
    // The open chat, or one with a draft, keeps its note and is tried again on the next visit.
    void markDone(next.profile,next.row,true).catch(()=>{}).finally(()=>{moving.current=false;again(n=>n+1)})
- },[entries,done,readOnly,round,chats.value])
+ },[entries,done,readOnly,round,chats.value,archivedChats.value,key])
  const pages=Array.from(chats.value?.results.values()??[])
+ const archivePages=Array.from(archivedChats.value?.results.values()??[])
  const partial=!!chats.value?.failures.length||pages.some(r=>r.partial)
- const canLoad=limit<500&&pages.some(r=>r.more)
+ const canLoad=limit<500&&(pages.some(r=>r.more)||archivePages.some(r=>r.more))
  const older=useRef<HTMLButtonElement>(null)
  const loadingMore=pages.some(r=>r.limit!==limit)
  // Return opens the first project, or the first chat of an open one.
@@ -1552,7 +1739,7 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
  return <div className="library other-sessions project-chats" ref={pageRoot}>
   {actions.view}{menu.view}{pageMenu.view}{history.view}
   {homeSettings&&home&&<HomeSettings id={homeProject} close={()=>showHomeSettings(false)}/>}
-  <Feedback {...list}/>
+  <Feedback {...list} loading={list.loading && !saved.length}/>
   <SavedCopy at={savedSince(list.value?.results.values() as Iterable<{savedAt?:number}>|undefined)} reload={list.reload}/>
   {key&&list.value&&!selected&&!list.pending&&<p className="session-index-note" role="status">{uiText("Project unavailable. Choose another project or refresh the list.")}</p>}
   {!!list.value?.failures.length&&<p className="session-index-note">Couldn’t load projects for {list.value.failures.map(v=>'@'+v).join(', ')}.</p>}
@@ -1602,8 +1789,8 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
      title={title&&(coding||all.length>1||id!=='active'&&id!=='pinned')?sectionLabel(title):''}>{rows.map(render)}</ProjectChats>)}
    {!!filter&&!!entries.length&&!sections.length&&<p className="session-index-note" role="status">{uiText("No matching chats.")}</p>}
    {/* An older Hermes has no archive list. This Mac still knows what was archived from here. */}
-   {pages.some(r=>r.donePartial)&&<p role="status" className="session-index-note">{uiText(onMac?"Done only shows chats archived on this Mac.":"Done only shows chats archived on this computer.")}</p>}
-   <Feedback {...chats} error={partial?'Some project chats could not be loaded.':undefined}/>
+   {archivePages.some(r=>r.failed)&&<p role="status" className="session-index-note">{uiText(onMac?"Done only shows chats archived on this Mac.":"Done only shows chats archived on this computer.")}</p>}
+   <Feedback {...chats} loading={chats.loading && !rowsByProfile.size} error={partial?'Some project chats could not be loaded.':undefined}/>
    {findText?!entries.length&&!search.pending&&findText===searched&&<p className="session-index-note" role="status">{uiText("No matching chats in this project.")}</p>
      :chats.value&&!chats.pending&&!partial&&!entries.length&&!canLoad&&<p className="session-index-note" role="status">{uiText("No chats in this project yet.")}</p>}
    {!!merged.value?.failures.length&&<p className="session-index-note">Merge status unavailable for {merged.value.failures.map(v=>'@'+v).join(', ')}.</p>}

@@ -36,9 +36,12 @@ export function deliveryNotice(items: InboxItem[], since: number, seen: string[]
   }
 }
 
+export const DELIVERIES_STARTUP_DELAY_MS = 3000
+
 export function watchDeliveries(
   get: () => State,
   subscribe: (listener: (s: State, old: State) => void) => () => void,
+  options?: { initialDelay?: number },
 ) {
   const pending = new Set<string>()
   const timers = new Map<string, number>()
@@ -95,7 +98,7 @@ export function watchDeliveries(
       })
     }
   }
-  function schedule(profile: string) {
+  function schedule(profile: string, delay = 1200) {
     if (!owner(profile) || timers.has(profile) || pending.has(profile) || queue.includes(profile)) return
     timers.set(
       profile,
@@ -105,12 +108,12 @@ export function watchDeliveries(
           queue.push(profile)
           drain()
         }
-      }, 1200),
+      }, delay),
     )
   }
-  const all = () => Object.keys(get().prefs.inboxAlerts).forEach(schedule)
+  const all = (delay?: number) => Object.keys(get().prefs.inboxAlerts).forEach((profile) => schedule(profile, delay))
   const stop = window.hq.listen((ev) => {
-    if ((ev.kind === 'refresh' && !ev.rooms) || (ev.kind === 'connection' && ev.state === 'online'))
+    if ((ev.kind === 'refresh' && ev.jobs) || (ev.kind === 'connection' && ev.state === 'online'))
       schedule(ev.profile)
   })
   const unsubscribe = subscribe((s, old) => {
@@ -121,8 +124,8 @@ export function watchDeliveries(
     )
       all()
   })
-  all()
-  const timer = window.setInterval(all, 60000)
+  all(options?.initialDelay ?? DELIVERIES_STARTUP_DELAY_MS)
+  const timer = window.setInterval(() => all(), 60000)
   return () => {
     closed = true
     stop()

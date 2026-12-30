@@ -3,7 +3,7 @@ import { PhoneResult } from './PhoneResult'
 import { uiText } from '../shared/localization'
 import { errorWords } from '../shared/errorWords'
 import { offerAlternatives, type OfferOptions } from '../shared/taskActions'
-import { conversationFrame } from '../threadViews'
+import { conversationFrame, threadMeta } from '../threadViews'
 import { composerMessage } from '../shared/backgroundText'
 import { Fragment, useEffect, useMemo, useRef, useState, type RefObject } from 'react'
 import { shallow, useShallow } from 'zustand/shallow'
@@ -1726,7 +1726,7 @@ function ActionCards(props: CardStack) {
   const owner = useGatewayScope()
   const thread = useHQ(
     useShallow((s) => {
-      const frame = conversationFrame(s.threads[props.chatKey])
+      const frame = threadMeta(s)[props.chatKey]
       return frame && reviewThread(frame, owner)
     }),
   )
@@ -1734,8 +1734,8 @@ function ActionCards(props: CardStack) {
 }
 function ReviewCards({ chatKey, source, cards, thread }: CardStack & { thread: ReviewThread }) {
   const scope = reviewScope(thread.owner, chatKey, thread, source)
-  const revisions = cards.map(cardRevision)
-  const signature = JSON.stringify([scope, revisions])
+  const revisions = useMemo(() => cards.map(cardRevision), [cards])
+  const signature = useMemo(() => JSON.stringify([scope, revisions]), [scope, revisions])
   const [tokens, setTokens] = useState<{ signature: string; ids: string[] }>()
   const ids = tokens?.signature === signature ? tokens.ids : []
   useEffect(() => {
@@ -1751,14 +1751,17 @@ function ReviewCards({ chatKey, source, cards, thread }: CardStack & { thread: R
       active = false
     }
   }, [signature])
-  const reviews = cardReviews(thread.rows)
+  const reviews = useMemo(() => cardReviews(thread.rows), [thread.rows])
   const later = useMemo(
     () => cards.map((card) => reviews.later(source, card, ids)),
     [reviews, source, signature, ids],
   )
   const queued = useMemo(() => thread.queued.filter(composerMessage).map((q) => q.text), [thread.queued])
   const readOnly = useHQ((s) => !!s.host?.readOnly)
-  const previousId = bookings(cards, ids, later[0] ?? [], queued).at(-1)
+  const previousId = useMemo(
+    () => bookings(cards, ids, later[0] ?? [], queued).at(-1),
+    [cards, ids, later, queued],
+  )
   const previous = previousId ? cards[ids.indexOf(previousId)] : undefined
   const comparison = ['shopping', 'flight', 'hotel'].includes(cards[0]?.kind)
   const duplicated = comparison && ids.length > new Set(ids).size
@@ -1776,13 +1779,7 @@ function ReviewCards({ chatKey, source, cards, thread }: CardStack & { thread: R
       : ''
   const entry = (card: Card, i: number) => (
     <Fragment
-      key={JSON.stringify([
-        scope,
-        i,
-        revisions[i],
-        previousId,
-        card.kind === 'order' ? thread.generation : undefined,
-      ])}
+      key={`${scope}\0${i}\0${revisions[i]}\0${previousId ?? ''}\0${card.kind === 'order' ? (thread.generation ?? '') : ''}`}
     >
       {card.before && <p className="step-note">{card.before}</p>}
       {phone ? (

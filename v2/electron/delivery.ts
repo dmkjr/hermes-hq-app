@@ -115,8 +115,10 @@ export class Delivery{
     let complete = false
     const doubtful = new Set<string>()
     // A long reply can push the original prompt off the first page before
-    // reconnect. Use the same bounded search as Check delivery, stopping at
-    // the rows already visible when the outstanding messages were sent.
+    // reconnect. Walk up to 25 pages, stopping early at rows already visible
+    // or once every timestamped row on a page is safely older than every entry.
+    const DELIVERY_TIME_GRACE_MS = 5 * 60_000
+    const AFTER_AT_GRACE_MS = 5_000
     for(let i=0;i<25;i++){
       const history=await readTranscriptPage(client,sid,120,cursor)
       if(history.session_id!==sid)throw Error('The returned conversation changed. Check the original chat.')
@@ -124,8 +126,20 @@ export class Delivery{
       for(const id of delivered(entries,history.rows,doubtful))result.add(id)
       const oldest = history.rows.reduce((min, { row_id }) =>
         row_id != null && row_id > 0 ? Math.min(min, row_id) : min, Infinity)
+      const newestTime = history.rows.reduce((max, { row_id, timestamp }) => {
+        if (row_id == null || row_id <= 0) return max
+        const at = millis(timestamp)
+        return at > 0 ? Math.max(max, at) : max
+      }, 0)
       complete = !history.next_cursor || entries.every(e =>
-        (only && e.id !== only) || result.has(e.id) || (e.after !== undefined && oldest <= e.after))
+        (only && e.id !== only) ||
+        result.has(e.id) ||
+        (e.after !== undefined && oldest <= e.after) ||
+        (newestTime > 0 && (
+          e.afterAt !== undefined
+            ? newestTime < e.afterAt - AFTER_AT_GRACE_MS
+            : !manual && e.time > 0 && newestTime < e.time - DELIVERY_TIME_GRACE_MS
+        )))
       if (complete || !history.next_cursor || cursors.has(history.next_cursor)) break
       cursor=history.next_cursor
       cursors.add(cursor)

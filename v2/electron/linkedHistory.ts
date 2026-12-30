@@ -1,6 +1,6 @@
 import { hermesSessionId, millis, record, storedId, string } from '../src/shared/identity'
 import type { LinkedSession } from '../src/shared/linkedBots'
-import { mergeHistory, ordinaryChat, primaryChat } from '../src/shared/sessionVisibility'
+import { mergeSession, ordinaryChat, primaryChat } from '../src/shared/sessionVisibility'
 import type { Ops } from '../src/shared/types'
 import type { GatewayHttp } from './gatewayHttp'
 import type { SidebarChat } from '../src/shared/chatPlacement'
@@ -122,22 +122,42 @@ export function visibleLinkedChat(data: Record<string, unknown>, profile: string
   )
 }
 
-export function historyPage(
-  page: Page,
-  profile: string,
-  main?: string,
-  previous?: LinkedHistory,
-  cursor = previous?.next,
-): LinkedHistory {
-  const visited = new Set(previous?.visited)
-  if (cursor) visited.add(cursor)
-  const next = page.next_cursor || undefined
-  if (next && (typeof next !== 'string' || next.length > 4096 || visited.has(next)))
-    throw Error('The chat list changed. Refresh to try again.')
+type MergeState = {
+  positions: Map<string, number>
+  merged: Row[]
+  listed: (Listed | undefined)[]
+  owned: boolean
+}
+const mergeStates = new WeakMap<LinkedHistory, MergeState>()
 
-  // Retain lineage across pages. A hidden parent or a scheduled run must
-  // also suppress a generic live continuation, regardless of arrival order.
-  const rows = previous?.rows.slice() ?? []
+function toListed(row: Row): Listed {
+  const updated = millis(row.last_active_at || row.started_at)
+  return {
+    id: row.resolved_id || row.session_id || row.id,
+    title: row.title || 'Untitled chat',
+    cursor: row.cursor,
+    ...(updated ? { updated } : {}),
+    ...(row.pinned ? { pinned: true } : {}),
+    ...(row.running ? { running: true } : {}),
+    ...(row.unread ? { unread: true } : {}),
+    ...(row.attention ? { attention: true } : {}),
+  }
+}
+
+function mergeRowInto(state: MergeState, row: Row) {
+  const ids = [row.resolved_id, row.session_id, row.id]
+  const existing = ids.find((id) => id && state.positions.has(id))
+  const index = existing ? state.positions.get(existing)! : state.merged.length
+  const previous = state.merged[index]
+  const merged = mergeSession(previous, row)
+  if (previous?.resolved_id && !merged.resolved_id) merged.resolved_id = previous.resolved_id
+  state.merged[index] = merged
+  state.listed[index] = ordinaryChat(merged) ? toListed(merged) : undefined
+  for (const id of ids) if (id) state.positions.set(id, index)
+}
+
+function normalizePageRows(page: Page, profile: string, main: string | undefined, cursor: string | undefined): Row[] {
+  const out: Row[] = []
   for (const row of page.sessions) {
     if (
       !row ||
@@ -154,7 +174,7 @@ export function historyPage(
       visibleLinkedChat(record(row), profile) &&
       ordinaryChat(row) &&
       !primaryChat(row, main)
-    rows.push({
+    out.push({
       id: row.id,
       session_id: row.session_id,
       resolved_id: row.resolved_id,
@@ -169,20 +189,91 @@ export function historyPage(
       cursor,
     })
   }
-  const items = mergeHistory(rows)
-    .filter(ordinaryChat)
-    .map((row) => {
-      const updated = millis(row.last_active_at || row.started_at)
-      return {
-        id: row.resolved_id || row.session_id || row.id,
-        title: row.title || 'Untitled chat',
-        cursor: row.cursor,
-        ...(updated ? { updated } : {}),
-        ...(row.pinned ? { pinned: true } : {}),
-        ...(row.running ? { running: true } : {}),
-        ...(row.unread ? { unread: true } : {}),
-        ...(row.attention ? { attention: true } : {}),
+  return out
+}
+
+export type HistoryAccumulator = {
+  add(page: Page, cursor?: string): string | undefined
+  items(): Listed[]
+  readonly next: string | undefined
+}
+
+export function createHistoryAccumulator(profile: string, main?: string): HistoryAccumulator {
+  const state: MergeState = { positions: new Map(), merged: [], listed: [], owned: false }
+  const visited = new Set<string>()
+  let nextCursor: string | undefined
+  return {
+    get next() {
+      return nextCursor
+    },
+    add(page: Page, cursor = nextCursor) {
+      if (cursor) visited.add(cursor)
+      const next = page.next_cursor || undefined
+      if (next && (typeof next !== 'string' || next.length > 4096 || visited.has(next)))
+        throw Error('The chat list changed. Refresh to try again.')
+      for (const normalized of normalizePageRows(page, profile, main, cursor)) {
+        mergeRowInto(state, normalized)
       }
-    })
-  return { rows, items, visited, next }
+      nextCursor = next
+      return next
+    },
+    items() {
+      const result: Listed[] = []
+      for (const item of state.listed) if (item) result.push(item)
+      return result
+    },
+  }
+}
+
+export function historyPage(
+  page: Page,
+  profile: string,
+  main?: string,
+  previous?: LinkedHistory,
+  cursor = previous?.next,
+): LinkedHistory {
+  const visited = new Set(previous?.visited)
+  if (cursor) visited.add(cursor)
+  const next = page.next_cursor || undefined
+  if (next && (typeof next !== 'string' || next.length > 4096 || visited.has(next)))
+    throw Error('The chat list changed. Refresh to try again.')
+
+  // Retain lineage across pages incrementally in O(R) per page without rescanning prior rows.
+  let state: MergeState
+  const prevState = previous ? mergeStates.get(previous) : undefined
+  if (prevState) {
+    if (!prevState.owned) {
+      prevState.owned = true
+      state = {
+        positions: prevState.positions,
+        merged: prevState.merged,
+        listed: prevState.listed,
+        owned: false,
+      }
+    } else {
+      state = {
+        positions: new Map(prevState.positions),
+        merged: prevState.merged.slice(),
+        listed: prevState.listed.slice(),
+        owned: false,
+      }
+    }
+  } else {
+    state = { positions: new Map(), merged: [], listed: [], owned: false }
+    if (previous) {
+      for (const row of previous.rows) mergeRowInto(state, row)
+    }
+  }
+
+  const incoming = normalizePageRows(page, profile, main, cursor)
+  const rows = previous?.rows.slice() ?? []
+  for (const normalized of incoming) {
+    rows.push(normalized)
+    mergeRowInto(state, normalized)
+  }
+  const items: Listed[] = []
+  for (const item of state.listed) if (item) items.push(item)
+  const result: LinkedHistory = { rows, items, visited, next }
+  mergeStates.set(result, state)
+  return result
 }

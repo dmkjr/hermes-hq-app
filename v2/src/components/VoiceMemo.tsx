@@ -5,6 +5,8 @@ import { memoRecovery, memoScope } from '../memoRecovery'
 import { gatewayScope } from '../sessionReads'
 import { pauseOnOutputChange, watchAudioSession } from '../audioOutput'
 import { useEffect, useId, useLayoutEffect, useRef, useState, type PointerEvent } from 'react'
+import { useShallow } from 'zustand/react/shallow'
+import { threadMeta } from '../threadViews'
 import { Mic, Play, Pause, Square, X, LockKeyhole, AudioLines } from 'lucide-react'
 import { useLiveTool } from '../liveTools'
 import { takeHold, type MicHold } from '../shared/micHold'
@@ -125,21 +127,24 @@ export function VoiceMemo({ profile, linked }: RecorderProps) {
   const [saved] = useState(() => memoRecovery.get(scope))
   const recordingProfile = profile?.startsWith('room:') ? 'default' : profile
   const close = linked ? linked.close : () => modal()
-  const prefs = useHQ((s) => s.prefs)
+  const prefs = useHQ(
+    useShallow((s) => ({
+      memoOnRelease: s.prefs.memoOnRelease,
+      gatewayFallback: s.prefs.gatewayFallback,
+      words: voiceWords(s.host, s.prefs),
+      transcribes: transcribesOnGateway(s.host, s.prefs),
+    })),
+  )
   const remote = useHQ((s) => !linked && isRemote(s.host))
   const name = useHQ((s) => linked?.label ?? s.bots.find((b) => b.id === profile)?.name)
-  const ready = useHQ(
-    (s) =>
-      gatewayScope(s.host, s.gatewayTabs?.id) === owner && !s.host?.readOnly &&
-      (linked
-        ? s.modal === 'linkedChat' && s.linkedTarget === linked.target && !s.gatewayOpen
-        : s.key === key &&
-          !s.threads[key]?.readonly &&
-          s.threads[key]?.profile === profile &&
-          s.threads[key]?.sid === sid),
-  )
+  const ready = useHQ((s) => {
+    if (gatewayScope(s.host, s.gatewayTabs?.id) !== owner || s.host?.readOnly) return false
+    if (linked) return s.modal === 'linkedChat' && s.linkedTarget === linked.target && !s.gatewayOpen
+    const t = threadMeta(s)[key]
+    return s.key === key && !t?.readonly && t?.profile === profile && t?.sid === sid
+  })
   const [phase, show] = useState<Phase>(saved ? 'decoding' : 'idle')
-  const [rate, speed] = useState(() => saved?.rate ?? memoSpeed(prefs.appearance[memoSpeedKey]))
+  const [rate, speed] = useState(() => saved?.rate ?? memoSpeed(get().prefs.appearance[memoSpeedKey]))
   const [clip, stage] = useState<MemoClip>()
   const [confirm, ask] = useState(false)
   const [busy, wait] = useState(false)
@@ -157,11 +162,15 @@ export function VoiceMemo({ profile, linked }: RecorderProps) {
     const next = learnWordFixes(wordFixes, heard, meant)
     if (next !== wordFixes) pref({ wordFixes: next })
   }
-  const [automatic, auto] = useState(
-    !saved && !linked &&
-      prefs.memoTranscription !== false &&
-      (!remote || transcribesOnGateway(get().host, prefs) || voiceWords(get().host, prefs) === 'mac'),
-  )
+  const [automatic, auto] = useState(() => {
+    const initialPrefs = get().prefs
+    return (
+      !saved &&
+      !linked &&
+      initialPrefs.memoTranscription !== false &&
+      (!remote || transcribesOnGateway(get().host, initialPrefs) || voiceWords(get().host, initialPrefs) === 'mac')
+    )
+  })
   const gesture = useRef<Gesture | undefined>(undefined)
   const [cancelArmed, arm] = useState(false)
   const capture = useRef<Awaited<ReturnType<typeof memoRecording>> | undefined>(undefined)
@@ -169,7 +178,9 @@ export function VoiceMemo({ profile, linked }: RecorderProps) {
   const result = useRef<Result>('review')
   const live = ['starting', 'hold', 'locked'].includes(phase)
   const hasTake = phase !== 'idle'
-  const safeSend = useHQ((s) => linked?.canSend ?? canSendWithMemo(s.threads[key], s.status === 'online', true))
+  const safeSend = useHQ(
+    (s) => linked?.canSend ?? canSendWithMemo(threadMeta(s)[key], s.status === 'online', true),
+  )
   // What the message already holds.
   const together = useHQ((s) => {
     if (linked) return linked.together
@@ -725,8 +736,8 @@ export function VoiceMemo({ profile, linked }: RecorderProps) {
             {linked
               ? automatic && transcript === undefined ? 'Adding or sending this memo sends audio to the linked gateway for transcription. ' : 'Audio stays here until you send. '
               : transcript === undefined && automatic
-                ? voiceWords(get().host, prefs) === 'mac'
-                  ? prefs.gatewayFallback && transcribesOnGateway(get().host, prefs)
+                ? prefs.words === 'mac'
+                  ? prefs.gatewayFallback && prefs.transcribes
                     ? computerWords('If this Mac hears no words, the gateway transcribes the recording. ')
                     : computerWords('This Mac transcribes while you record. ')
                   : remote

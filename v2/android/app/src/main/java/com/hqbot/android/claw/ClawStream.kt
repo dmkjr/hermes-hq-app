@@ -22,7 +22,24 @@ data class ClawUpdate(
 /** All state is owned by a single ClawClient and guarded by its lock. */
 internal class ClawStream {
     class Turn(val id: String) {
-        var raw = ""
+        private val rawBuffer = StringBuilder()
+        var raw: String
+            get() = rawBuffer.toString()
+            set(value) {
+                rawBuffer.setLength(0)
+                rawBuffer.append(value)
+            }
+        val rawLength: Int get() = rawBuffer.length
+        fun appendRaw(chunk: String) {
+            rawBuffer.append(chunk)
+        }
+        fun rawPrefixMatches(candidate: String): Boolean {
+            if (candidate.length < rawBuffer.length) return false
+            for (i in 0 until rawBuffer.length) {
+                if (candidate[i] != rawBuffer[i]) return false
+            }
+            return true
+        }
         var visible = ""
         var seq = -1L
         var toolSeq = -1L
@@ -89,7 +106,7 @@ internal class ClawStream {
                 if (room.turn?.id != pending.runId) finish(room)
                 val turn = start(room, pending.runId)
                 val raw = ClawText.text(data.optJSONObject("inFlightRun"))
-                if (turn != null && raw.startsWith(turn.raw)) {
+                if (turn != null && turn.rawPrefixMatches(raw)) {
                     turn.raw = raw
                     turn.visible = pending.text
                 }
@@ -160,10 +177,15 @@ internal class ClawStream {
             if (seq != null) turn.seq = seq
             if (state == "delta") {
                 val chunk = payload.str("deltaText")
+                val replace = payload.flag("replace") == true
                 val length = snapshot?.length?.toLong() ?: (chunk.length.toLong() +
-                    if (payload.flag("replace") == true) 0 else turn.raw.length)
+                    if (replace) 0 else turn.rawLength)
                 if (length > 16L * MIB) tooLarge()
-                turn.raw = snapshot ?: if (payload.flag("replace") == true) chunk else turn.raw + chunk
+                when {
+                    snapshot != null -> turn.raw = snapshot
+                    replace -> turn.raw = chunk
+                    else -> turn.appendRaw(chunk)
+                }
                 val visible = ClawText.reply(turn.raw, true)
                 if (visible == turn.visible) return null
                 turn.visible = visible

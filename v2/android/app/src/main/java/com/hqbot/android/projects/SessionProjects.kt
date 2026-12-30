@@ -1,8 +1,12 @@
 package com.hqbot.android.projects
 
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 
 /** All rows come from the same signed-in gateway. Each tree, cursor and write
  * still belongs to one Bot. A project ID by itself is local to that Bot. */
@@ -84,7 +88,9 @@ internal class SessionProjects(
     private val roster: suspend () -> ProjectRoster,
     private val resolve: suspend (String) -> ProjectSource,
 ) : ProjectSource by primary {
-    private data class Snapshot(val sources: Map<String, ProjectSource>, val catalog: ProjectCatalog)
+    override var cacheScope: String = ""
+        internal set
+    private data class Snapshot(val sources: ConcurrentHashMap<String, ProjectSource>, val catalog: ProjectCatalog)
     @Volatile private var snapshot: Snapshot? = null
 
     /** Retain each original ID for notification preferences and direct search,
@@ -92,9 +98,58 @@ internal class SessionProjects(
     fun summaries(prefs: ProjectPreferences): Map<String, List<ProjectSummary>> {
         val data = snapshot ?: return emptyMap()
         val rows = data.catalog.members.values.flatten().groupBy { it.profile }
-        return data.sources.keys.associateWith { owner ->
+        val owners = (data.sources.keys + rows.keys).distinct()
+        return owners.associateWith { owner ->
             rows[owner].orEmpty().map { it.summary(prefs[it.key]) }
         }
+    }
+
+    internal fun currentCatalog(): ProjectCatalog? = snapshot?.catalog
+
+    override fun restoreDirectory(directory: ProjectDirectory) {
+        primary.restoreDirectory(directory)
+    }
+
+    private fun ownerDirectory(catalog: ProjectCatalog, owner: String): ProjectDirectory {
+        val owned = catalog.members.values.flatten().filter { it.profile == owner }
+        return catalog.directory.copy(projects = owned, hiddenKeys = catalog.directory.hiddenKeys)
+    }
+
+    /** Immediately restore cached catalog metadata without blocking paint on peer gateway handshakes. */
+    internal fun restoreCachedCatalog(catalog: ProjectCatalog) {
+        primary.restoreDirectory(ownerDirectory(catalog, profile))
+        val sources = ConcurrentHashMap<String, ProjectSource>().apply { put(profile, primary) }
+        snapshot = Snapshot(sources, catalog)
+    }
+
+    internal suspend fun warmPeerSources() = coroutineScope {
+        val data = snapshot ?: return@coroutineScope
+        val owners = data.catalog.members.values.flatten().map { it.profile }.distinct()
+            .filter { it != profile && !data.sources.containsKey(it) }
+        if (owners.isEmpty()) return@coroutineScope
+        val gate = Semaphore(3)
+        owners.map { owner ->
+            async {
+                gate.withPermit {
+                    optionalRead { sourceFor(data, owner) }
+                }
+            }
+        }.awaitAll()
+    }
+
+    private suspend fun sourceFor(data: Snapshot, owner: String): ProjectSource {
+        data.sources[owner]?.let { return it }
+        if (owner == profile) return primary.also { data.sources[owner] = it }
+        val resolved = try {
+            resolve(owner)
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            throw ProjectFailure("Reopen this project with its own Bot.")
+        }
+        if (resolved.profile != owner) throw ProjectFailure("The project Bot changed.")
+        resolved.restoreDirectory(ownerDirectory(data.catalog, owner))
+        return data.sources.putIfAbsent(owner, resolved) ?: resolved
     }
 
     override fun forProject(project: Project?): ProjectSource {
@@ -134,40 +189,78 @@ internal class SessionProjects(
             }
         }
         val catalog = projectCatalog(catalogs, latest, incomplete = sources.size != peers.size + 1)
-        snapshot = Snapshot(sources, catalog)
+        snapshot = Snapshot(ConcurrentHashMap(sources), catalog)
         catalog.directory
     }
 
-    override suspend fun chats(project: Project, previous: ChatPage?): ChatPage {
-        if (project.home) return primary.chats(project, previous)
-        val data = snapshot ?: throw ProjectFailure("Refresh projects before opening this chat list.")
+    override suspend fun chats(project: Project, previous: ChatPage?): ChatPage = chats(project, previous, null)
+
+    override suspend fun chats(
+        project: Project, previous: ChatPage?, onActive: (suspend (ChatPage) -> Unit)?,
+    ): ChatPage = coroutineScope {
+        if (project.home) return@coroutineScope primary.chats(project, previous, onActive)
+        val data = snapshot ?: run {
+            directory(includeRecents = false)
+            snapshot
+        } ?: throw ProjectFailure("Refresh projects before opening this chat list.")
         val members = data.catalog.members[project.selection]
             ?: throw ProjectFailure("The project changed. Refresh projects.")
-        val pages = linkedMapOf<String, ChatPage>()
-        for (member in members) {
+
+        fun combine(pages: Map<String, ChatPage>): ChatPage {
+            val hidden = pages.values.flatMapTo(data.catalog.directory.hiddenKeys.toMutableSet()) { it.hiddenKeys }
+            return ChatPage(
+                chats = mergeChats(pages.values.flatMap { it.chats }).filter { it.profile in data.catalog.profiles && it.key !in hidden },
+                repos = pages.values.fold(emptyList<ProjectRepo>()) { repos, page -> mergedRepos(repos, page.repos) },
+                hasMore = pages.values.any { it.hasMore },
+                warning = pages.values.firstNotNullOfOrNull { it.warning },
+                hiddenKeys = hidden,
+                parts = LinkedHashMap(pages),
+            )
+        }
+
+        val interimLock = Any()
+        val interimPages = linkedMapOf<String, ChatPage>()
+        val gate = Semaphore(3)
+        val ordered = members.map { member ->
             val prior = previous?.parts?.get(member.selection)
             if (prior != null && !prior.hasMore) {
-                pages[member.selection] = prior
-                continue
+                synchronized(interimLock) { interimPages[member.selection] = prior }
+                async { member.selection to prior }
+            } else {
+                val count = member.count
+                val complete = !member.hasMore && count != null && member.chats.count { !it.archived } >= count
+                if (member.profile in data.catalog.treeOnly && complete) {
+                    // No project detail RPC is needed on older dashboards when all
+                    // advertised sessions were included in this exact snapshot.
+                    val page = ChatPage(member.chats, member.repos)
+                    synchronized(interimLock) { interimPages[member.selection] = page }
+                    async { member.selection to page }
+                } else {
+                    async {
+                        gate.withPermit {
+                            val source = sourceFor(data, member.profile)
+                            val page = if (onActive != null) {
+                                source.chats(member, prior) { active ->
+                                    val snapshotPage = synchronized(interimLock) {
+                                        interimPages[member.selection] = active
+                                        combine(interimPages)
+                                    }
+                                    onActive(snapshotPage)
+                                }
+                            } else {
+                                source.chats(member, prior)
+                            }
+                            if (onActive != null) {
+                                synchronized(interimLock) { interimPages[member.selection] = page }
+                            }
+                            member.selection to page
+                        }
+                    }
+                }
             }
-            val source = data.sources.getValue(member.profile)
-            val count = member.count
-            val complete = !member.hasMore && count != null && member.chats.count { !it.archived } >= count
-            val page = if (member.profile in data.catalog.treeOnly && complete) {
-                // No project detail RPC is needed on older dashboards when all
-                // advertised sessions were included in this exact snapshot.
-                ChatPage(member.chats, member.repos)
-            } else source.chats(member, prior)
-            pages[member.selection] = page
-        }
-        val hidden = pages.values.flatMapTo(data.catalog.directory.hiddenKeys.toMutableSet()) { it.hiddenKeys }
-        return ChatPage(
-            chats = mergeChats(pages.values.flatMap { it.chats }).filter { it.profile in data.catalog.profiles && it.key !in hidden },
-            repos = pages.values.fold(emptyList<ProjectRepo>()) { repos, page -> mergedRepos(repos, page.repos) },
-            hasMore = pages.values.any { it.hasMore },
-            warning = pages.values.firstNotNullOfOrNull { it.warning },
-            hiddenKeys = hidden,
-            parts = pages,
-        )
+        }.awaitAll()
+        val pages = linkedMapOf<String, ChatPage>()
+        for ((selection, page) in ordered) pages[selection] = page
+        combine(pages)
     }
 }

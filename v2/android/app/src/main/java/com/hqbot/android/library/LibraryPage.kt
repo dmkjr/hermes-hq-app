@@ -51,6 +51,9 @@ fun LibraryPage(route: String, api: HqApi, sessionId: String, cwd: String, setti
                 save: (String, Any?) -> Unit, onDraft: (String, String, String) -> Unit, folder: String? = null,
                 onBoard: () -> Unit = {}, folderOwner: String? = null, artifactOwner: String? = null) {
     if (artifactOwner != null && (route != "artifacts" || artifactOwner != api.profile)) return
+    LaunchedEffect(api.accountId, api.demo) {
+        ArtifactIndexStore.clearExcept(api.accountId, api.demo)
+    }
     key(route, api.accountId, api.profile, api.profiles.toList(), api.demo, sessionId, cwd, artifactOwner) {
         val scope = rememberCoroutineScope()
         val draft by rememberUpdatedState(onDraft)

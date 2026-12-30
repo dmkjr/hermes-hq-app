@@ -1,10 +1,12 @@
 package com.hqbot.android
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.Cookie
@@ -102,7 +104,11 @@ private class Reply(val status: Int, val headers: Headers, val bytes: ByteArray)
         if (status !in 200..299) throw statusError(status)
         return this
     }
-    fun json() = if (checked().status == 204 || bytes.isEmpty()) JSONObject() else parseObject(bytes.toString(Charsets.UTF_8))
+    suspend fun json(): JSONObject {
+        val ok = checked()
+        if (ok.status == 204 || bytes.isEmpty()) return JSONObject()
+        return withContext(Dispatchers.Default) { parseObject(bytes.toString(Charsets.UTF_8)) }
+    }
     fun cookies(base: String, old: JSONObject = JSONObject()): JSONObject {
         val next = old.copyObject()
         for (cookie in Cookie.parseAll(base.toHttpUrl(), headers)) {
@@ -306,6 +312,7 @@ internal class GatewayHttp(
     @Volatile internal var gatewayVersion: String? = null
         private set
     private val mutex = Mutex()
+    private var cookieGen = 0L
     @Volatile private var auth = credentials.copyObject()
     @Volatile private var retired = false
     fun current() = auth.copyObject()
@@ -358,15 +365,31 @@ internal class GatewayHttp(
             guard()
             return reply.checkAccess(base, sent)
         }
-        if (auth.has("cookies")) return mutex.withLock {
-            val sent = auth
-            val result = perform(sent).checked()
-            if (result.headers.values("Set-Cookie").isNotEmpty()) {
-                val rotated = sent.copyObject().put("cookies", result.cookies(base, sent.child("cookies")))
+        suspend fun mergeCookies(reply: Reply, expectedGen: Long) {
+            if (reply.headers.values("Set-Cookie").isEmpty()) return
+            mutex.withLock {
+                guard()
+                if (cookieGen > expectedGen) return
+                val rotated = auth.copyObject().put("cookies", reply.cookies(base, auth.child("cookies")))
                 onRotate(rotated)
                 auth = rotated
+                cookieGen++
             }
-            result
+        }
+        if (auth.has("cookies")) {
+            val (sentGen, sent) = mutex.withLock { cookieGen to auth }
+            val first = perform(sent)
+            if (first.status == 401) {
+                val (latestGen, latestAuth) = mutex.withLock { cookieGen to auth }
+                if (latestGen > sentGen && (method == "GET" || connectionTicket)) {
+                    val retried = perform(latestAuth).checked()
+                    mergeCookies(retried, latestGen)
+                    return retried
+                }
+            }
+            val ok = first.checked()
+            mergeCookies(ok, sentGen)
+            return ok
         }
         val sent = mutex.withLock {
             val expires = auth.optLong("expires")

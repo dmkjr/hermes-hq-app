@@ -68,6 +68,7 @@ export class GatewayReachability {
   }
 }
 
+const MAX_REMOTE_PROFILES = 256
 const gates = new WeakMap<object, GatewayReachability>()
 const remoteTargets = new WeakMap<object, Map<string, object>>()
 export function reachability(client: object) {
@@ -85,11 +86,22 @@ export function remoteProfileTarget(owner: object, profile: string) {
     remoteTargets.set(owner, map)
   }
   let target = map.get(profile)
-  if (!target) {
-    target = {}
+  if (target) {
+    map.delete(profile)
     map.set(profile, target)
+    return target
   }
+  target = {}
+  map.set(profile, target)
+  while (map.size > MAX_REMOTE_PROFILES) map.delete(map.keys().next().value!)
   return target
+}
+export function forgetRemoteProfile(owner: object, profile?: string) {
+  if (profile === undefined) {
+    remoteTargets.delete(owner)
+    return
+  }
+  remoteTargets.get(owner)?.delete(profile)
 }
 export function wakeRemote(owner: object) {
   const map = remoteTargets.get(owner)

@@ -20,10 +20,12 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -99,6 +101,8 @@ internal fun completedRunVisible(active: ChatSnapshot, next: ChatSnapshot, event
 /** Lifecycle-independent serial writes prevent the last draft flush from being cancelled
  * along with its screen. A replacement model's startup reads join this same dispatcher. */
 internal val storeDispatcher = Dispatchers.IO.limitedParallelism(1)
+/** Dedicated single-threaded dispatcher for OpenClaw credential rotation off attachment chunk I/O. */
+internal val authStoreDispatcher = Dispatchers.IO.limitedParallelism(1)
 private val localWrites = CoroutineScope(SupervisorJob() + storeDispatcher)
 
 /** Active-account coordinator. All UI mutations are serialized on Main. Disk work has a dedicated
@@ -112,6 +116,16 @@ internal class HqModel(app: Application, private val disk: LocalStore,
     var diagnosticLog by mutableStateOf(com.hqbot.android.support.InteractionLog())
         private set
     private val io = storeDispatcher
+    private val storeWriter = CoalescedStoreWriter(localWrites, disk) { key, _ ->
+        viewModelScope.launch { if (key.substringBefore('/') == account?.key) notice = "Couldn’t save changes to this device." }
+    }
+    private val avatarCache = AvatarRevisionCache()
+    private val liveStreams = mutableMapOf<String, LiveStreamText>()
+    private val pendingStreams = mutableMapOf<String, LiveReplyBuffer>()
+    internal var backgroundGraceMs: Long = 20_000L
+    private var backgroundPauseJob: Job? = null
+    private var pausedInBackground = false
+    private var rosterDirty = false
     private var accountScope = newScope()
     private fun newScope() = CoroutineScope(SupervisorJob(viewModelScope.coroutineContext[Job]) + Dispatchers.Main.immediate)
     @Volatile private var epoch = 0L
@@ -330,6 +344,7 @@ internal class HqModel(app: Application, private val disk: LocalStore,
     val favoriteWrites = mutableStateListOf<String>()
     internal var workOccupied: (() -> Boolean)? = null
     val taskSwitch = TaskSwitch(this) { accountScope }
+    val planHub = PlanSnapshotHub({ accountScope })
     val taskLinks = TaskChatLinks(this) { accountScope }
     private val taskReminders = TaskReminders(app, disk)
     var taskAlert by mutableStateOf<AlertTarget?>(null)
@@ -337,26 +352,29 @@ internal class HqModel(app: Application, private val disk: LocalStore,
     var workTarget by mutableStateOf<com.hqbot.android.offers.OfferDestination?>(null)
     val workEpoch get() = epoch
     private var taskChange by mutableStateOf(0L)
-    fun requestDeadlineRefresh() { taskChange++ }
+    fun requestDeadlineRefresh() {
+        taskChange++
+        planHub.invalidate(taskChange)
+    }
     val deadlineRevision get() = taskChange
     suspend fun monitorDeadlines() {
         val target = account?.takeIf { it.engine == Engine.HERMES } ?: return
-        val transport = api ?: return
         if (!prefs.taskRemindersEnabled()) {
             withContext(io) { taskReminders.remove(target.key) }
             return
         }
-        while (account == target && currentGateway(transport) && inForeground && prefs.taskRemindersEnabled()) {
+        while (account == target && inForeground && online && prefs.taskRemindersEnabled()) {
+            val transport = workspaceApi() ?: return
             val version = taskChange
             val next = try {
-                val tasks = withContext(Dispatchers.IO) {
-                    com.hqbot.android.work.PlanRepository(com.hqbot.android.work.WorkClient(transport)).fetch()
-                }
-                if (version != taskChange || !currentGateway(transport) || !prefs.taskRemindersEnabled()) return
+                val tasks = planHub.read(transport, minRevision = version)
+                if (!currentGateway(transport) || !prefs.taskRemindersEnabled()) return
                 withContext(io) { taskReminders.sync(target.key, tasks) }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) { null }
-            delay(if (next == null) 60_000L else (next - timeNow()).coerceIn(1000L, 60_000L))
+            val waitMs = if (next == null) 60_000L else (next - timeNow()).coerceIn(1000L, 60_000L)
+            val settled = maxOf(version, planHub.cachedRevision(transport.accountId))
+            withTimeoutOrNull(waitMs) { snapshotFlow { taskChange }.first { it != settled } }
         }
     }
     internal var switching by mutableStateOf(false)
@@ -1011,6 +1029,8 @@ internal class HqModel(app: Application, private val disk: LocalStore,
                     runCatching { BrowserProfiles.retire(getApplication<Application>(), web) }
                     if (incomingChat?.accountKey == target.key) incomingChat = null
                     withContext(io) {
+                        storeWriter.dropPrefix("${target.key}/")
+                        avatarCache.clearAccount(target.key)
                         taskReminders.remove(target.key)
                         disk.removeAccount(target.key)
                         disk.forgetLinkedDrafts(target.key, remaining)
@@ -1058,6 +1078,16 @@ internal class HqModel(app: Application, private val disk: LocalStore,
         reactionDelivery.reset()
         ToolClipboard.clear()
         botPreviews.clear()
+        planHub.reset()
+        clearAllStreams()
+        backgroundPauseJob?.cancel()
+        backgroundPauseJob = null
+        pausedInBackground = false
+        rosterDirty = false
+        rosterJob?.cancel()
+        rosterJob = null
+        avatarJob?.cancel()
+        avatarJob = null
         alerts.dismissPeek()
         val oldClaw = synchronized(loginLock) {
             epoch++
@@ -1223,7 +1253,7 @@ internal class HqModel(app: Application, private val disk: LocalStore,
                     lateinit var connection: ClawConnection
                     connection = ClawConnection(target.base, credentials, { fresh, commit ->
                         if (synchronized(loginLock) { epoch != expected }) false
-                        else kotlinx.coroutines.runBlocking(io) {
+                        else kotlinx.coroutines.runBlocking(authStoreDispatcher) {
                             val previous = disk.read("$key/login")
                             if (synchronized(loginLock) { epoch != expected || claw !== connection }) false
                             else {
@@ -1271,6 +1301,11 @@ internal class HqModel(app: Application, private val disk: LocalStore,
     internal fun currentGateway(target: HqApi) = online && target.accountId == account?.key &&
         target.profile in bots.map { it.key } && sockets[target.profile] === target
 
+    /** Stable workspace-wide gateway (primary/default profile) so switching active Bot doesn't churn workspace effects. */
+    internal fun workspaceApi(): MobileGateway? =
+        if (!online || switching) null
+        else sockets[defaultProfile()]?.takeIf(::currentGateway) ?: api?.takeIf(::currentGateway)
+
     internal fun roomAudio(origin: MobileGateway): com.hqbot.android.groups.RoomAudio? {
         if (origin !is HermesGateway) return null
         return com.hqbot.android.groups.RoomAudio(origin, AttachmentStore(disk, origin.accountId + "/room-voice")) {
@@ -1303,6 +1338,7 @@ internal class HqModel(app: Application, private val disk: LocalStore,
                         sockets.remove(profile)
                         screens.disconnected(profile)
                         chats.filterValues { it.thread.profile == profile }.forEach { (key, value) ->
+                            dropStream(key)
                             value.retireScreenshots()
                             faceSignals.drop(key)
                             chats[key] = value.copy(runtime = "", questions = emptyList(), running = false,
@@ -1637,19 +1673,22 @@ internal class HqModel(app: Application, private val disk: LocalStore,
                             consumed = true
                             val after = prefs.withoutFlag(row, pending.flag)
                             prefs = after
+                            storeWriter.drop(source.accountId + "/prefs")
                             localWrites.async { disk.saveChatRecord(source.accountId + "/prefs", after) }.await()
                             current()
                         }
                         if (result == FlagPlan.WAIT || !current()) continue
-                        if (!consumed) forgetFlag(row, pending.flag)
-                        if (result == FlagPlan.SUPERSEDED) notice = "This chat changed while offline. HQ kept the gateway’s latest status."
-                        val value = if (result == FlagPlan.SUPERSEDED) {
-                            if (pending.flag == SessionFlag.PIN) row.pinned else row.unread
-                        } else pending.value
-                        setScoped(bucket, row.key, null)
-                        threads = threads.map { if (it.key == row.key) it.flagged(pending.flag, value) else it }
-                        if (selected?.key == row.key) selected = selected?.flagged(pending.flag, value)
-                        chats[row.key]?.let { chats[row.key] = it.copy(thread = it.thread.flagged(pending.flag, value)) }
+                        editPrefs {
+                            if (!consumed) forgetFlag(row, pending.flag)
+                            if (result == FlagPlan.SUPERSEDED) notice = "This chat changed while offline. HQ kept the gateway’s latest status."
+                            val value = if (result == FlagPlan.SUPERSEDED) {
+                                if (pending.flag == SessionFlag.PIN) row.pinned else row.unread
+                            } else pending.value
+                            setScoped(bucket, row.key, null)
+                            threads = threads.map { if (it.key == row.key) it.flagged(pending.flag, value) else it }
+                            if (selected?.key == row.key) selected = selected?.flagged(pending.flag, value)
+                            chats[row.key]?.let { chats[row.key] = it.copy(thread = it.thread.flagged(pending.flag, value)) }
+                        }
                         saveRoster()
                     } catch (cancel: CancellationException) { throw cancel }
                     catch (_: Exception) {
@@ -1719,6 +1758,47 @@ internal class HqModel(app: Application, private val disk: LocalStore,
         }
     }
 
+    internal fun needsBackgroundConnection(): Boolean =
+        realtimeTurn != null ||
+            ReplyTransferStatus.active != null ||
+            com.hqbot.android.calls.OngoingVoice.active != null ||
+            sending.values.any { it } ||
+            answering.values.any { it } ||
+            transfers.isNotEmpty()
+
+    private fun suspendPrimaryConnections() {
+        if (inForeground || account == null || engine == Engine.DEMO || (sockets.isEmpty() && claw == null)) return
+        pausedInBackground = true
+        rosterDirty = true
+        rosterJob?.cancel()
+        rosterJob = null
+        avatarJob?.cancel()
+        avatarJob = null
+        clearAllStreams()
+        val openSockets = sockets.values.toList()
+        sockets.clear()
+        openSockets.forEach { it.close() }
+        claw?.clearState()
+        claw?.client?.suspendConnection()
+        api = null
+        if (link == LinkState.ONLINE) link = LinkState.CONNECTING
+        chats.forEach { (key, value) ->
+            if (value.runtime.isNotEmpty()) {
+                value.retireScreenshots()
+                faceSignals.drop(key)
+                chats[key] = value.copy(
+                    runtime = "",
+                    questions = emptyList(),
+                    running = false,
+                    detachedRuntime = if (engine == Engine.HERMES && value.running) value.runtime else value.detachedRuntime,
+                    providerWait = null,
+                    screenshots = null,
+                    nextPrompt = null,
+                )
+            }
+        }
+    }
+
     fun foreground(active: Boolean) {
         val returning = active && !inForeground
         inForeground = active
@@ -1735,9 +1815,35 @@ internal class HqModel(app: Application, private val disk: LocalStore,
             }
             // Requests already handed to the gateway may still finish. Do not start any more.
             committingDeletes = emptySet()
+            rosterJob?.cancel()
+            rosterJob = null
+            backgroundPauseJob?.cancel()
+            if (engine != Engine.DEMO && account != null) {
+                backgroundPauseJob = accountScope.launch {
+                    delay(backgroundGraceMs)
+                    while (!inForeground && needsBackgroundConnection()) {
+                        delay(5_000L)
+                    }
+                    if (!inForeground) suspendPrimaryConnections()
+                }
+            }
+        } else {
+            backgroundPauseJob?.cancel()
+            backgroundPauseJob = null
+            if (pausedInBackground) {
+                pausedInBackground = false
+                refresh(manual = false)
+            } else {
+                if (link == LinkState.OFFLINE && reconnectState.canAutoRetry()) refresh(manual = false)
+                else if (returning && (online || link == LinkState.CONNECTING)) {
+                    startReturnRead()
+                    if (rosterDirty && online) refreshRoster()
+                }
+                pendingStreams.values.forEach { pending ->
+                    if (pending.dirty) scheduleStreamFlush(pending)
+                }
+            }
         }
-        if (active && link == LinkState.OFFLINE && reconnectState.canAutoRetry()) refresh(manual = false)
-        else if (returning && (online || link == LinkState.CONNECTING)) startReturnRead()
         if (!active) {
             returnRead?.cancel()
             screens.dismiss()
@@ -1763,7 +1869,7 @@ internal class HqModel(app: Application, private val disk: LocalStore,
         returnRead = accountScope.launch { readTail(current) }
     }
 
-    private suspend fun readTail(current: ChatSnapshot, confirmedIdle: Boolean = false) {
+    internal suspend fun readTail(current: ChatSnapshot, confirmedIdle: Boolean = false) {
         val client = http ?: return
         val key = current.thread.key
         val transport = sockets[current.thread.profile] as? HermesGateway
@@ -1773,9 +1879,13 @@ internal class HqModel(app: Application, private val disk: LocalStore,
         if (http !== client || !canReadTail(current)) return
         val next = when {
             fresh !== current -> fresh
-            confirmedIdle -> current.quietStream().copy(activeAdmission = "")
+            confirmedIdle -> {
+                flushStream(key)
+                (chats[key] ?: current).quietStream().copy(activeAdmission = "")
+            }
             else -> return
         }
+        dropStream(key)
         chats[key] = next
         faceSignals.restored(next)
         screens.clearChat(key)
@@ -1789,9 +1899,19 @@ internal class HqModel(app: Application, private val disk: LocalStore,
         }.collectLatest { current ->
             if (current == null) return@collectLatest
             val transport = sockets[current.thread.profile] as? HermesGateway ?: return@collectLatest
+            var waitMs = 45_000L
             while (true) {
-                delay(45_000)
+                delay(waitMs)
                 if (!canReadTail(current) || !currentGateway(transport)) break
+                val lastDelta = pendingStreams[current.thread.key]?.lastDeltaAt
+                if (lastDelta != null) {
+                    val remaining = 45_000L - (timeNow() - lastDelta)
+                    if (remaining > 0L) {
+                        waitMs = remaining
+                        continue
+                    }
+                }
+                waitMs = 45_000L
                 if (!current.quietTurnEnded(transport.readOnly, transport::rpc)) continue
                 if (canReadTail(current) && currentGateway(transport)) readTail(current, confirmedIdle = true)
                 break
@@ -1803,17 +1923,50 @@ internal class HqModel(app: Application, private val disk: LocalStore,
         val key = account?.key ?: return
         if (engine == Engine.DEMO) return
         val previews = prefs.optBoolean("offline", true)
-        val data = obj("bots" to JSONArray(bots.map(Bot::json)), "threads" to JSONArray(threads.take(500).map {
-            if (previews) it.json() else it.copy(preview = "").json()
-        }))
-        if (previews && engine == Engine.HERMES) data.put("replies", botPreviews.json())
-        persist("$key/roster", data)
+        val botsCopy = bots
+        val threadsCopy = threads.take(500)
+        val repliesCopy = if (previews && engine == Engine.HERMES) botPreviews.snapshot() else null
+        persistLazy("$key/roster") {
+            val data = obj(
+                "bots" to JSONArray(botsCopy.map(Bot::json)),
+                "threads" to JSONArray(threadsCopy.map { if (previews) it.json() else it.copy(preview = "").json() }),
+            )
+            if (repliesCopy != null) data.put("replies", JSONArray(repliesCopy.map(BotReplyPreview::json)))
+            data
+        }
     }
-    private fun persist(key: String, value: JSONObject?) {
-        localWrites.launch {
-            try { disk.saveChatRecord(key, value) }
-            catch (_: Exception) {
-                viewModelScope.launch { if (key.substringBefore('/') == account?.key) notice = "Couldn’t save changes to this device." }
+    private fun persist(key: String, value: JSONObject?) = storeWriter.enqueue(key) { value }
+    private fun persistLazy(key: String, build: () -> JSONObject?) = storeWriter.enqueue(key, build)
+
+    private var prefsBatchDepth = 0
+    private var prefsBatchDirty = false
+    private var prefsBatchSync = false
+    private val prefsBatchRemovedPhotos = mutableSetOf<String>()
+
+    /** Batch multiple preference mutations into a single coalesced encrypted Vault write. */
+    internal inline fun editPrefs(block: () -> Unit) {
+        val owner = account?.key
+        prefsBatchDepth++
+        try {
+            block()
+        } finally {
+            prefsBatchDepth--
+            if (prefsBatchDepth == 0 && prefsBatchDirty) {
+                prefsBatchDirty = false
+                val shouldSync = prefsBatchSync
+                prefsBatchSync = false
+                val removedPhotos = prefsBatchRemovedPhotos.toList()
+                prefsBatchRemovedPhotos.clear()
+                if (owner != null && account?.key == owner) {
+                    val snapshot = prefs
+                    persist("$owner/prefs", snapshot)
+                    if (removedPhotos.isNotEmpty()) {
+                        localWrites.launch {
+                            runCatching { removedPhotos.forEach { disk.remove("$owner/pictures/$it") } }
+                        }
+                    }
+                    if (shouldSync) sync?.schedule()
+                }
             }
         }
     }
@@ -1827,6 +1980,16 @@ internal class HqModel(app: Application, private val disk: LocalStore,
         val owner = account?.key ?: return
         val removed = prefs.backgroundPhotos() - next.backgroundPhotos()
         prefs = next
+        if (added == null && prefsBatchDepth > 0) {
+            prefsBatchDirty = true
+            prefsBatchRemovedPhotos.addAll(removed)
+            return
+        }
+        if (added == null && removed.isEmpty()) {
+            persist("$owner/prefs", next)
+            return
+        }
+        storeWriter.drop("$owner/prefs")
         localWrites.launch {
             try {
                 if (added != null) disk.writeBinary("$owner/pictures/" + added.first, added.second)
@@ -1901,18 +2064,26 @@ internal class HqModel(app: Application, private val disk: LocalStore,
     }
     fun set(key: String, value: Any?) {
         val owner = account?.key ?: return
-        prefs = prefs.copyObject().put(key, value)
-        persist("$owner/prefs", prefs)
-        if (key == "synced" || SharedDoc.entries.any { key in it.localKeys && it.enabled(prefs) }) sync?.schedule()
+        val next = prefs.shallowCopyObject()
+        if (value == null) next.remove(key) else next.put(key, value)
+        prefs = next
+        val shouldSync = key == "synced" || SharedDoc.entries.any { key in it.localKeys && it.enabled(prefs) }
+        if (prefsBatchDepth > 0) {
+            prefsBatchDirty = true
+            if (shouldSync) prefsBatchSync = true
+        } else {
+            persist("$owner/prefs", prefs)
+            if (shouldSync) sync?.schedule()
+        }
         if (key == "showTasks" || key == GATEWAY_TASKS || key == "pins") reconcileNavigation()
         if (value == false) {
             if (key in setOf("notifications", "liveReplies", AlertKind.REPLY.preference)) replyTransfers.end()
             if (key == "notifications" || key == "previews") alerts.clear { true }
             if (key == "notifications") {
                 inboxDemo = false
-                account?.takeIf { it.engine == Engine.HERMES }?.let { owner ->
+                account?.takeIf { it.engine == Engine.HERMES }?.let { ownerAccount ->
                     viewModelScope.launch {
-                        if (runCatching { inbox.disable(owner) }.getOrDefault(false) == false && account == owner)
+                        if (runCatching { inbox.disable(ownerAccount) }.getOrDefault(false) == false && account == ownerAccount)
                             notice = "Alerts are off here. Retry removing this device in Notifications when connected."
                     }
                 }
@@ -1926,6 +2097,7 @@ internal class HqModel(app: Application, private val disk: LocalStore,
         }
         if (key == "offline" && value == false) {
             val legacy = threads.map { it.key } + chats.keys
+            storeWriter.dropPrefix("$owner/history/")
             saveRoster()
             viewModelScope.launch {
                 try { withContext(io) { disk.removeHistory(owner, legacy); disk.remove("$owner/history-index") } }
@@ -1969,8 +2141,11 @@ internal class HqModel(app: Application, private val disk: LocalStore,
         if (!items.remove(value)) items.add(value)
         set(key, JSONArray(items.distinct()))
     }
-    fun setScoped(key: String, field: String, value: Any?) =
-        set(key, prefs.child(key).copyObject().put(field, value))
+    fun setScoped(key: String, field: String, value: Any?) {
+        val child = prefs.child(key).shallowCopyObject()
+        if (value == null) child.remove(field) else child.put(field, value)
+        set(key, child)
+    }
     fun setVisiblePins(next: List<String>) {
         val layout = Directory.layout(savedPins, pins.dropLast(1), next)
         set("pins", JSONArray(layout))
@@ -2187,6 +2362,7 @@ internal class HqModel(app: Application, private val disk: LocalStore,
         val keys = threads.filter { it.profile == old }.map { it.key } + chats.keys.filter { it.threadOwner() == old }
         keys.forEach { key ->
             chatLoads.remove(key)?.cancel()
+            dropStream(key)
             faceSignals.drop(key)
             chats.remove(key)?.retireScreenshots()
             clarifications.forget(key)
@@ -2241,6 +2417,18 @@ internal class HqModel(app: Application, private val disk: LocalStore,
         if (!inForeground || !online || switching || engine != Engine.HERMES) null
         else (sockets[defaultProfile()] as? HermesGateway)?.takeIf(::currentGateway)
 
+    internal fun requestBotPreviews(transport: HermesGateway, owners: List<BotChatMark>) {
+        botPreviews.sync(accountScope, transport, owners, current = { owner ->
+            previewTransport() === transport && nav.page == "bots" &&
+                bots.any { it.primaryMark == owner && it.key !in hiddenBots(bots, prefs) }
+        }) {
+            if (previewTransport() === transport) {
+                threads = mergeThreads(threads)
+                if (prefs.optBoolean("offline", true)) saveRoster()
+            }
+        }
+    }
+
     internal suspend fun loadBotPreviews(transport: HermesGateway, owners: List<BotChatMark>) {
         val changed = botPreviews.load(transport, owners) { owner ->
             previewTransport() === transport && nav.page == "bots" &&
@@ -2271,22 +2459,43 @@ internal class HqModel(app: Application, private val disk: LocalStore,
         val old = bots.associateBy(Bot::key)
         bots = incoming.map { bot ->
             val cached = old[bot.key]
-            if (bot.hasAvatar && bot.photo.isEmpty() && cached?.headRevision == bot.headRevision &&
-                cached.profileRevision == bot.profileRevision) bot.copy(photo = cached.photo) else bot
+            val kept = if (bot.hasAvatar && bot.photo.isEmpty() && cached?.headRevision == bot.headRevision &&
+                cached.profileRevision == bot.profileRevision && cached.photo.isNotEmpty()) {
+                cached.photo
+            } else if (bot.hasAvatar && bot.photo.isEmpty() && bot.headRevision >= 0 && bot.profileRevision >= 0) {
+                avatarCache.get(AvatarCacheKey(primary.accountId, bot.key, bot.headRevision, bot.profileRevision)).orEmpty()
+            } else ""
+            if (kept.isNotEmpty()) bot.copy(photo = kept) else bot
         }
-        if (engine != Engine.HERMES || incoming.none(Bot::hasAvatar)) return
+        val missing = bots.filter { bot ->
+            if (!bot.hasAvatar || bot.photo.isNotEmpty()) return@filter false
+            if (bot.headRevision >= 0 && bot.profileRevision >= 0 &&
+                avatarCache.get(AvatarCacheKey(primary.accountId, bot.key, bot.headRevision, bot.profileRevision)) != null) {
+                return@filter false
+            }
+            true
+        }
+        if (engine != Engine.HERMES || missing.isEmpty()) return
         // Keep photo downloads out of the launch and chat paths. Stop when the roster changes.
         avatarJob = accountScope.launch {
             kotlinx.coroutines.yield()
-            for (candidate in bots.filter(Bot::hasAvatar)) {
+            var changed = false
+            for (candidate in missing) {
                 if (sockets[primary.profile] !== primary || account?.key != primary.accountId) break
                 val photo = try { primary.readAvatar(candidate.key) }
                     catch (e: CancellationException) { throw e } catch (_: Exception) { continue }
+                if (candidate.headRevision >= 0 && candidate.profileRevision >= 0) {
+                    avatarCache.put(
+                        AvatarCacheKey(primary.accountId, candidate.key, candidate.headRevision, candidate.profileRevision),
+                        photo,
+                    )
+                }
                 if (sockets[primary.profile] === primary && candidate in bots && candidate.photo != photo) {
                     bots = bots.map { if (it == candidate) it.copy(photo = photo) else it }
+                    changed = true
                 }
             }
-            saveRoster()
+            if (changed) saveRoster()
         }
     }
 
@@ -2447,6 +2656,7 @@ internal class HqModel(app: Application, private val disk: LocalStore,
                 if (entry != null) {
                     unconfirmed[entry.id] = entry
                     val record = PendingSend.record(unconfirmed.values)
+                    storeWriter.drop(owner.key + "/unconfirmed")
                     withContext(io) { disk.write(owner.key + "/unconfirmed", record) }
                     logged = true
                 }
@@ -2676,7 +2886,7 @@ internal class HqModel(app: Application, private val disk: LocalStore,
                 if (e.code != 0) setScoped("pendingWrites", token, null)
                 throw e
             }
-            setScoped("pendingWrites", token, null)
+            if (!remove) setScoped("pendingWrites", token, null)
         }
         if (archive == true && currentGateway(service)) sessionUndo = SessionBatch(SessionUndo(service, updated))
         if (remove) {
@@ -2685,16 +2895,23 @@ internal class HqModel(app: Application, private val disk: LocalStore,
             conversationRoutes.entries.removeAll { it.key.first in tabs }
             workChatOrigins.entries.removeAll { it.key.first in tabs || it.value.parent?.key == thread.key }
             nav = nav.copy(stacks = nav.stacks - tabs.toSet())
-            updateWebTabs(thread.key, null)
+            dropStream(thread.key)
             faceSignals.drop(thread.key)
             chats.remove(thread.key)?.retireScreenshots()
-            if (prefs.child(THREAD_BACKGROUNDS).has(thread.key))
-                applyLook(prefs.withBackdrop(BackgroundPlace.THREAD, thread.key, Backdrop("chats", 30)))
             clarifications.forget(thread.key)
-            if (thread.key in prefs.namesOf("botChatShortcuts")) updateSet("botChatShortcuts", thread.key)
-            for (flag in SessionFlag.entries) forgetFlag(thread, flag)
-            for (bucket in listOf("read", "chatPins", "chatModels")) {
-                if (prefs.child(bucket).has(thread.key)) setScoped(bucket, thread.key, null)
+            editPrefs {
+                val token = digest(thread.key + "/" + title + "/" + archive + "/" + remove)
+                if (prefs.child("pendingWrites").has(token)) setScoped("pendingWrites", token, null)
+                updateWebTabs(thread.key, null)
+                if (prefs.child(THREAD_BACKGROUNDS).has(thread.key))
+                    applyLook(prefs.withBackdrop(BackgroundPlace.THREAD, thread.key, Backdrop("chats", 30)))
+                if (thread.key in prefs.namesOf("botChatShortcuts")) updateSet("botChatShortcuts", thread.key)
+                for (flag in SessionFlag.entries) forgetFlag(thread, flag)
+                for (bucket in listOf("read", "chatPins", "chatModels")) {
+                    if (prefs.child(bucket).has(thread.key)) setScoped(bucket, thread.key, null)
+                }
+                val remaining = threadLinks().filterNot { it.key == thread.key || it.profile == thread.profile && it.anchor.parentId == thread.sid }
+                set("botThreads", JSONArray(remaining.map { it.json(local = true) }))
             }
             threads = threads.filterNot { it.key == thread.key }
             draftWrites.remove(thread.key)?.cancel()
@@ -2706,8 +2923,6 @@ internal class HqModel(app: Application, private val disk: LocalStore,
                     viewModelScope.launch { if (account?.key == owner.key) notice = "Couldn’t clear local card edits." }
                 }
             }
-            val remaining = threadLinks().filterNot { it.key == thread.key || it.profile == thread.profile && it.anchor.parentId == thread.sid }
-            set("botThreads", JSONArray(remaining.map { it.json(local = true) }))
             saveRoster()
         } else {
             upsert(updated)
@@ -2848,6 +3063,7 @@ internal class HqModel(app: Application, private val disk: LocalStore,
                     clarifications.reconcile(snap)
                     alerts.questionsChanged(null, snap)
                     chats[key]?.takeIf { it.screenshots !== snap.screenshots }?.retireScreenshots()
+                    dropStream(key)
                     faceSignals.restored(snap)
                     chats[key] = snap
                     if (selected?.key == key) selected = snap.thread
@@ -2909,17 +3125,20 @@ internal class HqModel(app: Application, private val disk: LocalStore,
                 val latest = chats[key] ?: return@launch
                 if (latest.runtime != active.runtime || active.generation != latest.generation ||
                     sockets[active.thread.profile] !== transport) return@launch
-                val activity = previous?.let { latest.activity?.withPage(it, earlier = true) } ?: latest.activity
-                val cards = if (latest.suggestions === active.suggestions) earlier ?: latest.suggestions
-                    else previous?.let { latest.suggestions?.withPage(it, earlier = true) } ?: latest.suggestions
-                chats[key] = latest.copy(rows = (history + latest.rows).distinctBy(Bubble::key), older = next,
+                flushStream(key)
+                val synced = chats[key] ?: latest
+                val activity = previous?.let { synced.activity?.withPage(it, earlier = true) } ?: synced.activity
+                val cards = if (synced.suggestions === active.suggestions) earlier ?: synced.suggestions
+                    else previous?.let { synced.suggestions?.withPage(it, earlier = true) } ?: synced.suggestions
+                chats[key] = synced.copy(rows = (history + synced.rows).distinctBy(Bubble::key), older = next,
                     activity = activity, suggestions = cards)
             } catch (e: Exception) { warn(e) } finally { loading.remove(key) }
         }
     }
     private fun cacheChat(data: ChatSnapshot) {
+        val owner = account?.key ?: return
         if (engine != Engine.DEMO && prefs.optBoolean("offline", true))
-            persist(account!!.key + "/history/" + data.thread.key, data.cache())
+            persistLazy(owner + "/history/" + data.thread.key) { data.cache() }
     }
 
     fun draft() = selected?.let { drafts[it.key] } ?: Draft()
@@ -2951,6 +3170,7 @@ internal class HqModel(app: Application, private val disk: LocalStore,
         val name = value.owner.account + "/draft/" + target.key
         draftWrites.remove(target.key)?.cancel()
         drafts[target.key] = next
+        storeWriter.drop(name)
         return try {
             withContext(io + kotlinx.coroutines.NonCancellable) { disk.saveChatRecord(name, next.json()) }
             true
@@ -3083,6 +3303,7 @@ internal class HqModel(app: Application, private val disk: LocalStore,
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
             if (!allowed() || original != drafts[key] || cap != prefs.fileLimit() * FILE_MB) return false
             draftWrites.remove(key)?.cancel()
+            storeWriter.drop(name)
             return withContext(kotlinx.coroutines.NonCancellable) {
                 try {
                     withContext(io) { disk.saveChatRecord(name, next.json()) }
@@ -3269,9 +3490,10 @@ internal class HqModel(app: Application, private val disk: LocalStore,
         if (draft?.input == item.id && draft.uncertain) {
             updateDraft(key, Draft(), true)
         } else if (draft == null) {
+            val path = owner.key + "/draft/" + key
+            storeWriter.barrier(path)
             accountScope.launch {
                 withContext(io) {
-                    val path = owner.key + "/draft/" + key
                     val stored = disk.read(path)?.let(Draft::parse)
                     if (stored?.input == item.id && stored.uncertain) disk.saveChatRecord(path, null)
                 }
@@ -3391,27 +3613,30 @@ internal class HqModel(app: Application, private val disk: LocalStore,
         val key = original.key
         check(!active.thread.fresh && active.thread.profile == original.profile)
         val nextKey = active.thread.key
-        original.origin?.let { linkThread(it, active.thread) }
         for (slot in conversationRoutes.filterValues { it.key == key }.keys) conversationRoutes[slot] = active.thread
-        if (key in browserTabs || prefs.child("browserWorkspaces").has(key)) {
-            val source = webTabs(key)
-            updateWebTabs(nextKey, source)
-            updateWebTabs(key, null)
-        }
         if (selected?.key == key) selected = active.thread
         updateDraft(nextKey, pendingDraft, true)
         updateDraft(key, Draft(), true)
+        dropStream(key)
         faceSignals.drop(key)
         chats.remove(key)
-        if (prefs.child(THREAD_BACKGROUNDS).has(key)) {
-            val cover = Backdrop.read(prefs, BackgroundPlace.THREAD, key)
-            applyLook(prefs.withBackdrop(BackgroundPlace.THREAD, nextKey, cover)
-                .withBackdrop(BackgroundPlace.THREAD, key, Backdrop("chats", 30)))
-        }
-        val choice = prefs.child("chatModels").optJSONObject(key)
-        if (choice != null) {
-            setScoped("chatModels", nextKey, choice)
-            setScoped("chatModels", key, null)
+        editPrefs {
+            original.origin?.let { linkThread(it, active.thread) }
+            if (key in browserTabs || prefs.child("browserWorkspaces").has(key)) {
+                val source = webTabs(key)
+                updateWebTabs(nextKey, source)
+                updateWebTabs(key, null)
+            }
+            if (prefs.child(THREAD_BACKGROUNDS).has(key)) {
+                val cover = Backdrop.read(prefs, BackgroundPlace.THREAD, key)
+                applyLook(prefs.withBackdrop(BackgroundPlace.THREAD, nextKey, cover)
+                    .withBackdrop(BackgroundPlace.THREAD, key, Backdrop("chats", 30)))
+            }
+            val choice = prefs.child("chatModels").optJSONObject(key)
+            if (choice != null) {
+                setScoped("chatModels", nextKey, choice)
+                setScoped("chatModels", key, null)
+            }
         }
         chats[nextKey] = active
         upsert(active.thread)
@@ -3660,6 +3885,8 @@ internal class HqModel(app: Application, private val disk: LocalStore,
                 if (fromComposer) updateDraft(key, pending, true)
                 unconfirmed[entry.id] = entry
                 val record = PendingSend.record(unconfirmed.values)
+                if (fromComposer) storeWriter.drop(owner.key + "/draft/" + key)
+                storeWriter.drop(owner.key + "/unconfirmed")
                 withContext(io) {
                     if (fromComposer) disk.saveChatRecord(owner.key + "/draft/" + key, pending.json())
                     disk.write(owner.key + "/unconfirmed", record)
@@ -3735,6 +3962,7 @@ internal class HqModel(app: Application, private val disk: LocalStore,
                     notice = "Delivery unconfirmed. Review the message in Sessions."
                     return@launch
                 }
+                flushStream(key)
                 val posted = chats[key] ?: latest
                 val links = draft.linkMedia()
                 val rendered = comparison?.presentation?.label ?: draft.renderedText()
@@ -3838,6 +4066,50 @@ internal class HqModel(app: Application, private val disk: LocalStore,
         }
     }
 
+    internal fun streamingText(chatKey: String, bubbleKey: String, fallback: String): String {
+        val slot = liveStreams.getOrPut(chatKey) { LiveStreamText() }
+        return if (slot.bubbleKey == bubbleKey) slot.text else fallback
+    }
+
+    private fun scheduleStreamFlush(pending: LiveReplyBuffer) {
+        if (pending.flushJob?.isActive == true) return
+        pending.flushJob = accountScope.launch {
+            delay(STREAM_COALESCE_MS)
+            if (pendingStreams[pending.chatKey] !== pending) return@launch
+            pending.flushJob = null
+            if (!inForeground && !needsBackgroundConnection()) return@launch
+            val visible = pending.projectVisible()
+            if (visible.isBlank()) {
+                flushStream(pending.chatKey, clearSlot = true)
+            } else {
+                liveStreams.getOrPut(pending.chatKey) { LiveStreamText() }.update(pending.key, visible)
+            }
+        }
+    }
+
+    private fun flushStream(key: String, clearSlot: Boolean = false) {
+        val pending = pendingStreams.remove(key) ?: return
+        pending.flushJob?.cancel()
+        pending.flushJob = null
+        val current = chats[key]
+        if (current != null && current.stream?.key == pending.key) {
+            chats[key] = pending.commitInto(current)
+        }
+        if (clearSlot) liveStreams[key]?.clear()
+    }
+
+    private fun dropStream(key: String) {
+        pendingStreams.remove(key)?.flushJob?.cancel()
+        liveStreams[key]?.clear()
+    }
+
+    private fun clearAllStreams() {
+        pendingStreams.values.forEach { it.flushJob?.cancel() }
+        pendingStreams.clear()
+        liveStreams.values.forEach { it.clear() }
+        liveStreams.clear()
+    }
+
     private fun onEvent(profile: String, event: GatewayEvent) {
         if (event.name == "groups.changed" && engine == Engine.HERMES) {
             if (!event.replayed) sockets[profile]?.let { roomInbox.changed(it, event.payload) }
@@ -3851,7 +4123,7 @@ internal class HqModel(app: Application, private val disk: LocalStore,
         }
         if (event.name in TASKS_CHANGED && engine == Engine.HERMES) {
             // An invalidation only: the list is read again before any reminder is set.
-            if (prefs.taskRemindersEnabled()) requestDeadlineRefresh()
+            requestDeadlineRefresh()
             return
         }
         if (event.name == "request.cancel") pageTools.withdraw(account?.key.orEmpty(), profile, event.session, event.payload.text("id"))
@@ -3871,29 +4143,43 @@ internal class HqModel(app: Application, private val disk: LocalStore,
             return
         }
         if (alerts.credit(profile, event)) return
-        val active = chats.values.firstOrNull { it.thread.profile == profile && it.runtime.isNotBlank() &&
+        val initialActive = chats.values.firstOrNull { it.thread.profile == profile && it.runtime.isNotBlank() &&
             (it.runtime == event.session || it.thread.sid == event.session) }
-        if (active == null) {
+        if (initialActive == null) {
             if (event.name in listOf("message.complete", "session.created", "session.changed", "profiles.changed")) refreshRoster()
             return
         }
-        val key = active.thread.key
-        if (sideDesk.event(active, event)) return
+        val key = initialActive.thread.key
+        if (sideDesk.event(initialActive, event)) return
         revisionFrames[key]?.let { events ->
             if (events.size < 512) events += event
-            else if (events.size == 512) events += GatewayEvent("session.replay_gap", active.runtime, obj())
+            else if (events.size == 512) events += GatewayEvent("session.replay_gap", initialActive.runtime, obj())
             return
         }
         if (event.name == "session.replay_gap" || event.payload.text("replay_epoch").let {
-            it.isNotEmpty() && active.replayEpoch.isNotEmpty() && it != active.replayEpoch
+            it.isNotEmpty() && initialActive.replayEpoch.isNotEmpty() && it != initialActive.replayEpoch
         }) {
-            if (active.nextPrompt != null) chats[key] = active.copy(nextPrompt = null)
-            realtimeTurn?.reply?.gap(active)
+            dropStream(key)
+            if (initialActive.nextPrompt != null) chats[key] = initialActive.copy(nextPrompt = null)
+            realtimeTurn?.reply?.gap(initialActive)
             screens.clearChat(key)
             faceSignals.drop(key)
-            if (sending[key] != true) loadChat(active.thread)
+            if (sending[key] != true) loadChat(initialActive.thread)
             return
         }
+        // Coalesce high-frequency streaming deltas in a StringBuilder and flush narrow per-session text at ~25fps
+        // without mutating structural `chats[key]` on every token.
+        if (realtimeTurn == null && (event.name == "message.delta" || event.name == "message.replace")) {
+            val pending = pendingStreams[key]
+            if (pending != null && pending.canCoalesce(initialActive, event)) {
+                if (pending.append(event) && (inForeground || needsBackgroundConnection())) {
+                    scheduleStreamFlush(pending)
+                }
+                return
+            }
+        }
+        flushStream(key)
+        val active = chats[key] ?: initialActive
         var next = active.consume(event, hermes = engine == Engine.HERMES)
         if (next === active) return
         if (next.rows === active.rows && next.generation == active.generation && active.recovered?.covers(event) == true) {
@@ -3981,6 +4267,27 @@ internal class HqModel(app: Application, private val disk: LocalStore,
             }
         }
         chats[key] = next
+        val nextStream = next.stream
+        val tail = next.rows.lastOrNull()
+        if (realtimeTurn == null && (event.name == "message.delta" || event.name == "message.replace") &&
+            next.running && nextStream != null && !nextStream.sealed && next.providerWait == null &&
+            tail != null && tail.role == "assistant" && tail.partial && tail.key == nextStream.key) {
+            liveStreams.getOrPut(key) { LiveStreamText() }.update(nextStream.key, tail.text)
+            pendingStreams[key] = LiveReplyBuffer(
+                chatKey = key,
+                key = nextStream.key,
+                run = nextStream.run,
+                segment = nextStream.segment,
+                start = nextStream.start,
+                initialSource = nextStream.source,
+                incomplete = nextStream.incomplete,
+                sequence = next.sequence,
+                replayEpoch = next.replayEpoch,
+                lastVisible = tail.text,
+            )
+        } else if (!next.running || nextStream == null || nextStream.sealed) {
+            dropStream(key)
+        }
         if (engine == Engine.HERMES && event.name == "message.complete" && !next.running &&
             selected?.key == key && active.voiceRecordNotice(event.payload)) startReturnRead()
         reading?.let(audibleReplies::tryEmit)
@@ -4007,19 +4314,30 @@ internal class HqModel(app: Application, private val disk: LocalStore,
 
     private var rosterJob: Job? = null
     private fun refreshRoster() {
-        rosterJob?.cancel()
+        rosterDirty = true
+        if (!inForeground) return
+        if (rosterJob?.isActive == true) return
         rosterJob = accountScope.launch {
-            delay(450)
             try {
-                val primary = gateway(defaultProfile())
-                applyRoster(primary, primary.bots())
-                val (list, partial) = if (primary is ClawGateway) primary.syncSessions(threads) else primary.sessions() to emptyList()
-                threads = mergeThreads(list)
-                if (primary is HermesGateway) reconcileOfflineFlags(primary, list)
-                if (partial.isNotEmpty()) notice = "Couldn’t refresh chats for ${partial.joinToString(", ")}. Showing saved chats."
-                sync?.schedule()
-                saveRoster()
-            } catch (e: Exception) { warn(e) }
+                delay(450)
+                while (rosterDirty && inForeground) {
+                    rosterDirty = false
+                    try {
+                        val primary = gateway(defaultProfile())
+                        applyRoster(primary, primary.bots())
+                        val (list, partial) = if (primary is ClawGateway) primary.syncSessions(threads) else primary.sessions() to emptyList()
+                        threads = mergeThreads(list)
+                        if (primary is HermesGateway) reconcileOfflineFlags(primary, list)
+                        if (partial.isNotEmpty()) notice = "Couldn’t refresh chats for ${partial.joinToString(", ")}. Showing saved chats."
+                        sync?.schedule()
+                        saveRoster()
+                    } catch (e: CancellationException) { throw e }
+                    catch (e: Exception) { warn(e) }
+                    if (rosterDirty && inForeground) delay(450)
+                }
+            } finally {
+                if (rosterJob === kotlin.coroutines.coroutineContext[Job]) rosterJob = null
+            }
         }
     }
 
@@ -4038,6 +4356,10 @@ internal class HqModel(app: Application, private val disk: LocalStore,
         cardMemory.clear()
         discardPicker()
         flushDrafts()
+        clearAllStreams()
+        planHub.reset()
+        avatarCache.clear()
+        backgroundPauseJob?.cancel()
         accountScope.cancel()
         http?.retire()
         clearPairing()

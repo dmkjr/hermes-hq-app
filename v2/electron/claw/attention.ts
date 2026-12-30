@@ -3,7 +3,7 @@ import { record } from '../../src/shared/identity'
 import { at, dated, label, parts, rows, text, type Data } from './fields'
 import { row, type Page } from './page'
 import { approvalFamilies, decisionInfo, decisionRows, prefix } from './decision'
-import { jobList, jobTitle, scheduleWords } from './cron'
+import { cronContext, jobList, jobTitle, scheduleWords } from './cron'
 
 const waiting = (d: Data) =>
   (!d.status || d.status === 'pending') &&
@@ -12,9 +12,26 @@ const count = (n: number, one: string, many: string) => (n === 1 ? one : n + ' '
 
 const many = (n: number) => (n > 1 ? { count: n } : {})
 
-// Match HermesKit's OpenClawAttention. A read that is not allowed or fails adds
-// nothing. Requests someone is waiting on come first, then access, then faults.
-export async function needs(p: Page): Promise<Need[]> {
+type NeedsState = {
+  key: string
+  version: number
+  inFlight?: Promise<Need[]>
+  cached?: { items: Need[]; expires: number }
+  off?: () => void
+}
+const needsCache = new WeakMap<object, NeedsState>()
+const invalidatesNeeds = (name: string) =>
+  name === 'connection.closed' ||
+  name === 'connection.gap' ||
+  name === 'config.changed' ||
+  name.startsWith('question.') ||
+  name.startsWith('device.pair.') ||
+  name.startsWith('node.pair.') ||
+  name.startsWith('channel') ||
+  name.startsWith('backup.') ||
+  name.includes('.approval.')
+
+async function fetchNeeds(p: Page): Promise<Need[]> {
   const read = (method: string, grant?: Parameters<Page['can']>[1]) =>
     p.optional(method, {}, grant).catch(() => undefined)
   const [families, asked, devices, nodes, channels, backups] = await Promise.all([
@@ -94,6 +111,60 @@ export async function needs(p: Page): Promise<Need[]> {
     })
   return found
 }
+
+// Match HermesKit's OpenClawAttention. A read that is not allowed or fails adds
+// nothing. Requests someone is waiting on come first, then access, then faults.
+export async function needs(p: Page): Promise<Need[]> {
+  const scope = p.wire.scope ?? p.scope ?? p.wire
+  const key = p.wire.epoch + ':' + (p.writable() ? 'w' : 'r')
+  let state = needsCache.get(scope)
+  if (!state) {
+    state = { key, version: 0 }
+    needsCache.set(scope, state)
+  } else if (state.key !== key) {
+    state.off?.()
+    state.off = undefined
+    state.key = key
+    state.version++
+    state.inFlight = undefined
+    state.cached = undefined
+  }
+  if (p.wire.listen && !state.off) {
+    const owned = state
+    owned.off = p.wire.listen((name) => {
+      if (invalidatesNeeds(name)) {
+        owned.version++
+        owned.inFlight = undefined
+        owned.cached = undefined
+        if (name === 'connection.closed') {
+          owned.off?.()
+          owned.off = undefined
+        }
+      }
+    })
+  }
+  const ttlMs = p.wire.scope ? 2500 : 0
+  if (ttlMs > 0 && state.cached && state.cached.expires > Date.now()) {
+    return state.cached.items.map((item) => ({ ...item }))
+  }
+  if (state.inFlight) return state.inFlight.then((items) => items.map((item) => ({ ...item })))
+  const version = state.version
+  const owned = state
+  const pending = fetchNeeds(p)
+    .then((items) => {
+      if (owned.inFlight === pending) owned.inFlight = undefined
+      if (owned.key === key && owned.version === version && ttlMs > 0) {
+        owned.cached = { items, expires: Date.now() + ttlMs }
+      }
+      return items
+    })
+    .catch((err) => {
+      if (owned.inFlight === pending) owned.inFlight = undefined
+      throw err
+    })
+  owned.inFlight = pending
+  return pending.then((items) => items.map((item) => ({ ...item })))
+}
 export const needRow = (need: Need): ClawRow => ({
   ...row(need.title, need.detail),
   open: need.open,
@@ -101,7 +172,7 @@ export const needRow = (need: Need): ClawRow => ({
 })
 export async function nextJobs(p: Page): Promise<ClawRow[]> {
   if (!p.can('cron.list')) return []
-  const list = await jobList(p.call.bind(p))
+  const list = await jobList(p.call.bind(p), undefined, cronContext(p))
   return list
     .map((job) => ({ job, next: Number(record(job.state).nextRunAtMs) || 0 }))
     .filter(({ job, next }) => job.enabled !== false && next > Date.now())

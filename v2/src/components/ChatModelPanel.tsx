@@ -4,6 +4,8 @@ import { useUsage, useUsageProfile } from './useUsage'
 import { ApprovalReview } from './ApprovalReview'
 import { ChatApprovals } from './ChatApprovals'
 import { Fragment, useEffect, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
+import { offVisibilityChange, onVisibilityChange, windowHidden } from '../windowVisibility'
 import { Copy, RefreshCw } from 'lucide-react'
 import type { Bot, Thread } from '../shared/types'
 import { sessionFacts } from '../shared/sessionFacts'
@@ -61,18 +63,39 @@ export function ChatModelPanel({
       : undefined
   // Before the first message, turning it on starts the chat it is for.
   const draft = !sid && host?.engine !== 'openclaw'
-  const { language, timezone } = useHQ((s) => s.prefs)
+  const { language, timezone } = useHQ(
+    useShallow((s) => ({ language: s.prefs.language, timezone: s.prefs.timezone })),
+  )
   const [time, tick] = useState(Date.now)
   const warm = warmUntil(thread.usage?.cache_warm_until, stats.value?.prompt_cache_warm_until)
   useEffect(() => {
     if (warm === undefined) return
-    tick(Date.now())
-    // Follow the clock to the minute it goes cold, then stop.
-    const timer = setInterval(() => {
-      tick(Date.now())
-      if (Date.now() >= warm * 1000) clearInterval(timer)
-    }, 5000)
-    return () => clearInterval(timer)
+    let timer: ReturnType<typeof setInterval> | undefined
+    const sync = () => {
+      if (timer !== undefined) {
+        clearInterval(timer)
+        timer = undefined
+      }
+      if (windowHidden()) return
+      const now = Date.now()
+      tick(now)
+      if (now >= warm * 1000) return
+      // Follow the clock to the minute it goes cold, then stop.
+      timer = setInterval(() => {
+        const cur = Date.now()
+        tick(cur)
+        if (cur >= warm * 1000 && timer !== undefined) {
+          clearInterval(timer)
+          timer = undefined
+        }
+      }, 5000)
+    }
+    onVisibilityChange(sync)
+    sync()
+    return () => {
+      offVisibilityChange(sync)
+      if (timer !== undefined) clearInterval(timer)
+    }
   }, [warm])
   const facts = sessionFacts(thread, stats.value, host?.gatewayName || host?.machine, time, (ms) =>
     formatClock(ms, language || '', timezone || ''),

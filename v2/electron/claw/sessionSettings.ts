@@ -3,7 +3,15 @@ import { at, checklist, parts, pick, rows, selected, text, type Data } from './f
 import { catalog, modelPair } from './models'
 import { row, type Page } from './page'
 import { agentOf, keyOf, sessionTitle } from './sessions'
-import { archived, busy, catalog as sessionCatalog, current, identityOf, revision } from './sessionCatalog'
+import {
+  archived,
+  busy,
+  catalog as sessionCatalog,
+  current,
+  identityOf,
+  invalidateSessionIndex,
+  revision,
+} from './sessionCatalog'
 
 const fallbackThinkingLevels = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh'] as const
 const knownThinkingLevels = new Set([
@@ -119,6 +127,7 @@ export async function sessionSettings(p: Page, s: Data) {
               )
               if (keyOf(result) && keyOf(result) !== key)
                 throw Error('The gateway returned another conversation.')
+              invalidateSessionIndex(p, key)
               p.wire.changedSession?.(key, 'metadata')
               return title + ' updated.'
             },
@@ -182,11 +191,26 @@ export function bulkAction(
         35000,
       )
       const outcomes = rows(result.outcomes)
+      const outcomesByKey = new Map<string, Data[]>()
+      for (const item of outcomes) {
+        const k = text(item.key)
+        if (!k) continue
+        const bucket = outcomesByKey.get(k) ?? []
+        bucket.push(item)
+        outcomesByKey.set(k, bucket)
+      }
+      const changedKeys: string[] = []
       const failures: string[] = []
       for (const d of targets) {
-        const entries = outcomes.filter((item) => item.key === keyOf(d))
-        if (entries.length === 1 && entries[0].ok === true) p.wire.changedSession?.(keyOf(d), 'metadata')
+        const k = keyOf(d)
+        const entries = outcomesByKey.get(k) ?? []
+        if (entries.length === 1 && entries[0].ok === true) changedKeys.push(k)
         else failures.push(parts(sessionTitle(d), at(entries[0], 'error', 'message')))
+      }
+      if (changedKeys.length) {
+        invalidateSessionIndex(p)
+        if (p.wire.changedSessions) p.wire.changedSessions(changedKeys, 'metadata')
+        else for (const k of changedKeys) p.wire.changedSession?.(k, 'metadata')
       }
       return parts(
         targets.length - failures.length + ' of ' + targets.length + ' confirmed',

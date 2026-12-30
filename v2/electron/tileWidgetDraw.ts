@@ -1,13 +1,17 @@
-import { BrowserWindow, nativeImage, session } from 'electron'
-import { randomUUID } from 'node:crypto'
+import { BrowserWindow, nativeImage } from 'electron'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { allowedTileRequest } from './tileWindow'
+import { allowedTileRequest, blockSessionDownloads, PartitionPool } from './tileWindow'
 import type { DrawTile } from './tileWidgets'
 import { pageSide, pageStyle, themedPage } from '../src/shared/pageTheme'
 import type { ReportPage } from '../src/shared/tileWindow'
 
-const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
+const tileWidgetPool = new PartitionPool('hq-tile-widget-')
+const wait = (ms: number) =>
+  new Promise<void>((resolve) => {
+    const t = setTimeout(resolve, ms)
+    t.unref?.()
+  })
 // Runs in HQ's own card page, which holds no page of a Bot's.
 const settled = `(async () => {
   await document.fonts.ready
@@ -60,10 +64,10 @@ export function tileDrawer() {
   async function create(kind: Kind) {
     const rendererDir = resolve(__dirname, '../renderer'),
       entry = join(rendererDir, 'tiles.html')
-    const sealed = session.fromPartition('hq-tile-widget-' + randomUUID(), { cache: false })
+    const { session: sealed, release } = await tileWidgetPool.acquire()
     sealed.setPermissionCheckHandler(() => false)
     sealed.setPermissionRequestHandler((_web, _permission, reply) => reply(false))
-    sealed.on('will-download', (event) => event.preventDefault())
+    blockSessionDownloads(sealed)
     sealed.webRequest.onBeforeRequest((details, done) =>
       done({
         cancel:
@@ -99,7 +103,10 @@ export function tileDrawer() {
       if (event.url !== address) event.preventDefault()
     })
     web.on('render-process-gone', close)
-    window.once('closed', () => sealed.webRequest.onBeforeRequest(null))
+    window.once('closed', () => {
+      sealed.webRequest.onBeforeRequest(null)
+      release()
+    })
     try {
       await (kind === 'card' ? window.loadFile(entry) : window.loadURL(address))
       web.debugger.attach('1.3')
@@ -173,17 +180,20 @@ export function tileDrawer() {
       })) as { data: string }
       return card ? onColor(data, card) : Buffer.from(data, 'base64')
     }
+    let timeout: NodeJS.Timeout | undefined
     try {
       return await Promise.race([
         work(item.run && item.html ? 'run' : item.data ? 'card' : 'page'),
-        wait(15_000).then((): undefined => {
-          throw Error('The tile took too long to draw.')
+        new Promise<undefined>((_, reject) => {
+          timeout = setTimeout(() => reject(Error('The tile took too long to draw.')), 15_000)
+          timeout.unref?.()
         }),
       ])
     } catch {
       close() // The widget keeps its last picture, and the next pass starts with a new page.
       return
     } finally {
+      clearTimeout(timeout)
       idle = setTimeout(close, 20_000)
       idle.unref()
     }

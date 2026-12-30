@@ -156,10 +156,21 @@ async function policy(p: Page, nodeId = '') {
     ),
   ])
 }
+const settle = <T,>(fn: () => Promise<T>) =>
+  fn().then(
+    (value) => ({ ok: true as const, value }),
+    (error: unknown) => ({ ok: false as const, error }),
+  )
 export async function approvals(p: Page) {
-  await p.part('Approval rules', () => policy(p))
-  const base = await optionalConfig(p)
-  const nodes = rows((await p.optional('node.list'))?.nodes)
+  const [, baseRes, nodesRes] = await Promise.all([
+    p.part('Approval rules', () => policy(p)),
+    settle(() => optionalConfig(p)),
+    settle(() => p.optional('node.list')),
+  ])
+  if (!baseRes.ok) throw baseRes.error
+  if (!nodesRes.ok) throw nodesRes.error
+  const base = baseRes.value
+  const nodes = rows(nodesRes.value?.nodes)
   const options = nodes
     .filter((n) => text(n.nodeId))
     .map((n): [string, string] => [text(n.nodeId), label(n, 'displayName', 'nodeId')])
@@ -231,18 +242,26 @@ const waitingTitle: Record<string, string> = {
 async function approvalQueue(p: Page, onlyKind?: string) {
   const grant = 'approvals'
   let empty = 0
-  let families = 0
-  for (const kind of approvalFamilies) {
-    const method = prefix(kind) + '.approval.list'
-    if ((onlyKind && onlyKind !== kind) || !p.can(method, grant)) continue
-    families++
+  const active = approvalFamilies
+    .map((kind) => ({ kind, method: prefix(kind) + '.approval.list' }))
+    .filter(({ kind, method }) => (!onlyKind || onlyKind === kind) && p.can(method, grant))
+  for (const { kind } of active) {
     p.watch(...['requested', 'resolved', 'removed'].map((s) => prefix(kind) + '.approval.' + s))
-    await p.part('Pending ' + kind, async () => {
-      const read = async () => {
+  }
+  const results = await Promise.all(
+    active.map(({ method }) =>
+      settle(async () => {
         const r = await p.call(method, {}, grant)
         return decisionRows(r) ?? []
-      }
-      const items = await read()
+      }),
+    ),
+  )
+  for (let i = 0; i < active.length; i++) {
+    const { kind } = active[i]
+    const res = results[i]
+    await p.part('Pending ' + kind, async () => {
+      if (!res.ok) throw res.error
+      const items = res.value
       if (!items.length) {
         empty++
         return
@@ -250,32 +269,35 @@ async function approvalQueue(p: Page, onlyKind?: string) {
       p.group(
         waitingTitle[kind],
         items.map((current) => {
-              const info = decisionInfo(current, kind)
-              // The first line of the request is already the title.
-              const said = info.detail.split('\n').filter((line) => line !== info.title)
-              const desc = said.join('\n')
-              const agent = /^agent:([^:]+):/.exec(info.sid)?.[1]
-              const status = info.invalid || info.expired ? 'Unavailable or expired.' : 'Respond in OpenClaw.'
-              return {
-                ...body(info.title, desc),
-                ...(agent && { bot: agent }),
-                detail: parts(agent && '@' + agent, dated('Expires', info.expiresAt), status),
-                tone: 'wait' as const,
-                controlUi: !info.invalid && !info.expired,
-              }
-            }),
+          const info = decisionInfo(current, kind)
+          // The first line of the request is already the title.
+          const said = info.detail.split('\n').filter((line) => line !== info.title)
+          const desc = said.join('\n')
+          const agent = /^agent:([^:]+):/.exec(info.sid)?.[1]
+          const status = info.invalid || info.expired ? 'Unavailable or expired.' : 'Respond in OpenClaw.'
+          return {
+            ...body(info.title, desc),
+            ...(agent && { bot: agent }),
+            detail: parts(agent && '@' + agent, dated('Expires', info.expiresAt), status),
+            tone: 'wait' as const,
+            controlUi: !info.invalid && !info.expired,
+          }
+        }),
       )
     })
   }
   // A family that could not be read shows its own problem instead.
-  if (families && empty === families) p.group('Waiting for you', [row('Nothing awaiting approval')])
+  if (active.length && empty === active.length) p.group('Waiting for you', [row('Nothing awaiting approval')])
 }
 export const custodianApprovals = (p: Page) => approvalQueue(p, 'system-agent')
 export async function decisions(p: Page) {
   const grant = 'approvals'
+  const grantsPromise = settle(() => p.optional('exec.approval.grants.list', { limit: 100 }, grant))
   await approvalQueue(p)
+  const grantsRes = await grantsPromise
   await p.part('Standing grants', async () => {
-    const grants = await p.optional('exec.approval.grants.list', { limit: 100 }, grant)
+    if (!grantsRes.ok) throw grantsRes.error
+    const grants = grantsRes.value
     if (!grants) return
     p.group(
       'Allowed without asking',

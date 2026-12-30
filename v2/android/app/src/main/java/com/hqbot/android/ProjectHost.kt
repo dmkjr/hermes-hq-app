@@ -34,7 +34,7 @@ private fun HqModel.projectDirectorySource(origin: MobileGateway, target: Mobile
         }
     }, resolve = { name ->
         withContext(Dispatchers.Main.immediate) { projectSource(profileGateway(origin, name)) }
-    })
+    }).apply { cacheScope = only }
 }
 
 internal val ProjectSummary.destination get() = "projects-for/$profile/$id"
@@ -58,27 +58,34 @@ internal fun projectMatches(
 }
 
 @Composable internal fun findProjects(m: HqModel, query: String): List<ProjectSummary> {
-    val anchor = m.api?.takeIf { m.engine != Engine.OPENCLAW && m.online && query.length >= 2 }
-    var rows by remember(anchor) { mutableStateOf<Map<String, List<ProjectSummary>>>(emptyMap()) }
-    LaunchedEffect(anchor) {
-        if (anchor != null) {
+    val owner = m.api?.takeIf { m.engine != Engine.OPENCLAW && m.online }
+    var rows by remember(owner) { mutableStateOf<Map<String, List<ProjectSummary>>>(emptyMap()) }
+    val active = owner != null && query.length >= 2
+    LaunchedEffect(owner, active) {
+        if (owner != null && active && rows.isEmpty()) {
+            val cached = ProjectDirectoryCache.peek(ProjectDirectoryCache.Key(owner.accountId, owner.profile, ""))
+            if (cached != null) {
+                val prefs = cached.entry.prefs ?: ProjectPreferences()
+                rows = cached.entry.directory.projects.map { it.summary(prefs[it.key]) }.groupBy { it.profile }
+                if (cached.fresh) return@LaunchedEffect
+            }
             delay(250)
             try {
-                val source = m.projectDirectorySource(anchor, anchor, "")
+                val source = m.projectDirectorySource(owner, owner, "")
                 val found = withContext(Dispatchers.IO) {
                     val catalog = source.directory(includeRecents = false)
                     val prefs = optionalRead { source.preferences() } ?: ProjectPreferences()
                     if (source is SessionProjects) source.summaries(prefs)
                     else catalog.projects.map { it.summary(prefs[it.key]) }.groupBy { it.profile }
                 }
-                if (m.api === anchor && m.currentGateway(anchor)) rows = found
+                if (m.api === owner && m.currentGateway(owner)) rows = found
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { /* Local chat and destination search stays available. */ }
         }
     }
-    if (anchor == null) return emptyList()
+    if (!active) return emptyList()
     val profiles = m.origin?.let { setOf(it.profile) } ?: m.bots.mapTo(linkedSetOf()) { it.key }
-    return projectMatches(query, profiles, anchor.profile, m.projectIndex.toMap() + rows)
+    return projectMatches(query, profiles, owner!!.profile, m.projectIndex.toMap() + rows)
 }
 
 /** Sessions and Projects share the exact same locally visible conversation set.
@@ -115,6 +122,9 @@ internal fun ProjectSummary.matchesSelection(project: Project) =
     m: HqModel, origin: MobileGateway, project: String = "", profile: String = "",
     directoryHeader: (@Composable (@Composable () -> Unit) -> Unit)? = null,
 ) {
+    LaunchedEffect(origin.accountId) {
+        ProjectDirectoryCache.clearExcept(origin.accountId)
+    }
     // Back from another Bot's conversation must restore the selected folder in its original namespace.
     val filtered = LocalSessionDirectory.current?.profile ?: profile
     val owner = rememberSaveable(origin.accountId, project, filtered) { filtered.ifBlank { origin.profile } }

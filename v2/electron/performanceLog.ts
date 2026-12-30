@@ -3,13 +3,11 @@ import {
   appendFileSync,
   existsSync,
   mkdirSync,
-  readFileSync,
   readdirSync,
-  renameSync,
   rmSync,
   statSync,
-  writeFileSync,
 } from 'node:fs'
+import { appendFile, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { GatewayHttpError } from './gatewayHttp'
 
@@ -39,6 +37,9 @@ type Gateway = {
   lost: boolean
   /** Asked for while another send was under way. */
   again?: boolean
+  flushScheduled: boolean
+  io: Promise<void>
+  gen: number
 }
 
 /** One event the add-on accepts: text in parts of 120 characters, at most 16 fields. */
@@ -63,6 +64,14 @@ export function performanceEvent(
   return Buffer.byteLength(line) <= 2000 ? line : undefined
 }
 
+async function fileSize(path: string): Promise<number | undefined> {
+  try {
+    return (await stat(path)).size
+  } catch {
+    return undefined
+  }
+}
+
 /**
  * Timings and connection events for the owner's own Hermes, in the format of HQ for iPhone. Each gateway has its
  * own outbox, so nothing recorded while using one ever reaches another. Never message text, names or addresses.
@@ -72,6 +81,7 @@ export class PerformanceLog {
   private excluded = new Set<string>()
   private timer?: NodeJS.Timeout
   private device?: string
+  private devicePending?: Promise<string>
   constructor(
     private dir: string,
     private app: string,
@@ -103,30 +113,40 @@ export class PerformanceLog {
         notBefore: 0,
         lastKick: this.now(),
         lost: false,
+        flushScheduled: false,
+        io: Promise.resolve(),
+        gen: 0,
       }
       this.gateways.set(gateway, state)
     }
     return state
   }
   /** A random name for this Mac. Its real one stays here. */
-  private deviceName() {
+  private async deviceNameAsync(): Promise<string> {
     if (this.device) return this.device
-    const path = join(this.dir, 'performance-device')
-    let id = ''
-    try {
-      id = readFileSync(path, 'utf8').trim()
-    } catch {
-      /* The first send. */
-    }
-    if (!/^[0-9a-f]{8}$/.test(id)) {
-      id = randomBytes(4).toString('hex')
+    if (this.devicePending) return this.devicePending
+    this.devicePending = (async () => {
+      const path = join(this.dir, 'performance-device')
+      let id = ''
       try {
-        writeFileSync(path, id, { mode: 0o600 })
+        id = (await readFile(path, 'utf8')).trim()
       } catch {
-        /* A new name next launch. */
+        /* The first send. */
       }
-    }
-    return (this.device = 'HQN_' + ('Mac_' + process.arch).replace(/\W/g, '_').slice(0, 24) + '-' + id)
+      if (!/^[0-9a-f]{8}$/.test(id)) {
+        id = randomBytes(4).toString('hex')
+        try {
+          await mkdir(this.dir, { recursive: true, mode: 0o700 })
+          await writeFile(path, id, { mode: 0o600 })
+        } catch {
+          /* A new name next launch. */
+        }
+      }
+      return (this.device = 'HQN_' + ('Mac_' + process.arch).replace(/\W/g, '_').slice(0, 24) + '-' + id)
+    })().finally(() => {
+      this.devicePending = undefined
+    })
+    return this.devicePending
   }
 
   /** How this gateway takes its log, or undefined while it is offline. Its own lists have the new connection first. */
@@ -147,8 +167,14 @@ export class PerformanceLog {
     if (!line) return
     const state = this.state(gateway)
     state.buffer += line + '\n'
-    if (state.buffer.length >= flushBytes) this.flush(gateway)
-    else this.timer ??= setTimeout(() => this.flushAll(), 10_000).unref()
+    if (state.buffer.length >= flushBytes) this.scheduleFlush(gateway, state)
+    else
+      this.timer ??= setTimeout(() => {
+        this.timer = undefined
+        for (const [gw, st] of this.gateways) {
+          if (st.buffer) void this.flushAsync(gw, st)
+        }
+      }, 10_000).unref()
     if (this.now() - state.lastKick > every) void this.kick(gateway, 'periodic')
   }
   note(gateway: string, category: string, message: string) {
@@ -170,7 +196,37 @@ export class PerformanceLog {
     void this.kick(gateway, 'mark')
   }
 
-  private flush(gateway: string) {
+  private scheduleFlush(gateway: string, state: Gateway) {
+    if (state.flushScheduled) return
+    state.flushScheduled = true
+    queueMicrotask(() => {
+      state.flushScheduled = false
+      void this.flushAsync(gateway, state)
+    })
+  }
+
+  private flushAsync(gateway: string, state: Gateway): Promise<void> {
+    const text = state.buffer
+    state.buffer = ''
+    if (!text) return state.io
+    const gen = state.gen
+    const path = this.file('outbox', gateway)
+    const cap = state.send ? maxOutbox : maxWaiting
+    state.io = state.io.then(async () => {
+      if (!this.enabled || this.gateways.get(gateway) !== state || state.gen !== gen) return
+      try {
+        await mkdir(this.dir, { recursive: true, mode: 0o700 })
+        const size = await fileSize(path)
+        if (size !== undefined && size >= cap) state.lost = true
+        else await appendFile(path, text, { mode: 0o600 })
+      } catch {
+        state.lost = true // A full disk must never interrupt a chat.
+      }
+    })
+    return state.io
+  }
+
+  private flushSync(gateway: string) {
     const state = this.state(gateway)
     const text = state.buffer
     state.buffer = ''
@@ -184,10 +240,11 @@ export class PerformanceLog {
       state.lost = true // A full disk must never interrupt a chat.
     }
   }
+  /** Synchronous quit-path flush for buffered lines across all gateways. */
   flushAll() {
     clearTimeout(this.timer)
     this.timer = undefined
-    for (const gateway of this.gateways.keys()) this.flush(gateway)
+    for (const gateway of this.gateways.keys()) this.flushSync(gateway)
   }
 
   /** Sends what is waiting for one gateway, unless a send is under way or a failed one is being left alone. */
@@ -199,70 +256,100 @@ export class PerformanceLog {
     if (!this.enabled || !send || state.flying || state.ready?.() === false || this.now() < state.notBefore)
       return
     if (this.now() < state.quietUntil && reason !== 'mark') return
-    this.flush(gateway)
-    const outbox = this.file('outbox', gateway)
-    const batch = this.file('sending', gateway)
-    let lines: string[]
-    try {
-      if (!existsSync(batch)) {
-        if (!existsSync(outbox)) return
-        renameSync(outbox, batch)
-      }
-      lines = readFileSync(batch, 'utf8').split('\n').filter(Boolean)
-    } catch {
-      return
-    }
     state.flying = true
-    const lost = state.lost
-    state.lost = false
-    let start = 0
-    let status = 0
     try {
-      while (start < lines.length) {
-        let end = start
-        let bytes = 0
-        while (
-          end < lines.length &&
-          end - start < batchLines &&
-          (end === start || bytes + Buffer.byteLength(lines[end]) <= batchBytes)
-        )
-          bytes += Buffer.byteLength(lines[end++])
-        await send({
-          device: this.deviceName(),
-          lines: lines.slice(start, end),
-          app: this.app,
-          reason,
-          lost: lost && start === 0,
-        })
-        start = end
+      const gen = state.gen
+      const outbox = this.file('outbox', gateway)
+      const batch = this.file('sending', gateway)
+      let lines: string[]
+      try {
+        await state.io
+        if (!this.enabled || this.gateways.get(gateway) !== state || state.gen !== gen) return
+        const batchExists = (await fileSize(batch)) !== undefined
+        if (batchExists) {
+          if (state.buffer) void this.flushAsync(gateway, state)
+          lines = (await readFile(batch, 'utf8')).split('\n').filter(Boolean)
+        } else {
+          const buffered = state.buffer
+          state.buffer = ''
+          const outboxSize = await fileSize(outbox)
+          if (outboxSize !== undefined) {
+            if (buffered) {
+              if (outboxSize >= maxOutbox) state.lost = true
+              else await appendFile(outbox, buffered, { mode: 0o600 })
+            }
+            await rename(outbox, batch)
+            lines = (await readFile(batch, 'utf8')).split('\n').filter(Boolean)
+          } else if (buffered) {
+            await mkdir(this.dir, { recursive: true, mode: 0o700 })
+            await writeFile(batch, buffered, { mode: 0o600 })
+            lines = buffered.split('\n').filter(Boolean)
+          } else {
+            return
+          }
+        }
+      } catch {
+        return
       }
-    } catch (error) {
-      status = error instanceof GatewayHttpError ? error.status || -1 : -1
+      const lost = state.lost
+      state.lost = false
+      let start = 0
+      let status = 0
+      try {
+        const device = await this.deviceNameAsync()
+        while (start < lines.length) {
+          let end = start
+          let bytes = 0
+          while (
+            end < lines.length &&
+            end - start < batchLines &&
+            (end === start || bytes + Buffer.byteLength(lines[end]) <= batchBytes)
+          )
+            bytes += Buffer.byteLength(lines[end++])
+          await send({
+            device,
+            lines: lines.slice(start, end),
+            app: this.app,
+            reason,
+            lost: lost && start === 0,
+          })
+          start = end
+        }
+      } catch (error) {
+        status = error instanceof GatewayHttpError ? error.status || -1 : -1
+      }
+      await this.finishAsync(gateway, state, gen, batch, status, start ? lines.slice(start) : undefined)
     } finally {
       state.flying = false
     }
-    this.finish(gateway, state, batch, status, start ? lines.slice(start) : undefined)
     if (!state.again) return
     state.again = false
     if (this.gateways.get(gateway) === state) await this.kick(gateway, 'again')
   }
-  private finish(gateway: string, state: Gateway, batch: string, status: number, rest?: string[]) {
-    const drop = () => rmSync(batch, { force: true })
+  private async finishAsync(
+    gateway: string,
+    state: Gateway,
+    gen: number,
+    batch: string,
+    status: number,
+    rest?: string[],
+  ) {
+    const drop = () => rm(batch, { force: true }).catch(() => {})
     // Turned off, or the gateway was removed, while it was on its way.
-    if (!this.enabled || this.gateways.get(gateway) !== state) return drop()
+    if (!this.enabled || this.gateways.get(gateway) !== state || state.gen !== gen) return await drop()
     if (!status) {
       state.failures = state.batchFailures = state.notBefore = 0
-      return drop()
+      return await drop()
     }
     if (refused.includes(status)) {
       // Refused for good. Sending it again would hold every later line back.
       state.failures = state.batchFailures = 0
       state.lost = true
-      return drop()
+      return await drop()
     }
     if (rest)
       try {
-        writeFileSync(batch, rest.map((line) => line + '\n').join(''), { mode: 0o600 })
+        await writeFile(batch, rest.map((line) => line + '\n').join(''), { mode: 0o600 })
       } catch {
         /* It goes again whole. */
       }
@@ -274,7 +361,7 @@ export class PerformanceLog {
     if (state.batchFailures < 8) return
     state.batchFailures = 0
     state.lost = true
-    drop()
+    await drop()
   }
 
   /** Off deletes everything that was waiting. */
@@ -284,6 +371,7 @@ export class PerformanceLog {
     clearTimeout(this.timer)
     this.timer = undefined
     for (const state of this.gateways.values()) {
+      state.gen++
       state.buffer = ''
       state.lost = false
     }
@@ -297,6 +385,8 @@ export class PerformanceLog {
   }
   /** A removed gateway's log is never sent anywhere else. */
   forget(gateway: string) {
+    const state = this.gateways.get(gateway)
+    if (state) state.gen++
     this.gateways.delete(gateway)
     for (const kind of ['outbox', 'sending'] as const) rmSync(this.file(kind, gateway), { force: true })
   }

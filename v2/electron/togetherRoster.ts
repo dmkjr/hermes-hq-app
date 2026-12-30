@@ -3,13 +3,16 @@ import type { GatewayPresence } from '../src/shared/gateways'
 
 const fresh = 60_000
 const slowest = 600_000
+const maxConcurrentReads = 3
 type Held<B> = {
   release: () => void
   at: number
   fails: number
   signedOut?: boolean
   running?: boolean
+  batchEpoch: number
   batch?: { key: string; at: number; value: B }
+  batchFlight?: { key: string; promise: Promise<B> }
 }
 type Source = {
   /** Closed gateways that All Gateways Together lists and that may be asked now. */
@@ -27,6 +30,9 @@ type Source = {
 export class TogetherRoster<B> {
   private held = new Map<string, Held<B>>()
   private seen = new Map<string, string>()
+  private activeReads = 0
+  private readQueue: string[] = []
+  private queued = new Set<string>()
   constructor(
     private source: Source,
     private now = Date.now,
@@ -43,13 +49,34 @@ export class TogetherRoster<B> {
     if (!ask) return
     for (const id of wanted) {
       let held = this.held.get(id)
-      if (!held) this.held.set(id, (held = { release: this.source.retain(id), at: 0, fails: 0 }))
-      if (this.due(id, held)) void this.read(id, held)
+      if (!held) this.held.set(id, (held = { release: this.source.retain(id), at: 0, fails: 0, batchEpoch: 0 }))
+      if (this.due(id, held)) this.enqueueRead(id)
+    }
+    this.pumpReads()
+  }
+
+  private enqueueRead(id: string) {
+    if (this.queued.has(id)) return
+    this.queued.add(id)
+    this.readQueue.push(id)
+  }
+
+  private pumpReads() {
+    while (this.activeReads < maxConcurrentReads && this.readQueue.length) {
+      const id = this.readQueue.shift()!
+      this.queued.delete(id)
+      const held = this.held.get(id)
+      if (!held || !this.due(id, held)) continue
+      this.activeReads++
+      void this.read(id, held).finally(() => {
+        this.activeReads--
+        this.pumpReads()
+      })
     }
   }
 
   private due(id: string, held: Held<B>) {
-    if (held.running) return false
+    if (held.running || this.queued.has(id)) return false
     if (!held.at || (this.source.dropped(id) && this.now() - held.at > 1000)) return true
     // Only a new sign-in helps a gateway that refused the saved one.
     if (held.signedOut) return false
@@ -74,7 +101,11 @@ export class TogetherRoster<B> {
     if (value.state === 'online') {
       held.fails = 0
       held.signedOut = undefined
-    } else held.batch = undefined
+    } else {
+      held.batch = undefined
+      held.batchFlight = undefined
+      held.batchEpoch++
+    }
     const mark = createHash('sha256').update(JSON.stringify(value)).digest('base64')
     if (this.seen.get(id) === mark) return
     this.seen.set(id, mark)
@@ -86,15 +117,29 @@ export class TogetherRoster<B> {
     const held = this.held.get(id)
     const kept = held?.batch
     if (kept?.key === key && this.now() - kept.at < fresh) return kept.value
-    const value = await read()
-    if (held && this.held.get(id) === held) held.batch = { key, at: this.now(), value }
-    return value
+    if (held?.batchFlight?.key === key) return held.batchFlight.promise
+    const epoch = held?.batchEpoch ?? 0
+    const promise = read().then((value) => {
+      if (held && this.held.get(id) === held && held.batchEpoch === epoch) {
+        held.batch = { key, at: this.now(), value }
+      }
+      return value
+    })
+    if (held) {
+      const entry = { key, promise }
+      held.batchFlight = entry
+      return promise.finally(() => {
+        if (held.batchFlight === entry) held.batchFlight = undefined
+      })
+    }
+    return promise
   }
 
   private drop(id: string) {
     const held = this.held.get(id)
     this.held.delete(id)
     this.seen.delete(id)
+    this.queued.delete(id)
     held?.release()
   }
 }

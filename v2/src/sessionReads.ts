@@ -262,6 +262,10 @@ export function fetchShared<T>(
   const fullKey = scope + '\0' + key
   if (options?.force) {
     cache.delete(fullKey)
+    const active = inflight.get(fullKey)
+    if (active && active.epoch >= currentEpoch && active.epoch >= minValidEpoch(scope, profile, domain)) {
+      return active.promise as Promise<T>
+    }
   } else {
     const hit = readCached<T>(scope, key, { maxAgeMs: ttlMs, profile, domain })
     if (hit && !hit.stale) return Promise.resolve(hit.value)
@@ -310,4 +314,44 @@ export function shallowEqualRecords<T extends string | number | boolean>(
 // Collision-free ephemeral map/set key for (profile, id) pairs without JSON.stringify.
 export function pairKey(profile: string, id: string) {
   return profile.length + ':' + profile + id
+}
+
+export const PROJECTS_SWR_PREFIX = 'hq.projects.swr.v1:'
+
+export function clearProjectsSwr(scope?: string) {
+  if (typeof localStorage === 'undefined') return
+  try {
+    if (scope) {
+      localStorage.removeItem(PROJECTS_SWR_PREFIX + scope)
+      return
+    }
+    const toDelete: string[] = []
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i)
+      if (k?.startsWith(PROJECTS_SWR_PREFIX)) toDelete.push(k)
+    }
+    for (const k of toDelete) localStorage.removeItem(k)
+  } catch {
+    /* Best-effort cleanup. */
+  }
+}
+
+export function clearProjectsSwrMatching(predicate: (scope: unknown[]) => boolean) {
+  if (typeof localStorage === 'undefined') return
+  try {
+    const toDelete: string[] = []
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i)
+      if (!k || !k.startsWith(PROJECTS_SWR_PREFIX)) continue
+      try {
+        const parsed = JSON.parse(k.slice(PROJECTS_SWR_PREFIX.length))
+        if (Array.isArray(parsed) && predicate(parsed)) toDelete.push(k)
+      } catch {
+        /* Ignore malformed entry. */
+      }
+    }
+    for (const k of toDelete) localStorage.removeItem(k)
+  } catch {
+    /* Best-effort cleanup. */
+  }
 }

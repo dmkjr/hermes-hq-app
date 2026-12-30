@@ -63,6 +63,7 @@ type Held = {
   again?: boolean
   /** Requests that arrived since the last read, by the frame that carried them. */
   arrived: { sid: string; frame?: string }[]
+  arrivedKeys: Set<string>
   stale?: boolean
   /** Read at least once, with or without success. */
   settled?: boolean
@@ -77,6 +78,8 @@ const fresh = 4000
 const patience = 700
 const idle = 90_000
 const most = 50
+const maxConcurrentOpens = 3
+const maxArrived = 200
 
 /** Refusals that Hermes or this app gives before anything is settled. */
 const refused =
@@ -225,10 +228,25 @@ export class GatewayRequests {
   private answered = new Map<string, number>()
   private timer?: ReturnType<typeof setTimeout>
   private epoch = 0
+  private openActive = 0
+  private openQueue: (() => void)[] = []
   constructor(
     private source: Source,
     private now = Date.now,
   ) {}
+
+  private acquireOpenSlot(): Promise<void> | undefined {
+    if (this.openActive < maxConcurrentOpens) {
+      this.openActive++
+      return undefined
+    }
+    return new Promise<void>((resolve) => this.openQueue.push(resolve))
+  }
+  private releaseOpenSlot() {
+    const next = this.openQueue.shift()
+    if (next) next()
+    else this.openActive--
+  }
 
   uses(id: string) {
     return this.held.has(id)
@@ -306,6 +324,7 @@ export class GatewayRequests {
       Promise.all(reads.map((r) => r?.done)),
       new Promise((done) => {
         slow = setTimeout(done, patience)
+        slow.unref?.()
       }),
     ])
     clearTimeout(slow)
@@ -328,7 +347,17 @@ export class GatewayRequests {
   private hold(g: RequestGateway) {
     const early: { held?: Held } = {}
     const client = this.source.create(g.id, (event) => early.held && this.event(early.held, event))
-    const held: Held = { id: g.id, client, openClaw: g.openClaw, items: [], arrived: [], readAt: 0, ok: false, readOnly: false }
+    const held: Held = {
+      id: g.id,
+      client,
+      openClaw: g.openClaw,
+      items: [],
+      arrived: [],
+      arrivedKeys: new Set(),
+      readAt: 0,
+      ok: false,
+      readOnly: false,
+    }
     early.held = held
     this.held.set(g.id, held)
     return held
@@ -345,8 +374,19 @@ export class GatewayRequests {
       held.items = []
       this.source.changed()
       return
-    } else if (event.kind === 'request') held.arrived.push({ sid: event.sid, frame: event.request.frame })
-    else if (event.kind === 'refresh' && !event.jobs && !event.tasks && !event.rooms) {
+    } else if (event.kind === 'request') {
+      const frame = event.request.frame
+      const key = event.sid + '\u0000' + (frame ?? '')
+      if (!held.arrivedKeys.has(key)) {
+        if (held.arrived.length >= maxArrived) {
+          const dropped = held.arrived.shift()
+          if (dropped) held.arrivedKeys.delete(dropped.sid + '\u0000' + (dropped.frame ?? ''))
+          held.stale = true
+        }
+        held.arrivedKeys.add(key)
+        held.arrived.push({ sid: event.sid, frame })
+      }
+    } else if (event.kind === 'refresh' && !event.jobs && !event.tasks && !event.rooms) {
       spacing = 5000
       held.stale = true
     } else if (
@@ -356,13 +396,16 @@ export class GatewayRequests {
     )
       held.stale = true
     else return
-    held.timer ??= setTimeout(
-      () => {
-        held.timer = undefined
-        void this.catchUp(held)
-      },
-      Math.max(settling, held.readAt + spacing - this.now()),
-    )
+    if (!held.timer) {
+      held.timer = setTimeout(
+        () => {
+          held.timer = undefined
+          void this.catchUp(held)
+        },
+        Math.max(settling, held.readAt + spacing - this.now()),
+      )
+      held.timer.unref?.()
+    }
   }
   private async catchUp(held: Held) {
     await held.reading
@@ -372,6 +415,7 @@ export class GatewayRequests {
       (n) => !held.items.some((i) => i.sid === n.sid && i.prompt && i.prompt.frame === n.frame),
     )
     held.arrived = []
+    held.arrivedKeys.clear()
     held.stale = false
     if (this.held.get(held.id) !== held || (!stale && !news)) return
     const before = this.stamp(held)
@@ -437,10 +481,15 @@ export class GatewayRequests {
 
   private async chat(held: Held, profile: string, bot: string, sid: string, listed: boolean): Promise<Item[]> {
     let chat: Chat | undefined
+    const wait = this.acquireOpenSlot()
+    if (wait) await wait
     try {
+      if (!this.current(held)) return []
       chat = await held.client.open({ profile, sid })
     } catch {
       /* Its words are unknown. The row still leads to the chat. */
+    } finally {
+      this.releaseOpenSlot()
     }
     const base = { profile, bot, since: this.now() }
     if (!chat?.sid)

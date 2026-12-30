@@ -140,6 +140,52 @@ import { speak, stopSpeaking } from '../voice'
 import { dropWaitingReply } from '../replyReader'
 import { useReadAloud } from '../readAloud'
 
+const selectionReleaseListeners = new Set<() => void>()
+function handleSelectionRelease() {
+  for (const listener of [...selectionReleaseListeners]) listener()
+}
+function subscribeSelectionRelease(listener: () => void) {
+  if (selectionReleaseListeners.size === 0) {
+    document.addEventListener('hq-selection-release', handleSelectionRelease)
+  }
+  selectionReleaseListeners.add(listener)
+  return () => {
+    selectionReleaseListeners.delete(listener)
+    if (selectionReleaseListeners.size === 0) {
+      document.removeEventListener('hq-selection-release', handleSelectionRelease)
+    }
+  }
+}
+
+export type ChatBubbleContextValue = {
+  key: string
+  profile: string
+  sid?: string
+  shelf: string
+  claw: boolean
+  online: boolean
+  hostReadOnly: boolean
+  readOnly: boolean
+  canShare: boolean
+  showThought: boolean
+  keepSteps: boolean
+  find: boolean
+  language: string
+  tz: string
+  canSide: boolean
+  canReactThread: boolean
+  lastUserRowId?: string
+  lastAssistantRowId?: string
+  speaker?: string
+  child: boolean
+  favoriteIds: ReadonlySet<string>
+  newestReplyId?: string
+  newestTook?: string
+  newestCanRegenerate: boolean
+  cancelableQueuedRuns: ReadonlySet<string>
+}
+export const ChatBubbleContext = createContext<ChatBubbleContextValue | undefined>(undefined)
+
 const textOf = (node: ReactNode): string =>
   Array.isArray(node)
     ? node.map(textOf).join('')
@@ -377,8 +423,12 @@ const FormulaView = lazy(() => import('./FormulaView'))
 const SignInLinks = lazy(() => import('./SignInLinks').then((m) => ({ default: m.SignInLinks })))
 const sessionPlugins = [...plugins, remarkSessionReferences]
 type MarkdownProps = { text: string; inert?: boolean | 'linked'; sessionLinks?: boolean }
-export const MarkdownBody = memo(function MarkdownBody({ text, inert, sessionLinks }: MarkdownProps) {
-  const claw = useHQ((s) => !inert && s.host?.engine === 'openclaw')
+const MarkdownBodyView = memo(function MarkdownBodyView({
+  text,
+  inert,
+  sessionLinks,
+  claw,
+}: MarkdownProps & { claw: boolean }) {
   const prepared = useMemo(() => extractMath(text), [text])
   const sessions = sessionLinks && !claw && !inert
   const base = inert === 'linked' ? linked : inert ? displayOnly : md
@@ -425,6 +475,16 @@ export const MarkdownBody = memo(function MarkdownBody({ text, inert, sessionLin
       </Markdown>
     </DiagramMarkdown>
   )
+})
+function StandaloneMarkdownBody({ text, inert, sessionLinks }: MarkdownProps) {
+  const claw = useHQ((s) => !inert && s.host?.engine === 'openclaw')
+  return <MarkdownBodyView text={text} inert={inert} sessionLinks={sessionLinks} claw={claw} />
+}
+export const MarkdownBody = memo(function MarkdownBody({ text, inert, sessionLinks }: MarkdownProps) {
+  const ctx = useContext(ChatBubbleContext)
+  if (inert) return <MarkdownBodyView text={text} inert={inert} sessionLinks={sessionLinks} claw={false} />
+  if (ctx) return <MarkdownBodyView text={text} inert={inert} sessionLinks={sessionLinks} claw={ctx.claw} />
+  return <StandaloneMarkdownBody text={text} inert={inert} sessionLinks={sessionLinks} />
 })
 
 // Keep the changing tail inert and escaped. Only public Message.text reaches
@@ -477,19 +537,7 @@ export const formatBytes = (bytes: number) =>
     : bytes > 1024
       ? Math.ceil(bytes / 1024) + ' KB'
       : bytes + ' B'
-export function FileChip({
-  file: source,
-  remove,
-  repair,
-  preview,
-  chatKey,
-  related,
-  reply,
-  failed,
-  card,
-  message,
-  building,
-}: {
+type FileChipProps = {
   file: Attachment
   remove?: () => void
   repair?: () => void
@@ -501,8 +549,21 @@ export function FileChip({
   card?: 'ready' | 'building'
   message?: string
   building?: boolean
-}) {
-  const unavailable = useHQ((s) => s.host?.engine === 'openclaw' && s.status === 'online')
+}
+function FileChipView({
+  file: source,
+  remove,
+  repair,
+  preview,
+  chatKey,
+  related,
+  reply,
+  failed,
+  card,
+  message,
+  building,
+  unavailable,
+}: FileChipProps & { unavailable: boolean }) {
   // A file in a draft can already be on its way.
   const ahead = useDraftUploads((s) => (remove ? s[source.id] : undefined))
   const file = ahead ? { ...source, ...ahead } : source
@@ -642,6 +703,16 @@ export function FileChip({
     chip
   )
 }
+function StandaloneFileChip(props: FileChipProps) {
+  const unavailable = useHQ((s) => s.host?.engine === 'openclaw' && s.status === 'online')
+  return <FileChipView {...props} unavailable={unavailable} />
+}
+export function FileChip(props: FileChipProps) {
+  const ctx = useContext(ChatBubbleContext)
+  if (ctx) return <FileChipView {...props} unavailable={ctx.claw && ctx.online} />
+  if (!props.file.cached) return <FileChipView {...props} unavailable={false} />
+  return <StandaloneFileChip {...props} />
+}
 // Draw each delivered file where the Bot put it, between the words around it.
 function ReplyBody({ m, chatKey }: { m: Message; chatKey: string }) {
   const root=useRef<HTMLDivElement>(null)
@@ -653,11 +724,11 @@ function ReplyBody({ m, chatKey }: { m: Message; chatKey: string }) {
   const held=message?.hasAttribute('data-selection-held')
   if(!held)saved.current=m
   m=saved.current
-  useEffect(()=>{
-    const release=()=>{if(saved.current!==newest.current)refresh(n=>n+1)}
-    document.addEventListener('hq-selection-release',release)
-    return ()=>document.removeEventListener('hq-selection-release',release)
-  },[])
+  useEffect(() => {
+    return subscribeSelectionRelease(() => {
+      if (saved.current !== newest.current) refresh((n) => n + 1)
+    })
+  }, [])
   const parts = useMemo(() => replyParts(m.text, m.files), [m.text, m.files])
   const related = useMemo(
     () => (m.files?.length ? parts.flatMap((part) => part.files ?? []) : undefined),
@@ -724,70 +795,91 @@ export function formatClock(time: number, language: string, timeZone: string, da
   return fmt.format(time)
 }
 
-export const ToolGroup = memo(function ToolGroup({
-  rows,
-  notes,
-  indicator,
-  live,
-}: {
-  rows: Message[]
+type ToolGroupProps = {
+  rows?: Message[]
+  row?: Message
   notes?: Message[]
   indicator?: ReactNode
   live?: boolean
-}) {
-  const keep = useHQ((s) => s.prefs.keepSteps)
+}
+const ToolGroupView = memo(function ToolGroupView({
+  rows,
+  row,
+  notes,
+  indicator,
+  live,
+  keep,
+  find,
+}: ToolGroupProps & { keep: boolean; find: boolean }) {
+  const list = useMemo(() => rows ?? (row ? [row] : []), [rows, row])
   const [revealed, show] = useState(false)
+  const [open, setOpen] = useState(false)
+  if (!list.length) return null
   if (
     !live &&
     !keep &&
     !revealed &&
     !indicator &&
-    !rows.some((row) => row.pending || row.toolFailed || row.stopped)
+    !list.some((item) => item.pending || item.toolFailed || item.stopped)
   )
     return (
-      <button type="button" className="reveal-steps" data-mid={rows[0].id} onClick={() => show(true)}>
-        {uiText('Show')} {rows.length} tool {rows.length === 1 ? 'call' : 'calls'}
+      <button type="button" className="reveal-steps" data-mid={list[0].id} onClick={() => show(true)}>
+        {uiText('Show')} {list.length} tool {list.length === 1 ? 'call' : 'calls'}
       </button>
     )
-  const first = rows[0],
-    last = rows.at(-1)!
-  const active = rows.findLast((row) => row.pending)
-  const status = active ?? rows.find((row) => row.toolFailed || row.stopped) ?? last
+  const first = list[0],
+    last = list.at(-1)!
+  const active = list.findLast((item) => item.pending)
+  const status = active ?? list.find((item) => item.toolFailed || item.stopped) ?? last
+  const mounted = open || find
   return (
     <details
       className={indicator ? 'tool-group live-steps' : 'tool-group'}
       data-mid={first.id}
       data-keep-history={revealed || undefined}
+      onToggle={(e) => setOpen(e.currentTarget.open)}
     >
       <summary className={indicator ? 'working-indicator' : undefined}>
         {indicator ?? (
           <>
             <ToolStatus call={status} size={13} />
-            <span>{active?.text || workSummary(rows)}</span>
+            <span>{active?.text || workSummary(list)}</span>
           </>
         )}
         <ChevronDown size={13} />
       </summary>
-      <div>
-        {notes?.map((m) => (
-          <p className="step-note" key={m.id} data-mid={m.id}>
-            {m.text}
-          </p>
-        ))}
-        {!live && !active && <CopySteps rows={rows} notes={notes} />}
-        {rows.map((m) => (
-          <div key={m.id}>
-            <StepDisclosure call={m} />
-            <InlineEdit message={m} />
-          </div>
-        ))}
-      </div>
+      {mounted && (
+        <div>
+          {notes?.map((m) => (
+            <p className="step-note" key={m.id} data-mid={m.id}>
+              {m.text}
+            </p>
+          ))}
+          {!live && !active && <CopySteps rows={list} notes={notes} />}
+          {list.map((m) => (
+            <div key={m.id}>
+              <StepDisclosure call={m} />
+              <InlineEdit message={m} />
+            </div>
+          ))}
+        </div>
+      )}
     </details>
   )
 })
+function StandaloneToolGroup(props: ToolGroupProps) {
+  const keep = useHQ((s) => s.prefs.keepSteps)
+  const find = useHQ((s) => !!s.find)
+  return <ToolGroupView {...props} keep={keep} find={find} />
+}
+export const ToolGroup = memo(function ToolGroup(props: ToolGroupProps) {
+  const ctx = useContext(ChatBubbleContext)
+  if (ctx) return <ToolGroupView {...props} keep={ctx.keepSteps} find={ctx.find} />
+  return <StandaloneToolGroup {...props} />
+})
 let childCache:
   { profile: string; sid: string; replyLinks: unknown; botThreads: unknown; result: boolean } | undefined
-function isChildThread(
+export function isChildThread(
   thread: Parameters<typeof mainFor>[0] | undefined,
   replyLinks: unknown,
   botThreads: unknown,
@@ -909,34 +1001,186 @@ function DeliveryRetry({ chatKey, id, missing }: { chatKey: string; id: string; 
   )
 }
 
-export const Bubble = memo(function Bubble({
-  m: source,
-  join,
-  focus,
+function UpdateBubble({
+  m,
+  profile,
+  keyName,
   chatKey,
-  fold,
-  markers,
+  focus,
+  find,
 }: {
+  m: Message
+  profile: string
+  keyName: string
+  chatKey?: string
+  focus: boolean
+  find: boolean
+}) {
+  const updateMenu = useUpdateMenu(m, profile, keyName)
+  const forceOpen = !!(m.update?.question || focus)
+  const [open, setOpen] = useState(forceOpen)
+  const prevForceOpen = useRef(forceOpen)
+  useEffect(() => {
+    if (forceOpen && !prevForceOpen.current) setOpen(true)
+    prevForceOpen.current = forceOpen
+  }, [forceOpen])
+  return (
+    <>
+      <details
+        data-mid={m.id}
+        className="chat-update"
+        open={open}
+        onToggle={(e) => setOpen(e.currentTarget.open)}
+        {...updateMenu.row}
+      >
+        <summary>
+          <ChevronDown size={14} />
+          <span title={m.update!.title}>{m.update!.title}</span>
+        </summary>
+        {(open || find) && (
+          <div className="markdown">
+            {m.update!.kind === 'command' ? <pre>{m.text}</pre> : <MarkdownBody text={m.text} />}
+            <button className="copy-steps" onClick={() => void copy(m.text)}>
+              <Copy size={13} />
+              {uiText('Copy update')}
+            </button>
+            <FallbackFix notice={m.fallback?.notice} profile={profile} linked={!!chatKey} />
+          </div>
+        )}
+      </details>
+      {updateMenu.node}
+    </>
+  )
+}
+
+function NoteResultBubble({
+  m,
+  profile,
+  keyName,
+  focus,
+  find,
+}: {
+  m: Message
+  profile: string
+  keyName: string
+  focus: boolean
+  find: boolean
+}) {
+  const updateMenu = useUpdateMenu(m, profile, keyName)
+  const [open, setOpen] = useState(focus)
+  const prevFocus = useRef(focus)
+  useEffect(() => {
+    if (focus && !prevFocus.current) setOpen(true)
+    prevFocus.current = focus
+  }, [focus])
+  return (
+    <>
+      <details
+        className="chat-update"
+        open={open}
+        data-mid={m.id}
+        onToggle={(e) => setOpen(e.currentTarget.open)}
+        {...updateMenu.row}
+      >
+        <summary>
+          <ChevronDown size={14} />
+          {m.text}
+        </summary>
+        {(open || find) && (
+          <div className="markdown">
+            {m.protectedTurn ? (
+              <div style={{ whiteSpace: 'pre-wrap' }}>{m.result}</div>
+            ) : (
+              <MarkdownBody text={m.result!} />
+            )}{' '}
+          </div>
+        )}
+      </details>
+      {updateMenu.node}
+    </>
+  )
+}
+
+type BubbleProps = {
   m: Message
   join: boolean
   focus: boolean
   chatKey?: string
   markers?: Placement[]
   fold?: { count: number; expanded: boolean; toggle: () => void }
-}) {
+}
+type ResolvedBubbleState = {
+  newest: boolean
+  took?: string
+  canRegenerate: boolean
+  canShare: boolean
+  showThought: boolean
+  profile: string
+  key: string
+  hostReadOnly: boolean
+  readOnly: boolean
+  sid?: string
+  canCancelQueued: boolean
+  canSide: boolean
+  allowReaction: boolean
+  speaker?: string
+  child: boolean
+  shelf: string
+  saved: boolean
+  language: string
+  tz: string
+  find: boolean
+}
+
+function canReactFromContext(m: Message, ctx: ChatBubbleContextValue) {
+  if (
+    !ctx.canReactThread ||
+    m.delivery ||
+    m.decision ||
+    m.pending ||
+    (m.role !== 'assistant' && m.role !== 'user')
+  )
+    return false
+  const target = m.reactionRow ?? (m.id.startsWith('row:') ? Number(m.id.slice(4)) : 0)
+  if (Number.isSafeInteger(target) && target > 0) return true
+  return m.role === 'assistant' ? m.id === ctx.lastAssistantRowId : m.id === ctx.lastUserRowId
+}
+
+function BubbleFromContext(props: BubbleProps & { ctx: ChatBubbleContextValue }) {
+  const { m: source, chatKey, ctx } = props
   const m = useMemo(() => memoAsText(source), [source])
-  const memoUpload = source.delivery && source.files?.find((file) => file.memo)?.upload
-  const [at, menu] = useState<MenuPoint & { excerpt?: string; react?: boolean; link?: Action[] }>()
-  const [reuse, confirmReuse] = useState<{ text: string; key: string; sid?: string }>()
-  const [fact, reviewFact] = useState<{ text: string; key: string; profile: string }>()
-  const [intent, revise] = useState<TurnAction>()
-  const [dismissed, dismiss] = useState(false)
-  const contentRoot = useRef<HTMLDivElement>(null)
-  const [cancelling, cancel] = useState<string>()
-  const [cancellingQueue, setCancellingQueue] = useState(false)
-  const [reveal] = useState(() => !!m.revealAt && Date.now() - m.revealAt < 350)
+  const inThread = !!chatKey
+  const newest = source.role === 'assistant' && ctx.newestReplyId === source.id
+  const bubbleState: ResolvedBubbleState = {
+    newest,
+    took: newest ? ctx.newestTook : undefined,
+    canRegenerate: newest && !inThread && ctx.newestCanRegenerate,
+    canShare: ctx.canShare,
+    showThought: ctx.showThought,
+    profile: ctx.profile,
+    key: chatKey ?? ctx.key,
+    hostReadOnly: ctx.hostReadOnly,
+    readOnly: ctx.readOnly,
+    sid: ctx.sid,
+    canCancelQueued: m.delivery === 'queued' && !!m.run && ctx.cancelableQueuedRuns.has(m.run),
+    canSide: !inThread && ctx.canSide,
+    allowReaction: canReactFromContext(m, ctx),
+    speaker: m.reaction || m.reactions?.length ? ctx.speaker : undefined,
+    child: !inThread && ctx.child,
+    shelf: chatKey ?? ctx.shelf,
+    saved: ctx.favoriteIds.has(m.id),
+    language: ctx.language,
+    tz: ctx.tz,
+    find: ctx.find,
+  }
+  return <BubbleView {...props} m={m} source={source} bubbleState={bubbleState} />
+}
+
+function StandaloneBubble(props: BubbleProps) {
+  const { m: source, chatKey } = props
+  const m = useMemo(() => memoAsText(source), [source])
   const bubbleState = useHQ(
-    useShallow((s) => {
+    useShallow((s): ResolvedBubbleState => {
       const key = chatKey ?? s.key
       const thread = s.threads[key]
       const profile = thread?.profile ?? s.active
@@ -981,9 +1225,44 @@ export const Bubble = memo(function Bubble({
         saved: !!favorites?.some((x) => x.id === m.id),
         language: s.prefs.language,
         tz: s.prefs.timezone,
+        find: !!s.find,
       }
     }),
   )
+  return <BubbleView {...props} m={m} source={source} bubbleState={bubbleState} />
+}
+
+export const Bubble = memo(function Bubble(props: BubbleProps) {
+  const ctx = useContext(ChatBubbleContext)
+  if (ctx && !props.chatKey) {
+    return <BubbleFromContext {...props} ctx={ctx} />
+  }
+  return <StandaloneBubble {...props} />
+})
+
+function BubbleView({
+  source,
+  m,
+  join,
+  focus,
+  chatKey,
+  fold,
+  markers,
+  bubbleState,
+}: Omit<BubbleProps, 'm'> & { source: Message; m: Message; bubbleState: ResolvedBubbleState }) {
+  const memoUpload = source.delivery && source.files?.find((file) => file.memo)?.upload
+  const [at, menu] = useState<MenuPoint & { excerpt?: string; react?: boolean; link?: Action[] }>()
+  const [reuse, confirmReuse] = useState<{ text: string; key: string; sid?: string }>()
+  const [fact, reviewFact] = useState<{ text: string; key: string; profile: string }>()
+  const [intent, revise] = useState<TurnAction>()
+  const [dismissed, dismiss] = useState(false)
+  const [fallbackOpen, setFallbackOpen] = useState(false)
+  const [thoughtOpen, setThoughtOpen] = useState(false)
+  const [voiceOpen, setVoiceOpen] = useState(focus)
+  const contentRoot = useRef<HTMLDivElement>(null)
+  const [cancelling, cancel] = useState<string>()
+  const [cancellingQueue, setCancellingQueue] = useState(false)
+  const [reveal] = useState(() => !!m.revealAt && Date.now() - m.revealAt < 350)
   const {
     newest,
     took,
@@ -1004,12 +1283,12 @@ export const Bubble = memo(function Bubble({
     saved,
     language,
     tz,
+    find,
   } = bubbleState
   const reading = useReadAloud((s) =>
     s.reading?.key === key && s.reading.id === m.id ? s.reading.phase : undefined,
   )
   const playing = !!reading
-  const updateMenu = useUpdateMenu(m, profile, key)
   const badges = m.reaction || m.reactions?.length ? reactionChips(m, m.author || speaker || 'Bot') : []
   const nested = usePlacements(m.id)
   const placements = markers ?? nested
@@ -1382,28 +1661,14 @@ export const Bubble = memo(function Bubble({
   }
   if (m.update)
     return (
-      <>
-        <details
-          data-mid={m.id}
-          className="chat-update"
-          open={!!(m.update.question || focus)}
-          {...updateMenu.row}
-        >
-          <summary>
-            <ChevronDown size={14} />
-            <span title={m.update.title}>{m.update.title}</span>
-          </summary>
-          <div className="markdown">
-            {m.update.kind === 'command' ? <pre>{m.text}</pre> : <MarkdownBody text={m.text} />}
-            <button className="copy-steps" onClick={() => void copy(m.text)}>
-              <Copy size={13} />
-              {uiText('Copy update')}
-            </button>
-            <FallbackFix notice={m.fallback?.notice} profile={profile} linked={!!chatKey} />
-          </div>
-        </details>
-        {updateMenu.node}
-      </>
+      <UpdateBubble
+        m={m}
+        profile={profile}
+        keyName={key}
+        chatKey={chatKey}
+        focus={focus}
+        find={find}
+      />
     )
   if (m.role === 'error' && dismissed && !focus)
     return (
@@ -1414,24 +1679,7 @@ export const Bubble = memo(function Bubble({
   if (m.role === 'note' && m.questionDismissed && m.result)
     return <DismissedQuestion mid={m.id} detail={m.result} open={focus} />
   if (m.role === 'note' && m.result)
-    return (
-      <>
-        <details className="chat-update" open={focus} data-mid={m.id} {...updateMenu.row}>
-          <summary>
-            <ChevronDown size={14} />
-            {m.text}
-          </summary>
-          <div className="markdown">
-            {m.protectedTurn ? (
-              <div style={{ whiteSpace: 'pre-wrap' }}>{m.result}</div>
-            ) : (
-              <MarkdownBody text={m.result} />
-            )}{' '}
-          </div>
-        </details>
-        {updateMenu.node}
-      </>
-    )
+    return <NoteResultBubble m={m} profile={profile} keyName={key} focus={focus} find={find} />
   if (m.replyCheck) return <div className="note reply-check" role="status" data-mid={m.id}>{uiText(m.text)} <button className="reveal-steps" onClick={() => {
     const thread = get().threads[chatKey || get().key]
     if (thread?.sid) void window.hq.call('replyRetry', { profile: thread.profile, sid: thread.sid, run: m.replyCheck! })
@@ -1473,13 +1721,17 @@ export const Bubble = memo(function Bubble({
       {m.author && <div className="author">{m.author}</div>}
       {m.sourceLine && <small className="message-source">{m.sourceLine}</small>}
       {m.fallback && (
-        <details className="chat-update model-change">
+        <details className="chat-update model-change" onToggle={(e) => setFallbackOpen(e.currentTarget.open)}>
           <summary>
             <ChevronDown size={14} />
             {uiText('Model fallback ·')} {m.fallback.title}
           </summary>
-          <span>{m.fallback.detail || uiText('The requested model was unavailable.')}</span>
-          <FallbackFix notice={m.fallback.notice} profile={profile} linked={!!chatKey} />
+          {(fallbackOpen || find) && (
+            <>
+              <span>{m.fallback.detail || uiText('The requested model was unavailable.')}</span>
+              <FallbackFix notice={m.fallback.notice} profile={profile} linked={!!chatKey} />
+            </>
+          )}
         </details>
       )}
       {m.replyContext && (
@@ -1524,12 +1776,12 @@ export const Bubble = memo(function Bubble({
           onContextMenu={context}
         >
           {showThought && m.thought && (
-            <details className="thought-detail">
+            <details className="thought-detail" onToggle={(e) => setThoughtOpen(e.currentTarget.open)}>
               <summary>
                 {uiText('Thinking')}
                 {m.thoughtSeconds ? ' · ' + m.thoughtSeconds + 's' : ''}
               </summary>
-              <p>{m.thought}</p>
+              {(thoughtOpen || find) && <p>{m.thought}</p>}
             </details>
           )}
           {user &&
@@ -1563,16 +1815,24 @@ export const Bubble = memo(function Bubble({
                   />
                 )}
                 {m.voiceTitle && m.text.startsWith(m.voiceTitle + '\n\n') ? (
-                  <details className="voice-record" open={focus || undefined}>
+                  <details
+                    className="voice-record"
+                    open={focus || undefined}
+                    onToggle={(e) => setVoiceOpen(e.currentTarget.open)}
+                  >
                     <summary>
                       <ChevronDown size={15} />
                       {m.voiceTitle}
                     </summary>
-                    <div>{m.text.slice(m.voiceTitle.length + 2)}</div>
-                    {fold && (
-                      <button className="link" aria-expanded={fold.expanded} onClick={fold.toggle}>
-                        {fold.expanded ? uiText('Hide') : uiText('Show')} original messages ({fold.count})
-                      </button>
+                    {(voiceOpen || focus || find) && (
+                      <>
+                        <div>{m.text.slice(m.voiceTitle.length + 2)}</div>
+                        {fold && (
+                          <button className="link" aria-expanded={fold.expanded} onClick={fold.toggle}>
+                            {fold.expanded ? uiText('Hide') : uiText('Show')} original messages ({fold.count})
+                          </button>
+                        )}
+                      </>
                     )}
                   </details>
                 ) : (
@@ -1867,4 +2127,4 @@ export const Bubble = memo(function Bubble({
       {intent && <ReviseTurn threadKey={key} mid={m.id} action={intent} close={() => revise(undefined)} />}
     </div>
   )
-})
+}

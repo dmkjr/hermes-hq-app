@@ -1,15 +1,39 @@
 import { windowHidden } from './windowVisibility'
+import { startVisibleInterval } from './useVisibleInterval'
 import {useEffect,useSyncExternalStore} from 'react'
 import {get,useHQ,toast} from './store'
 import type {DeckSnapshot} from './shared/checkins'
 
 type State={snapshot?:DeckSnapshot;undo?:{id:string;until:number};error?:string}
-type Store={state:State;listeners:Set<()=>void>;task?:Promise<void>;last:number}
+type Store={
+  state:State
+  listeners:Set<()=>void>
+  subscribe:(fn:()=>void)=>()=>void
+  snapshot:()=>State
+  task?:Promise<void>
+  last:number
+}
+function createStore():Store{
+  const listeners=new Set<()=>void>()
+  const s:Store={
+    state:{},
+    listeners,
+    subscribe(fn){
+      listeners.add(fn)
+      return ()=>{listeners.delete(fn)}
+    },
+    snapshot(){
+      return s.state
+    },
+    last:0,
+  }
+  return s
+}
 const profiles=new Map<string,Store>()
-const inactive:Store={state:{},listeners:new Set(),last:0}
+const inactive:Store=createStore()
 function store(profile:string){
  if(!profile)return inactive
- if(!profiles.has(profile))profiles.set(profile,{listeners:new Set(),state:{},last:0})
+ if(!profiles.has(profile))profiles.set(profile,createStore())
  return profiles.get(profile)!
 }
 function patch(s:Store,next:Partial<State>){
@@ -34,14 +58,14 @@ export function useSuggestions(profile:string){
  const online=useHQ(s=>s.status==='online'&&!s.host?.readOnly)
  const readOnly=useHQ(s=>s.host?.readOnly)
  const s=store(profile)
- const state=useSyncExternalStore(fn=>{s.listeners.add(fn);return()=>{s.listeners.delete(fn)}},()=>s.state)
+ const state=useSyncExternalStore(s.subscribe,s.snapshot)
  useEffect(()=>{
    if(!profile)return
    void refreshDeck(profile,true)
    function refresh(){if(document.hasFocus()&&!windowHidden())void refreshDeck(profile)}
    window.addEventListener('focus',refresh)
-   const id=window.setInterval(refresh,60000)
-   return ()=>{clearInterval(id);window.removeEventListener('focus',refresh)}
+   const stop=startVisibleInterval(refresh,60000,{runOnVisible:false})
+   return ()=>{stop();window.removeEventListener('focus',refresh)}
  },[profile,online])
  async function choose(id:string,action:'hide'|'undo'){
    if(!id||!profile||readOnly)return

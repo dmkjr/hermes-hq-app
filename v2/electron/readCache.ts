@@ -1,7 +1,23 @@
-type Entry = { value: unknown; until: number; globalEpoch: number; domainEpoch: number }
-type Flight = { promise: Promise<unknown>; globalEpoch: number; domainEpoch: number }
+type Entry = { value: unknown; until: number; globalEpoch: number; domainEpoch: string; domain: string; profile: string }
+type Flight = { promise: Promise<unknown>; globalEpoch: number; domainEpoch: string; domain: string; profile: string }
 
 const MAX_ENTRIES = 256
+
+function indexAdd(map: Map<string, Set<string>>, bucket: string, key: string) {
+  let set = map.get(bucket)
+  if (!set) {
+    set = new Set()
+    map.set(bucket, set)
+  }
+  set.add(key)
+}
+
+function indexRemove(map: Map<string, Set<string>>, bucket: string, key: string) {
+  const set = map.get(bucket)
+  if (!set) return
+  set.delete(key)
+  if (!set.size) map.delete(bucket)
+}
 
 /**
  * Generation-fenced in-flight deduplication (singleflight) and short-TTL read cache.
@@ -11,22 +27,91 @@ export class ReadCache {
   private entries = new Map<string, Entry>()
   private inFlight = new Map<string, Flight>()
   private domainEpochs = new Map<string, number>()
+  private globalDomainEpochs = new Map<string, number>()
+  private profileEpochs = new Map<string, number>()
+  private profileDomains = new Map<string, Set<string>>()
+  private scopeEntries = new Map<string, Set<string>>()
+  private scopeFlights = new Map<string, Set<string>>()
+  private domainEntries = new Map<string, Set<string>>()
+  private domainFlights = new Map<string, Set<string>>()
+  private profileEntries = new Map<string, Set<string>>()
+  private profileFlights = new Map<string, Set<string>>()
+  private activeFlightsByProfile = new Map<string, number>()
   private globalEpoch = 0
+  private nextEpoch = 0
 
   private scopeKey(domain: string, profile: string) {
-    return JSON.stringify([domain, profile])
+    return `${domain}\0${profile}`
   }
 
   private domainEpoch(domain: string, profile: string) {
     return this.domainEpochs.get(this.scopeKey(domain, profile)) ?? 0
   }
 
+  private globalDomainEpoch(domain: string) {
+    return this.globalDomainEpochs.get(domain) ?? 0
+  }
+
+  private profileEpoch(profile: string) {
+    return this.profileEpochs.get(profile) ?? 0
+  }
+
+  private deleteEntry(fullKey: string) {
+    const entry = this.entries.get(fullKey)
+    if (!entry) return
+    this.entries.delete(fullKey)
+    const scope = this.scopeKey(entry.domain, entry.profile)
+    indexRemove(this.scopeEntries, scope, fullKey)
+    indexRemove(this.domainEntries, entry.domain, fullKey)
+    indexRemove(this.profileEntries, entry.profile, fullKey)
+  }
+
+  private deleteFlight(fullKey: string) {
+    const flight = this.inFlight.get(fullKey)
+    if (!flight) return
+    this.inFlight.delete(fullKey)
+    const scope = this.scopeKey(flight.domain, flight.profile)
+    indexRemove(this.scopeFlights, scope, fullKey)
+    indexRemove(this.domainFlights, flight.domain, fullKey)
+    indexRemove(this.profileFlights, flight.profile, fullKey)
+  }
+
+  private pruneIdleEpochs() {
+    if (this.domainEpochs.size > MAX_ENTRIES) {
+      for (const scope of this.domainEpochs.keys()) {
+        if (this.domainEpochs.size <= MAX_ENTRIES) break
+        if (this.scopeEntries.has(scope) || this.scopeFlights.has(scope)) continue
+        const sep = scope.indexOf('\0')
+        const domain = scope.slice(0, sep)
+        const profile = scope.slice(sep + 1)
+        if ((this.activeFlightsByProfile.get(profile) ?? 0) > 0) continue
+        this.domainEpochs.delete(scope)
+        indexRemove(this.profileDomains, profile, domain)
+      }
+    }
+    if (this.profileEpochs.size > MAX_ENTRIES) {
+      for (const profile of this.profileEpochs.keys()) {
+        if (this.profileEpochs.size <= MAX_ENTRIES) break
+        if (
+          this.profileEntries.has(profile) ||
+          this.profileFlights.has(profile) ||
+          (this.activeFlightsByProfile.get(profile) ?? 0) > 0
+        )
+          continue
+        this.profileEpochs.delete(profile)
+      }
+    }
+  }
+
   private bump(domain: string, profile: string) {
     const scope = this.scopeKey(domain, profile)
-    this.domainEpochs.set(scope, (this.domainEpochs.get(scope) ?? 0) + 1)
-    const prefix = JSON.stringify([domain, profile]).slice(0, -1) + ','
-    for (const key of this.entries.keys()) if (key.startsWith(prefix)) this.entries.delete(key)
-    for (const key of this.inFlight.keys()) if (key.startsWith(prefix)) this.inFlight.delete(key)
+    this.domainEpochs.set(scope, ++this.nextEpoch)
+    indexAdd(this.profileDomains, profile, domain)
+    const entries = this.scopeEntries.get(scope)
+    if (entries) for (const key of [...entries]) this.deleteEntry(key)
+    const flights = this.scopeFlights.get(scope)
+    if (flights) for (const key of [...flights]) this.deleteFlight(key)
+    this.pruneIdleEpochs()
   }
 
   invalidateDomain(domain: string, profile?: string) {
@@ -34,45 +119,45 @@ export class ReadCache {
       this.bump(domain, profile)
       return
     }
-    const prefix = JSON.stringify([domain]).slice(0, -1) + ','
-    for (const key of this.entries.keys()) if (key.startsWith(prefix)) this.entries.delete(key)
-    for (const key of this.inFlight.keys()) if (key.startsWith(prefix)) this.inFlight.delete(key)
-    this.globalEpochForDomain(domain)
-  }
-
-  private globalDomainEpochs = new Map<string, number>()
-  private globalDomainEpoch(domain: string) {
-    return this.globalDomainEpochs.get(domain) ?? 0
-  }
-  private globalEpochForDomain(domain: string) {
-    this.globalDomainEpochs.set(domain, (this.globalDomainEpochs.get(domain) ?? 0) + 1)
+    const entries = this.domainEntries.get(domain)
+    if (entries) for (const key of [...entries]) this.deleteEntry(key)
+    const flights = this.domainFlights.get(domain)
+    if (flights) for (const key of [...flights]) this.deleteFlight(key)
+    this.globalDomainEpochs.set(domain, ++this.nextEpoch)
   }
 
   invalidateProfile(profile: string) {
-    const domains = new Set<string>()
-    for (const scope of this.domainEpochs.keys()) {
-      const [domain, owner] = JSON.parse(scope) as [string, string]
-      if (owner === profile) domains.add(domain)
+    this.profileEpochs.set(profile, ++this.nextEpoch)
+    const domains = this.profileDomains.get(profile)
+    if (domains) {
+      for (const domain of domains) this.domainEpochs.delete(this.scopeKey(domain, profile))
+      this.profileDomains.delete(profile)
     }
-    for (const key of this.entries.keys()) {
-      const [domain, owner] = JSON.parse(key) as [string, string]
-      if (owner === profile) domains.add(domain)
-    }
-    for (const key of this.inFlight.keys()) {
-      const [domain, owner] = JSON.parse(key) as [string, string]
-      if (owner === profile) domains.add(domain)
-    }
-    for (const domain of domains) this.bump(domain, profile)
+    const entries = this.profileEntries.get(profile)
+    if (entries) for (const key of [...entries]) this.deleteEntry(key)
+    const flights = this.profileFlights.get(profile)
+    if (flights) for (const key of [...flights]) this.deleteFlight(key)
+    this.pruneIdleEpochs()
   }
 
   invalidateAll() {
     this.globalEpoch++
     this.entries.clear()
     this.inFlight.clear()
+    this.domainEpochs.clear()
+    this.globalDomainEpochs.clear()
+    this.profileEpochs.clear()
+    this.profileDomains.clear()
+    this.scopeEntries.clear()
+    this.scopeFlights.clear()
+    this.domainEntries.clear()
+    this.domainFlights.clear()
+    this.profileEntries.clear()
+    this.profileFlights.clear()
   }
 
   private epoch(domain: string, profile: string) {
-    return this.domainEpoch(domain, profile) + this.globalDomainEpoch(domain)
+    return `${this.globalDomainEpoch(domain)}:${this.profileEpoch(profile)}:${this.domainEpoch(domain, profile)}`
   }
 
   get<T>(
@@ -100,7 +185,7 @@ export class ReadCache {
         this.entries.set(fullKey, cached)
         return Promise.resolve(cached.value as T)
       }
-      if (cached) this.entries.delete(fullKey)
+      if (cached) this.deleteEntry(fullKey)
     }
 
     const active = this.inFlight.get(fullKey)
@@ -114,21 +199,38 @@ export class ReadCache {
     } catch (error) {
       promise = Promise.reject(error)
     }
-    const flight: Flight = { promise, globalEpoch: gEpoch, domainEpoch: dEpoch }
+    const scope = this.scopeKey(domain, profile)
+    const flight: Flight = { promise, globalEpoch: gEpoch, domainEpoch: dEpoch, domain, profile }
+    if (this.inFlight.has(fullKey)) this.deleteFlight(fullKey)
     this.inFlight.set(fullKey, flight)
+    indexAdd(this.scopeFlights, scope, fullKey)
+    indexAdd(this.domainFlights, domain, fullKey)
+    indexAdd(this.profileFlights, profile, fullKey)
+    this.activeFlightsByProfile.set(profile, (this.activeFlightsByProfile.get(profile) ?? 0) + 1)
+
+    const releaseActive = () => {
+      const remaining = (this.activeFlightsByProfile.get(profile) ?? 1) - 1
+      if (remaining > 0) this.activeFlightsByProfile.set(profile, remaining)
+      else this.activeFlightsByProfile.delete(profile)
+    }
 
     const settled = promise.then(
       (value) => {
-        if (this.inFlight.get(fullKey) === flight) this.inFlight.delete(fullKey)
+        if (this.inFlight.get(fullKey) === flight) this.deleteFlight(fullKey)
+        releaseActive()
         if (ttlMs > 0 && this.globalEpoch === gEpoch && this.epoch(domain, profile) === dEpoch) {
-          this.entries.delete(fullKey)
-          this.entries.set(fullKey, { value, until: now + ttlMs, globalEpoch: gEpoch, domainEpoch: dEpoch })
-          while (this.entries.size > MAX_ENTRIES) this.entries.delete(this.entries.keys().next().value!)
+          this.deleteEntry(fullKey)
+          this.entries.set(fullKey, { value, until: now + ttlMs, globalEpoch: gEpoch, domainEpoch: dEpoch, domain, profile })
+          indexAdd(this.scopeEntries, scope, fullKey)
+          indexAdd(this.domainEntries, domain, fullKey)
+          indexAdd(this.profileEntries, profile, fullKey)
+          while (this.entries.size > MAX_ENTRIES) this.deleteEntry(this.entries.keys().next().value!)
         }
         return value
       },
       (error) => {
-        if (this.inFlight.get(fullKey) === flight) this.inFlight.delete(fullKey)
+        if (this.inFlight.get(fullKey) === flight) this.deleteFlight(fullKey)
+        releaseActive()
         throw error
       },
     )

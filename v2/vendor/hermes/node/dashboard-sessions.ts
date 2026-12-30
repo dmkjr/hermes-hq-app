@@ -15,6 +15,8 @@ export function wrongProfile(own: string, method: string, params: Record<string,
   return !(own === 'default' && method === 'cron.manage' && params.action === 'list')
 }
 
+const MAX_SESSIONS = 256
+
 /** A standalone dashboard addresses live RPCs by a transient runtime id. HQ keeps
  * the stored id everywhere outside this socket, including for inbound events. */
 export class DashboardSessions {
@@ -66,14 +68,23 @@ export class DashboardSessions {
           (this.stored.has(runtime) && this.stored.get(runtime) !== stored)) throw Error(changed)
       const prior = this.live.get(stored)
       if (prior) this.stored.delete(prior)
+      this.live.delete(stored)
       this.live.set(stored, runtime)
       this.stored.set(runtime, stored)
+      while (this.live.size > MAX_SESSIONS) {
+        const oldestStored = this.live.keys().next().value!
+        const oldestRuntime = this.live.get(oldestStored)
+        this.live.delete(oldestStored)
+        if (oldestRuntime) this.stored.delete(oldestRuntime)
+      }
       return { ...snapshot, session_id: stored, stored_session_id: stored, running: !!snapshot.running }
     }
 
     if (sid) {
       const runtime = this.live.get(sid)
       if (!runtime) throw Error(changed)
+      this.live.delete(sid)
+      this.live.set(sid, runtime)
       params.session_id = runtime
     }
     if (method === 'prompt.submit') {

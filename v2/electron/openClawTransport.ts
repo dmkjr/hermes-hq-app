@@ -423,6 +423,43 @@ function idempotentReadMethod(method: string) {
   )
 }
 
+const interactiveReadMethods = new Set([
+  'chat.history',
+  'agents.list',
+  'models.list',
+  'commands.list',
+  'last-heartbeat',
+  'question.get',
+  'sessions.companion.state',
+])
+
+const extraBackgroundMethods = new Set([
+  'sessions.usage',
+  'usage.cost',
+  'logs.tail',
+  'cron.runs',
+  'system-presence',
+  'diagnostics.lanes',
+  'diagnostics.stability',
+  'approval.history',
+  'plugins.uiDescriptors',
+  'plugins.catalog.browse',
+  'mcp.app.discover',
+  'worktrees.branches',
+  'wiki.overview',
+  'logbook.timeline',
+  'doctor.memory.dreamDiary',
+])
+
+// Bulk scans and background panel polls stay in a bounded lane so interactive
+// sends, aborts, approvals and chat opens are never stalled behind them.
+function isBackgroundMethod(method: string) {
+  if (interactiveReadMethods.has(method)) return false
+  return extraBackgroundMethods.has(method) || idempotentReadMethod(method)
+}
+
+const MAX_BACKGROUND_INFLIGHT = 4
+
 function limit(value: unknown, fallback: number, maximum: number) {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
     ? Math.min(maximum, value)
@@ -431,9 +468,16 @@ function limit(value: unknown, fallback: number, maximum: number) {
 
 type Pending = {
   method: string
+  background: boolean
   progress?: (detail:string)=>void
   resolve(payload: unknown): void
   reject(error: Error): void
+  timer: NodeJS.Timeout
+}
+
+type QueuedBackground = {
+  dispatch: () => void
+  reject: (error: Error) => void
   timer: NodeJS.Timeout
 }
 
@@ -448,6 +492,8 @@ export class OpenClawTransport {
   private hello?: Hello
   private timer?: NodeJS.Timeout
   private pending = new Map<string, Pending>()
+  private backgroundInFlight = 0
+  private backgroundQueue: QueuedBackground[] = []
 
   constructor(
     address: string,
@@ -558,6 +604,7 @@ export class OpenClawTransport {
             this.timer?.refresh()
             this.pending.delete(frame.id)
             clearTimeout(call.timer)
+            if (call.background) this.releaseBackground()
             if (frame.ok === true) call.resolve(frame.payload)
             else call.reject(pluginChallenge(call.method,frame.error) ?? requestError(frame.error))
           } else if (
@@ -702,34 +749,82 @@ export class OpenClawTransport {
     }
   }
 
+  private releaseBackground() {
+    while (this.backgroundQueue.length && this.ready) {
+      const next = this.backgroundQueue.shift()!
+      clearTimeout(next.timer)
+      // Hand off the active slot directly so backgroundInFlight stays exact across microtasks.
+      next.dispatch()
+      return
+    }
+    this.backgroundInFlight = Math.max(0, this.backgroundInFlight - 1)
+  }
+
   private async sendRequest<T = unknown>(
     method: string,
     params: Record<string, unknown> = {},
     timeoutMs = 30000,
     progress?: (detail:string)=>void,
   ): Promise<T> {
-    const socket = this.socket
-    if (!this.ready || !socket)
+    if (!this.ready || !this.socket)
       throw new OpenClawError('NOT_CONNECTED', 'Reconnect to OpenClaw and try again.')
+    const background = isBackgroundMethod(method)
+    const startedAt = Date.now()
+    if (background) {
+      if (this.backgroundInFlight < MAX_BACKGROUND_INFLIGHT) {
+        this.backgroundInFlight++
+      } else {
+        await new Promise<void>((resolve, reject) => {
+          const entry: QueuedBackground = {
+            dispatch: () => resolve(),
+            reject,
+            timer: setTimeout(() => {
+              const idx = this.backgroundQueue.indexOf(entry)
+              if (idx >= 0) this.backgroundQueue.splice(idx, 1)
+              reject(new OpenClawError('TIMEOUT', 'OpenClaw didn’t confirm the request in time.'))
+            }, timeoutMs),
+          }
+          entry.timer.unref?.()
+          this.backgroundQueue.push(entry)
+        })
+        const remaining = timeoutMs - (Date.now() - startedAt)
+        if (remaining <= 0) {
+          this.releaseBackground()
+          throw new OpenClawError('TIMEOUT', 'OpenClaw didn’t confirm the request in time.')
+        }
+        timeoutMs = remaining
+      }
+    }
+    const socket = this.socket
+    if (!this.ready || !socket) {
+      if (background) this.releaseBackground()
+      throw new OpenClawError('NOT_CONNECTED', 'Reconnect to OpenClaw and try again.')
+    }
     const id = randomUUID()
     const message = JSON.stringify({ type: 'req', id, method, params })
     const bytes = Buffer.byteLength(message)
     const { maxPayload, maxBufferedBytes } = this.hello?.policy ?? {}
-    if (bytes > limit(maxPayload, 25 << 20, 64 << 20))
+    if (bytes > limit(maxPayload, 25 << 20, 64 << 20)) {
+      if (background) this.releaseBackground()
       throw new OpenClawError('TOO_LARGE', 'This request exceeds the OpenClaw gateway size limit.')
-    if (socket.bufferedAmount + bytes > limit(maxBufferedBytes, 50 << 20, 128 << 20))
+    }
+    if (socket.bufferedAmount + bytes > limit(maxBufferedBytes, 50 << 20, 128 << 20)) {
+      if (background) this.releaseBackground()
       throw new OpenClawError('BUSY', 'OpenClaw is still receiving data. Wait a moment and try again.')
+    }
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
-        if (this.pending.delete(id))
+        if (this.pending.delete(id)) {
+          if (background) this.releaseBackground()
           reject(new OpenClawError('TIMEOUT', 'OpenClaw didn’t confirm the request in time.'))
+        }
       }, timeoutMs)
       // The gateway may close the socket immediately after rotating this Mac's grant.
       // Persist it in the response handler, before any listeners can start a reconnect.
       const selfRotation = method === 'device.token.rotate' && params.role === 'operator' &&
         params.deviceId === openClawDeviceId(this.current)
       const target = params.deviceId
-      this.pending.set(id, { timer, method, progress, resolve: (value) => {
+      this.pending.set(id, { timer, method, background, progress, resolve: (value) => {
         if (method !== 'device.token.rotate') return resolve(value as T)
         const { token, ...receipt } = record(value)
         if (selfRotation) {
@@ -787,6 +882,11 @@ export class OpenClawTransport {
       call.reject(connectionLost())
     }
     this.pending.clear()
+    this.backgroundInFlight = 0
+    for (const queued of this.backgroundQueue.splice(0)) {
+      clearTimeout(queued.timer)
+      queued.reject(connectionLost())
+    }
     socket?.terminate()
     if (connected && notify) this.callbacks.onClose?.(error)
   }

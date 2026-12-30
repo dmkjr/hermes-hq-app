@@ -41,6 +41,8 @@ type Tool = 'agents' | 'agent' | 'team_gateway'
 export class CloudManager {
   private busy?: { signal: AbortSignal; read: boolean }
   private tools = new Map<Tool, CloudSchema>()
+  private toolsAccount?: string
+  private toolsAt = 0
   private reviews = new Map<string, Review>()
   private creates = new Map<string, number>()
   constructor(readonly portal: CloudPortal, readonly sleep = new CloudSleep(), readonly pending = new CloudPending()) {}
@@ -52,8 +54,11 @@ export class CloudManager {
   private invalidate() {
     for (const key of this.reviews.keys()) this.discard(key)
     this.tools.clear()
+    this.toolsAccount = undefined
+    this.toolsAt = 0
   }
-  private async schemas(account: string, signal: AbortSignal) {
+  private async schemas(account: string, signal: AbortSignal, force = false) {
+    if (!force && this.tools.size > 0 && this.toolsAccount === account && Date.now() - this.toolsAt < 300_000) return
     const reply = record(await this.portal.rpc(account, 'tools/list', {}, signal))
     signal.throwIfAborted()
     const tools = new Map<Tool, CloudSchema>()
@@ -65,6 +70,8 @@ export class CloudManager {
       }
     if (!tools.get('agents')?.has('list')) throw Error('Cloud agent listing is unavailable on this account.')
     this.tools = tools
+    this.toolsAccount = account
+    this.toolsAt = Date.now()
   }
   private async call(
     account: string,
@@ -97,8 +104,13 @@ export class CloudManager {
       return text
     }
   }
-  private async list(account: string, signal: AbortSignal, selected?: string): Promise<CloudView> {
-    await this.schemas(account, signal)
+  private async list(
+    account: string,
+    signal: AbortSignal,
+    selected?: string,
+    freshSchemas = false,
+  ): Promise<CloudView> {
+    await this.schemas(account, signal, freshSchemas)
     const list = await this.call(account, signal, 'agents', 'list')
     if (typeof list !== 'object' || !list) throw Error('Nous Portal did not provide an agent list.')
     const meta = record(list),
@@ -138,9 +150,12 @@ export class CloudManager {
         this.portal.assert(account)
       }
     }
-    const detail = agentsFrom(await read('agents', info?.has('status') ? 'status' : 'get')).find(
-      (a) => a.id === selected,
-    )
+    const [detailRaw, costRaw, teamRaw] = await Promise.all([
+      read('agents', info?.has('status') ? 'status' : 'get'),
+      read('agents', 'cost_estimate'),
+      read('team_gateway', 'status'),
+    ])
+    const detail = agentsFrom(detailRaw).find((a) => a.id === selected)
     if (detail) {
       for (const [key, value] of Object.entries(detail))
         if (
@@ -152,8 +167,8 @@ export class CloudManager {
           Object.assign(target, { [key]: value })
     }
     this.sleep.update([target])
-    target.cost = estimate(await read('agents', 'cost_estimate'))
-    Object.assign(target, teamStatus(await read('team_gateway', 'status')) ?? {})
+    target.cost = estimate(costRaw)
+    Object.assign(target, teamStatus(teamRaw) ?? {})
     return summary
   }
   /** The Portal's agent behind a gateway. Nothing without a Portal sign-in, an answer or a match. */
@@ -269,7 +284,7 @@ export class CloudManager {
       if (q.kind === 'review') {
         this.discard(owner)
         const { agent, action } = q.draft
-        const view = await this.list(account, signal, agent)
+        const view = await this.list(account, signal, agent, true)
         const target = view.agents.find((a) => a.id === agent)
         const checked = reviewCloud(q.draft, view.forms, view.agents)
         const key = account + '|' + checked.review.name.toLowerCase()
@@ -300,7 +315,7 @@ export class CloudManager {
         { action, name } = review
       if ((review.paid && q.paid !== true) || (action === 'destroy' && q.name !== name))
         throw Error('Review the impact and confirm this agent first.')
-      const current = await this.list(account, signal, agent)
+      const current = await this.list(account, signal, agent, true)
       if (this.snapshot(current, agent, action) !== item.snapshot || item.expires <= Date.now())
         throw Error(changed)
       const target = current.agents.find((a) => a.id === agent)

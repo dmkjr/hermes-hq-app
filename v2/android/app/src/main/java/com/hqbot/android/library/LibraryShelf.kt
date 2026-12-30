@@ -31,6 +31,7 @@ internal class ShelfState(private val host: LibraryHost, picker: Boolean = false
     var type by mutableStateOf("All types")
     var windows by mutableIntStateOf(1)
     var force by mutableStateOf(false)
+    var deepScan by mutableStateOf(false)
     var hidden by mutableStateOf(host.prefs.hidden())
     var hiddenOnly by mutableStateOf(false)
     var selection by mutableStateOf<List<LibraryFile>>(emptyList())
@@ -40,6 +41,7 @@ internal class ShelfState(private val host: LibraryHost, picker: Boolean = false
         profiles = owner
         windows = 1
         force = false
+        deepScan = false
         selection = emptyList()
         loader.refresh(true)
     }
@@ -68,6 +70,8 @@ internal class ShelfState(private val host: LibraryHost, picker: Boolean = false
     }
 }
 
+private val artifactDateFormat = DateTimeFormatter.ofLocalizedDate(FormatStyle.MEDIUM)
+
 private fun artifactDay(time: Long): String {
     if (time <= 0) return "Earlier"
     val date = Instant.ofEpochMilli(time).atZone(ZoneId.systemDefault()).toLocalDate()
@@ -75,7 +79,7 @@ private fun artifactDay(time: Long): String {
     return when (date) {
         today -> "Today"
         today.minusDays(1) -> "Yesterday"
-        else -> DateTimeFormatter.ofLocalizedDate(FormatStyle.MEDIUM).format(date)
+        else -> artifactDateFormat.format(date)
     }
 }
 
@@ -105,7 +109,7 @@ internal fun ArtifactsPage(host: LibraryHost, state: ShelfState, picker: TileBoa
     }
     load.read(owner) {
         val owners = if (owner == "all" && state.fixedOwner == null) host.client.bots else listOf(owner)
-        host.index.load(owners, reading.second, state.force) { partial ->
+        host.index.load(owners, reading.second, state.force, deepScan = state.deepScan) { partial ->
             withContext(Dispatchers.Main) {
                 if (reading == (state.profiles to state.windows) && !state.force &&
                     partial.scanned >= (load.result?.scanned ?: 0)) load.result = partial
@@ -246,6 +250,9 @@ internal fun ArtifactsPage(host: LibraryHost, state: ShelfState, picker: TileBoa
                 Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                     LibDetail(joinDetails("${shown.size} " + if (shown.size == 1) "item" else "items",
                         "${shelf.scanned} chats checked"), Modifier.weight(1f))
+                    if (shelf.hasDeep && !state.deepScan) TextButton(onClick = { state.deepScan = true; load.refresh() }) {
+                        Text("Deep scan")
+                    }
                     if (shelf.hasOlder) TextButton(onClick = { state.windows++; load.refresh() }) { Text("Older chats") }
                 }
             }

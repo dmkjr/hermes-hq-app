@@ -1,7 +1,9 @@
-import { randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { BrowserWindow, session } from 'electron'
+import { BrowserWindow } from 'electron'
+import { PartitionPool } from './tileWindow'
+
+const askPool = new PartitionPool('ask-')
 
 const origin = 'hq-plugin://ask'
 const policy =
@@ -50,7 +52,11 @@ export async function askText(
 ): Promise<{ value: string | null; stop: boolean }> {
   const tokens = await readFile(join(__dirname, 'dashboard-tokens.css'), 'utf8')
   if (parent.isDestroyed()) return { value: null, stop: false }
-  const own = session.fromPartition('ask-' + randomUUID(), { cache: false })
+  const { session: own, release } = await askPool.acquire()
+  if (parent.isDestroyed()) {
+    release()
+    return { value: null, stop: false }
+  }
   own.setPermissionRequestHandler((_c, _p, done) => done(false))
   own.setPermissionCheckHandler(() => false)
   const w = new BrowserWindow({
@@ -115,7 +121,7 @@ ${q.more ? `<p><input type="checkbox" id="more"> <label for="more">${escape(q.mo
     w.once('closed', () => {
       parent.removeListener('closed', gone)
       own.protocol.unhandle('hq-plugin')
-      void own.clearStorageData().catch(() => {})
+      release()
       resolve({ value: result, stop })
     })
     w.loadURL(origin + '/').then(() => {

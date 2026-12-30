@@ -103,9 +103,9 @@ export function Share({ bot, row, close }: { bot: Bot; row?:SessionRow; close?:(
 }
 
 export function Profile() {
-  const { host, prefs } = useHQ()
-  const [name, type] = useState(prefs.displayName || host?.name || '')
-  const [avatar, choose] = useState(prefs.avatar)
+  const hostName = useHQ((s) => s.host?.name)
+  const [name, type] = useState(() => get().prefs.displayName || hostName || '')
+  const [avatar, choose] = useState(() => get().prefs.avatar)
   const input = useRef<HTMLInputElement>(null)
   async function pick(file?: globalThis.File) {
     if (!file || !file.type.startsWith('image/')) return
@@ -164,7 +164,7 @@ export function Profile() {
           id="account-name"
           className="field"
           data-focus
-          placeholder={host?.name}
+          placeholder={hostName}
           maxLength={64}
           value={name}
           onChange={(e) => type(e.target.value)}

@@ -5,7 +5,7 @@ import { useWallpapers } from './wallpaper'
 import { useShallow } from 'zustand/react/shallow'
 import { isRemote } from './shared/availability'
 import { needsReauth } from './shared/gateways'
-import { conversationFrame } from './threadViews'
+import { conversationFrame, threadMeta } from './threadViews'
 import { chatLayout, narrowQuery, overlayQuery } from './shared/notifications'
 import { startReplyReader } from './replyReader'
 import { followGatewayVoice } from './gatewayVoiceSettings'
@@ -66,7 +66,9 @@ import {
   start,
   toggleInfo,
   useHQ,
+  type State,
 } from './store'
+import type { Bot } from './shared/types'
 import { useKanbanCards } from './components/KanbanCards'
 import { workspaceLabel } from './workspaceLabel'
 import { WorkspaceRail, ConfirmWorkspaceExit } from './components/WorkspaceRail'
@@ -268,6 +270,48 @@ function applyColors(value: string, dark: boolean, face?: HeadColor) {
   setVar('--on-accent', face === 'paper' ? 'var(--text)' : 'var(--on-solid)')
   setVar('--bot-color', value)
 }
+function ActiveChatPane({
+  chatKey,
+  bot,
+  showInfo,
+  covered,
+}: {
+  chatKey: string
+  bot: Bot
+  showInfo: boolean
+  covered: boolean
+}) {
+  const t = useHQ((s) => conversationFrame(s.threads[chatKey]))
+  if (!t) return null
+  return <ChatPane t={t} bot={bot} showInfo={showInfo} covered={covered} />
+}
+function ActiveInspector({ chatKey, bot, close }: { chatKey: string; bot: Bot; close: () => void }) {
+  const t = useHQ((s) => conversationFrame(s.threads[chatKey]))
+  if (!t) return null
+  return <Inspector bot={bot} t={t} close={close} />
+}
+function ActiveSessionDrawer({ chatKey, bot }: { chatKey: string; bot: Bot }) {
+  const t = useHQ((s) => threadMeta(s)[chatKey])
+  if (!t) return null
+  return <SessionDrawer bot={bot} t={t} />
+}
+function ActiveWorkPage({
+  route,
+  active,
+  showSearch,
+  panel,
+}: {
+  route: NonNullable<State['workspace']>
+  active: Bot
+  showSearch: boolean
+  panel?: boolean
+}) {
+  const t = useHQ((s) =>
+    route.page === 'activity' ? conversationFrame(s.threads[s.key]) : threadMeta(s)[s.key],
+  )
+  if (!t) return null
+  return <WorkPage route={route} active={active} t={t} showSearch={showSearch} panel={panel} />
+}
 function App() {
   useGatewayTheme()
   useWallpapers()
@@ -297,7 +341,8 @@ function App() {
     })),
   )
   const key = useHQ((s) => s.key),
-    t = useHQ((s) => conversationFrame(s.threads[s.key])),
+    hasThread = useHQ((s) => !!threadMeta(s)[s.key]),
+    browserScope = useHQ((s) => threadMeta(s)[s.key]?.browserScope),
     bot = useHQ((s) => s.bots.find((b) => b.id === s.active))
   const manage = useHQ((s) => s.manage),
     sidebarOpen = useHQ((s) => s.sidebarOpen),
@@ -312,10 +357,13 @@ function App() {
   const sessionPanel = useHQ((s) => s.sessionPanel)
   const sessionOrigin = useHQ((s) => s.sessionOrigin)
   const sessionsPage = workspace?.page === 'sessions'
-  const offline = useHQ((s) => s.status === 'offline' || (s.status==='connecting' && !!s.threads[s.key]?.cachedAt))
+  const offline = useHQ((s) => s.status === 'offline' || (s.status==='connecting' && !!threadMeta(s)[s.key]?.cachedAt))
   // The expanded request already offers Refresh chat in the same space.
-  const promptReconnect = useHQ(s=>s.host?.engine==='openclaw') && !workspace &&
-    t?.promptDisconnected && t.prompts[0] && !t.prompts[0].minimized
+  const promptReconnect = useHQ((s) => {
+    if (s.host?.engine !== 'openclaw' || s.workspace) return false
+    const meta = threadMeta(s)[s.key]
+    return !!(meta?.promptDisconnected && meta.prompts[0] && !meta.prompts[0].minimized)
+  })
   const reconnecting=useHQ(s=>s.status==='connecting')
   const offlineError = !reconnecting && error && !/^Reconnecting to /.test(error) ? error : undefined
   const offlineReauth = !!offlineError && isRemote(host) && needsReauth(offlineError)
@@ -500,7 +548,7 @@ function App() {
     return () => window.removeEventListener('keydown', onKey)
   }, [])
   if(window.hq?.utility)return <div className="utility-shell">
-    {bot&&t?<>{workspace&&<Suspense fallback={<div className="work-page"><div className="work-header window-drag" /><div className="work-canvas empty-state"><Spinner/></div></div>}><WorkPage route={workspace} active={bot} t={t} showSearch={false}/></Suspense>}
+    {bot&&hasThread?<>{workspace&&<Suspense fallback={<div className="work-page"><div className="work-header window-drag" /><div className="work-canvas empty-state"><Spinner/></div></div>}><ActiveWorkPage route={workspace} active={bot} showSearch={false}/></Suspense>}
       <ConfirmWorkspaceExit/>
       <Modals bot={bot}/>
     </>:<div className="empty-state"><Spinner/></div>}
@@ -514,10 +562,10 @@ function App() {
   } as CSSProperties
   return (
     <div
-      className={'shell' + (tabbed && bot && t ? ' tab-shell' + (mac ? ' mac-shell' : '') : '') + (railHidden?' rail-hidden':'')+ (!docked ? ' bots-overlay' : '') + (drawer ? ' drawer-visible' : '')}
+      className={'shell' + (tabbed && bot && hasThread ? ' tab-shell' + (mac ? ' mac-shell' : '') : '') + (railHidden?' rail-hidden':'')+ (!docked ? ' bots-overlay' : '') + (drawer ? ' drawer-visible' : '')}
       style={style}
     >
-      {bot && t ? (
+      {bot && hasThread ? (
         <>
           <WorkspaceRail compact={!docked} />
           {tabbed && <WindowTabs />}
@@ -535,9 +583,9 @@ function App() {
             {/* Keep one directory mounted across the full page, split view and narrow drawer. */}
             {(sessionsPage || sessionPanel) && (
               <Suspense fallback={<div className={(sessionsPage ? 'work-page' : 'sidebar') + ' sessions-surface empty-state'}><Spinner /></div>}>
-                <WorkPage
+                <ActiveWorkPage
                   route={sessionsPage ? workspace : { page: 'sessions', profile: bot.members ? 'default' : bot.id }}
-                  active={bot} t={t} showSearch={docked} panel={!sessionsPage}
+                  active={bot} showSearch={docked} panel={!sessionsPage}
                 />
               </Suspense>
             )}
@@ -548,7 +596,7 @@ function App() {
                 <Manage key={managed.id} bot={managed} />
               ) : noChat ? sessionOrigin ? <ChooseSessionBot /> : <EmptyChat docked={docked} /> : (
                 <>
-                  <ChatPane key={key} t={t} bot={bot} showInfo={showInfo} covered={covered} />
+                  <ActiveChatPane key={key} chatKey={key} bot={bot} showInfo={showInfo} covered={covered} />
                   {!bot.members && !reply && !drawer && !workspace && !browserOpen && (macOrWindows(platform) ? (
                     <SessionEdge
                       key={'edge-' + key}
@@ -558,9 +606,9 @@ function App() {
                       hide={toggleInfo}
                     />
                   ) : (
-                    <SessionDrawer key={'edge-' + key} bot={bot} t={t} />
+                    <ActiveSessionDrawer key={'edge-' + key} chatKey={key} bot={bot} />
                   ))}
-                  {browserOpen && t.browserScope ? (
+                  {browserOpen && browserScope ? (
                     <>
                       {overlay ? (
                         <button
@@ -571,7 +619,7 @@ function App() {
                       ) : (
                         <Resizer right browser />
                       )}
-                      <BrowserPane key={t.browserScope} bot={bot} scope={t.browserScope} overlay={overlay} />
+                      <BrowserPane key={browserScope} bot={bot} scope={browserScope} overlay={overlay} />
                     </>
                   ) : reply ? (
                     <>
@@ -598,7 +646,7 @@ function App() {
                         ) : (
                           <Resizer right />
                         )}
-                        <Inspector key={bot.id} bot={bot} t={t} close={toggleInfo} />
+                        <ActiveInspector key={bot.id} chatKey={key} bot={bot} close={toggleInfo} />
                       </>
                     )
                   )}
@@ -621,7 +669,7 @@ function App() {
                 </div>
               }
             >
-              <WorkPage route={workspace} active={bot} t={t} showSearch={docked} />
+              <ActiveWorkPage route={workspace} active={bot} showSearch={docked} />
             </Suspense>
           )}
           {monitor&&<Suspense fallback={null}><TileMonitor key={monitor.id} {...monitor}/></Suspense>}

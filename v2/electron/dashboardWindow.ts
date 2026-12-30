@@ -1,11 +1,11 @@
-import { randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { BrowserWindow, dialog, session, shell as system } from 'electron'
+import { BrowserWindow, dialog, shell as system } from 'electron'
 import { uiText } from '../src/shared/localization'
 import { windowWords } from '../src/shared/pluginPages'
 import { askText } from './askText'
 import { PageGate } from './pageGate'
+import { blockSessionDownloads, PartitionPool } from './tileWindow'
 import {
   dashboardOrigin,
   dashboardRoot,
@@ -93,6 +93,7 @@ const plain = (value: unknown, limit: number) =>
     ? value.replace(/[\x00-\x08\x0b-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g, ' ').slice(0, limit)
     : ''
 type Restart = { profile: string; plugin: string; label: string }
+const dashboardPool = new PartitionPool('dashboard-')
 export class DashboardWindows {
   private windows = new Map<string, BrowserWindow>()
   private styles = new Map<BrowserWindow, (look: Look) => void>()
@@ -131,12 +132,16 @@ export class DashboardWindows {
     }
     const parent = this.parent()
     if (!parent || parent.isDestroyed() || !current()) throw Error('Reopen this plugin from its Bot.')
-    const isolated = session.fromPartition('dashboard-' + randomUUID(), { cache: false })
+    const { session: isolated, release } = await dashboardPool.acquire()
+    if (parent.isDestroyed() || !current()) {
+      release()
+      throw Error('Reopen this plugin from its Bot.')
+    }
     isolated.setPermissionRequestHandler((_c, _p, done) => done(false))
     isolated.setPermissionCheckHandler(() => false)
     isolated.setDevicePermissionHandler(() => false)
     isolated.setDisplayMediaRequestHandler((_r, done) => done(null))
-    isolated.on('will-download', (e) => e.preventDefault())
+    blockSessionDownloads(isolated)
     isolated.webRequest.onBeforeRequest((d, done) =>
       done({ cancel: !d.url.startsWith(dashboardOrigin + '/') || d.resourceType === 'subFrame' }),
     )
@@ -427,7 +432,7 @@ export class DashboardWindows {
       this.styles.delete(w)
       isolated.protocol.unhandle('hq-plugin')
       isolated.webRequest.onBeforeRequest(null)
-      void isolated.clearStorageData().catch(() => {})
+      release()
     })
     // The bar and "Opening…" show while the plugin's own files are still on their way.
     let shown = false

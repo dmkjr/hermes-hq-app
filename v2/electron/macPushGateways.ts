@@ -48,6 +48,20 @@ type Open = { binding: Binding; writable: () => boolean; online: boolean; attemp
 
 const failed = 'Push registration could not be confirmed. Local alerts are still available.'
 const kinds = ['replies', 'approvals', 'questions'] as const
+const MAX_PUSH_CONCURRENCY = 3
+
+async function mapLimited<T, R>(items: T[], limit: number, work: (item: T, index: number) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length)
+  let next = 0
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++
+      results[i] = await work(items[i], i)
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker))
+  return results
+}
 const alerting = (alerts?: Alerts) =>
   alerts?.notifications === true && kinds.some((kind) => !alerts.disabledAlerts.includes(kind))
 function valid(value: unknown): value is Saved {
@@ -228,7 +242,7 @@ export class MacPushGateways {
   private applyAll(first?: string) {
     // The asking gateway goes first, so macOS asks for permission once.
     const rows = [...this.list()].sort((a, b) => Number(b.id === first) - Number(a.id === first))
-    return Promise.all(rows.map((row) => this.apply(row)))
+    return mapLimited(rows, MAX_PUSH_CONCURRENCY, (row) => this.apply(row))
   }
   status(id: string): MacPushOverview {
     const open = this.open.get(id)
@@ -260,18 +274,29 @@ export class MacPushGateways {
   async check(id: string): Promise<MacPushOverview> {
     const rows = this.list().filter((row) => this.able(row))
     if (!rows.length) throw Error('Connect to your gateway first.')
-    const results = await Promise.allSettled(
-      rows.map((row) => {
-        const open = this.open.get(row.id)
-        if (open) return open.binding.check()
-        const service = this.deps.connect(row.id)
-        return this.push
-          .supports(service.http, Object.fromEntries(this.rules(row.id)!.markers.map((m) => [m.profile, 0])))
-          .then((supported) => ({ supported }))
-          .finally(() => service.close())
-      }),
+    const results = await mapLimited<Gateway, PromiseSettledResult<{ supported?: boolean }>>(
+      rows,
+      MAX_PUSH_CONCURRENCY,
+      async (row) => {
+        try {
+          const open = this.open.get(row.id)
+          if (open) return { status: 'fulfilled', value: await open.binding.check() }
+          const service = this.deps.connect(row.id)
+          try {
+            const supported = await this.push.supports(
+              service.http,
+              Object.fromEntries(this.rules(row.id)!.markers.map((m) => [m.profile, 0])),
+            )
+            return { status: 'fulfilled', value: { supported } }
+          } finally {
+            service.close()
+          }
+        } catch (reason) {
+          return { status: 'rejected', reason }
+        }
+      },
     )
-    const supported = results.some((r) => r.status === 'fulfilled' && r.value.supported)
+    const supported = results.some((r) => r.status === 'fulfilled' && r.value.supported === true)
     const own = results[rows.findIndex((row) => row.id === id)] ?? results[0]
     if (!supported && own.status === 'rejected') throw own.reason
     return { ...this.status(id), supported }
@@ -291,10 +316,10 @@ export class MacPushGateways {
   /** After a launch or a wake: finish what a closed gateway could not confirm. */
   async reconcile() {
     try {
-      await Promise.all(
-        this.list()
-          .filter(({ id }) => !this.open.has(id))
-          .map((row) => this.apply(row)),
+      await mapLimited(
+        this.list().filter(({ id }) => !this.open.has(id)),
+        MAX_PUSH_CONCURRENCY,
+        (row) => this.apply(row),
       )
     } catch {
       /* A locked Keychain is reported by the page. */

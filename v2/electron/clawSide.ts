@@ -29,17 +29,23 @@ const sideDate = (raw: unknown) => {
   const n = typeof raw === 'number' ? raw : Date.parse(string(raw))
   return Number.isFinite(n) ? (n < 1e11 ? n * 1000 : n) : undefined
 }
+const sideKeep = 24
 type Exchange = { question: string; answer: string; at?: number }
+type ParsedExchange = { rawIndex: number; exchange: Exchange }
+type BagEntry = { answer: string; at?: number; count: number }
+type ExchangeBag = Map<string, BagEntry[]>
 type Confirmed = { id: string; question: string; answer: string; at?: number }
 type Uncertain = {
   question: string
-  baseline: Map<string, number>
+  baseline: ExchangeBag
   baselineKnown: boolean
   knownConfirmed: Set<string>
   refreshed: boolean
 }
 type Reconciliation = {
   turns: SideTurn[]
+  parsed: ParsedExchange[]
+  exchanges: Exchange[]
   reconciledIds: Set<string>
   matchedByRawIndex: Map<number, SideTurn>
   refreshedIds: Set<string>
@@ -51,31 +57,60 @@ const parseExchange = (raw: unknown): Exchange | undefined => {
   if (!question || !answer) return
   return { question, answer, at: sideDate(row.ts ?? row.answeredAtMs ?? row.createdAtMs) }
 }
-const exchangeKey = (e: Exchange) => JSON.stringify([e.question, e.answer, e.at ?? null])
+const parseTail = (rawExchanges: unknown[]): ParsedExchange[] => {
+  const parsed: ParsedExchange[] = []
+  const start = Math.max(0, rawExchanges.length - sideKeep)
+  for (let i = start; i < rawExchanges.length; i++) {
+    const exchange = parseExchange(rawExchanges[i])
+    if (exchange) parsed.push({ rawIndex: i, exchange })
+  }
+  return parsed
+}
+const bagKey = (answer: string, at?: number) => (at === undefined ? 'u' : String(at)) + ':' + answer.length
+const addToBag = (bag: ExchangeBag, answer: string, at?: number) => {
+  const k = bagKey(answer, at)
+  const list = bag.get(k)
+  if (!list) {
+    bag.set(k, [{ answer, at, count: 1 }])
+    return
+  }
+  const hit = list.find((item) => item.at === at && item.answer === answer)
+  if (hit) hit.count++
+  else list.push({ answer, at, count: 1 })
+}
+const cloneBag = (bag: ExchangeBag): ExchangeBag => {
+  const next: ExchangeBag = new Map()
+  for (const [k, list] of bag) next.set(k, list.map((item) => ({ ...item })))
+  return next
+}
+const takeFromBag = (bag: ExchangeBag, answer: string, at?: number): boolean => {
+  const list = bag.get(bagKey(answer, at))
+  if (!list) return false
+  const hit = list.find((item) => item.count > 0 && item.at === at && item.answer === answer)
+  if (!hit) return false
+  hit.count--
+  return true
+}
 const countQuestion = (exchanges: Exchange[], question: string) => {
-  const counts = new Map<string, number>()
+  const counts: ExchangeBag = new Map()
   for (const e of exchanges) {
     if (e.question !== question) continue
-    const k = exchangeKey(e)
-    counts.set(k, (counts.get(k) ?? 0) + 1)
+    addToBag(counts, e.answer, e.at)
   }
   return counts
 }
 const filterAdded = (
   exchanges: Exchange[],
   question: string,
-  baseline: Map<string, number>,
+  baseline: ExchangeBag,
   confirmed: readonly Confirmed[],
   knownConfirmed: ReadonlySet<string>,
 ): { added: { index: number; exchange: Exchange }[]; ambiguous: boolean } => {
-  const remaining = new Map(baseline)
+  const remaining = cloneBag(baseline)
   let added: { index: number; exchange: Exchange }[] = []
   for (const [index, e] of exchanges.entries()) {
     if (e.question !== question) continue
-    const k = exchangeKey(e)
-    const left = remaining.get(k) ?? 0
-    if (left > 0) remaining.set(k, left - 1)
-    else added.push({ index, exchange: e })
+    if (!takeFromBag(remaining, e.answer, e.at)) added.push({ index, exchange: e })
   }
   const relevant = confirmed.filter((c) => !knownConfirmed.has(c.id) && c.question === question)
   for (const c of relevant) {
@@ -107,11 +142,7 @@ export class ClawSideChats {
     uncertain: ReadonlyMap<string, Uncertain> = this.uncertain,
   ): Reconciliation {
     const turns = sourceTurns.map((t) => ({ ...t }))
-    const all: { rawIndex: number; exchange: Exchange }[] = []
-    for (const [rawIndex, raw] of rawExchanges.entries()) {
-      const exchange = parseExchange(raw)
-      if (exchange) all.push({ rawIndex, exchange })
-    }
+    const all = parseTail(rawExchanges)
     const exchanges = all.map((entry) => entry.exchange)
     const questionCounts = new Map<string, number>()
     for (const t of turns) {
@@ -143,7 +174,7 @@ export class ClawSideChats {
         refreshedIds.add(t.id)
       }
     }
-    return { turns, reconciledIds, matchedByRawIndex, refreshedIds }
+    return { turns, parsed: all, exchanges, reconciledIds, matchedByRawIndex, refreshedIds }
   }
   run(q: SideRequest, wire: Wire) {
     const key = JSON.stringify([q.profile, q.sid])
@@ -227,15 +258,12 @@ export class ClawSideChats {
       const rec = this.reconcile(turns, result.exchanges, sessionConfirmed, true)
       const entries: SideTurn[] = []
       const remainingConfirmed = rec.turns.filter((t) => !t.error && !rec.reconciledIds.has(t.id))
-      const start = Math.max(0, result.exchanges.length - 24)
-      for (let i = start; i < result.exchanges.length; i++) {
-        const matched = rec.matchedByRawIndex.get(i)
+      for (const { rawIndex, exchange } of rec.parsed) {
+        const matched = rec.matchedByRawIndex.get(rawIndex)
         if (matched) {
           entries.push(matched)
           continue
         }
-        const exchange = parseExchange(result.exchanges[i])
-        if (!exchange) continue
         const { question, answer, at } = exchange
         const index = remainingConfirmed.findIndex(
           (t) => t.question === question && t.answer === answer && t.at === at,
@@ -259,7 +287,7 @@ export class ClawSideChats {
     const selection = retry?.selection ?? (q.action === 'ask' ? string(q.selection).trim() : '')
     if (!question || question.length > sideLimit || selection.length > selectionLimit)
       throw Error('Use a question of up to 400 characters and a selection of up to 16,000.')
-    let baseline = new Map<string, number>()
+    let baseline: ExchangeBag = new Map()
     let baselineKnown = false
     let knownConfirmed = new Set<string>()
     let pendingRec: Reconciliation | undefined
@@ -271,10 +299,9 @@ export class ClawSideChats {
           if (Array.isArray(state.exchanges)) {
             const rec = this.reconcile(turns, state.exchanges, sessionConfirmed, false)
             if (rec.reconciledIds.has(retry!.id)) return save(rec.turns, undefined, rec)
-            const exchanges = state.exchanges.map(parseExchange).filter((e): e is Exchange => !!e)
             const shared = rec.turns.filter((t) => this.uncertain.get(t.id)?.question === question).length > 1
             const { added, ambiguous } = priorUncertain.baselineKnown
-              ? filterAdded(exchanges, question, priorUncertain.baseline, sessionConfirmed, priorUncertain.knownConfirmed)
+              ? filterAdded(rec.exchanges, question, priorUncertain.baseline, sessionConfirmed, priorUncertain.knownConfirmed)
               : { added: [], ambiguous: false }
             if (!priorUncertain.baselineKnown || shared || ambiguous || added.length > 0 || !priorUncertain.refreshed)
               throw Error(refreshBeforeRetry)
@@ -297,10 +324,10 @@ export class ClawSideChats {
       try {
         const state = await wire.request('sessions.companion.state', params, 15000)
         if (Array.isArray(state.exchanges)) {
-          const exchanges = state.exchanges.map(parseExchange).filter((e): e is Exchange => !!e)
+          const exchanges = parseTail(state.exchanges).map((entry) => entry.exchange)
           baseline = countQuestion(exchanges, question)
           baselineKnown = true
-          const baselinePool = new Map(baseline)
+          const baselinePool = cloneBag(baseline)
           const sessionIds = new Set(sessionConfirmed.map((c) => c.id))
           const confirmedCandidates = [
             ...sessionConfirmed,
@@ -311,12 +338,7 @@ export class ClawSideChats {
           // Only exclude confirmations demonstrably represented (exact timestamp + answer) in baseline.
           for (const c of confirmedCandidates) {
             if (c.question !== question || c.at === undefined) continue
-            const k = exchangeKey({ question: c.question, answer: c.answer, at: c.at })
-            const left = baselinePool.get(k) ?? 0
-            if (left > 0) {
-              baselinePool.set(k, left - 1)
-              knownConfirmed.add(c.id)
-            }
+            if (takeFromBag(baselinePool, c.answer, c.at)) knownConfirmed.add(c.id)
           }
         }
       } catch { /* Without a baseline, any timeout/disconnect stays strictly unconfirmed. */ }

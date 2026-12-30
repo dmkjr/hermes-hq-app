@@ -19,6 +19,10 @@ export const pageLimit = 512 * KB
 // Formats the system cannot shrink here go over as they are, when small.
 const rawLimit = 3 * MB
 const keepFiles = 400
+const maxLruItems = 64
+const maxLruBytes = 32 * MB
+
+type LruEntry = { stamp: string; value: ArtifactThumbnail; bytes: number; touched: number }
 
 type Source = { size: number; stamp: string; read: (limit: number) => Promise<Uint8Array> }
 type Saved = { stamp: string; value: ArtifactThumbnail }
@@ -44,8 +48,37 @@ export function reasonablePicture(data: Buffer) {
 export class ArtifactThumbnails {
   private reads = new AttachmentQueue(4)
   private pending = new Map<string, Promise<ArtifactThumbnail | undefined>>()
+  private cache = new Map<string, LruEntry>()
+  private cacheBytes = 0
   private saves = 0
   constructor(private deps: ThumbnailDeps) {}
+
+  private getLru(id: string): LruEntry | undefined {
+    const hit = this.cache.get(id)
+    if (!hit) return undefined
+    this.cache.delete(id)
+    this.cache.set(id, hit)
+    return hit
+  }
+
+  private putLru(id: string, stamp: string, value: ArtifactThumbnail) {
+    const bytes = Buffer.byteLength(value.data) + 64
+    if (bytes > maxLruBytes) return
+    const prev = this.cache.get(id)
+    if (prev) {
+      this.cacheBytes -= prev.bytes
+      this.cache.delete(id)
+    }
+    while (this.cache.size >= maxLruItems || this.cacheBytes + bytes > maxLruBytes) {
+      const oldestKey = this.cache.keys().next().value
+      if (oldestKey === undefined) break
+      const oldest = this.cache.get(oldestKey)!
+      this.cacheBytes -= oldest.bytes
+      this.cache.delete(oldestKey)
+    }
+    this.cache.set(id, { stamp, value, bytes, touched: Date.now() })
+    this.cacheBytes += bytes
+  }
 
   get(ref: ArtifactRef): Promise<ArtifactThumbnail | undefined> {
     const { profile, sid, path } = ref ?? {}
@@ -74,11 +107,15 @@ export class ArtifactThumbnails {
 
   private async load(ref: ArtifactRef, id: string): Promise<ArtifactThumbnail | undefined> {
     const file = new SealedFile<Saved>(this.deps.root, this.deps.cipher, id)
-    let saved: Saved | undefined
-    try {
-      saved = file.read()
-    } catch {
-      // A locked or damaged copy is only a cache miss.
+    const mem = this.getLru(id)
+    let saved: Saved | undefined = mem ? { stamp: mem.stamp, value: mem.value } : undefined
+    if (!saved) {
+      try {
+        saved = file.peek()
+        if (saved && saved.stamp) this.putLru(id, saved.stamp, saved.value)
+      } catch {
+        // A locked or damaged copy is only a cache miss.
+      }
     }
     let source: Source | undefined
     try {
@@ -95,13 +132,19 @@ export class ArtifactThumbnails {
     }
     if (!source) return
     if (saved && source.stamp && saved.stamp === source.stamp) {
-      void utimes(join(this.deps.root, id + '.bin'), new Date(), new Date()).catch(() => {})
+      const now = Date.now()
+      const hit = this.cache.get(id)
+      if (!hit || now - hit.touched > 60_000) {
+        if (hit) hit.touched = now
+        void utimes(join(this.deps.root, id + '.bin'), new Date(now), new Date(now)).catch(() => {})
+      }
       return saved.value
     }
     const value = await this.draw(ref.path, source)
     if (!value) return
+    if (source.stamp) this.putLru(id, source.stamp, value)
     try {
-      file.save({ stamp: source.stamp, value })
+      await file.saveAsync({ stamp: source.stamp, value })
       if (++this.saves % 25 === 1) void this.prune()
     } catch {
       // Without secure storage the picture only lives in memory.

@@ -154,6 +154,7 @@ class WebLinkPreviews private constructor(
             flights.clear()
         }
         scope.cancel()
+        (transport as? Closeable)?.close()
     }
 
     companion object {

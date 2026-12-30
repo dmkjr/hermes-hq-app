@@ -1,0 +1,11 @@
+{
+  "for": [
+    "ios",
+    "mac",
+    "windows"
+  ],
+  "kind": "improved",
+  "title": "Faster chats, lower memory and calmer idle use",
+  "detail": "HQ now pauses background work while hidden, loads long chats and project lists with fewer reads, and keeps memory steady during long sessions.",
+  "test": "Open a busy project, stream a long reply, and switch between chats and tabs. Check that scrolling stays smooth and idle CPU stays low."
+}

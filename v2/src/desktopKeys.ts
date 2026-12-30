@@ -1,17 +1,20 @@
 import {macOrWindows} from './shared/computer'
 import {canReturnToSearch,returnToSearch} from './searchReturn'
-import {useEffect,useMemo,useState} from 'react'
+import {useEffect,useMemo,useRef,useState} from 'react'
 import {flushSync} from 'react-dom'
+import {useShallow} from 'zustand/react/shallow'
 import {placeNumber,stepTextSize,type DesktopMenu} from './shared/desktop'
-import {isDivider,visibleRail} from './shared/rail'
+import {isDivider,kanbanKey,visibleRail} from './shared/rail'
 import {keyFor} from './shared/identity'
 import {openNewChat} from './components/ChatKeys'
 import {openRail,railItem} from './rail'
-import {get,useHQ,command,modal,current,closeBrowser,closeReply,guardBotInfo,requestCloseBotInfo,toggleInfo,interrupt,set,selectBot,navigate,toast,workProfile,pref} from './store'
+import {get,hasUnread,useHQ,command,modal,current,closeBrowser,closeReply,guardBotInfo,requestCloseBotInfo,toggleInfo,interrupt,set,selectBot,navigate,toast,workProfile,pref} from './store'
 import {canUseMicrophone,canOpenWork} from './shared/availability'
 import {readOnlyMessage} from './shared/readOnly'
 import {pageCommand} from './pageCommands'
 import {chatMenuAction,chatMenuState,useChatRow,watchChatRow} from './chatMenu'
+import {readsAloud} from './shared/voicePreferences'
+import {threadMeta} from './threadViews'
 
 function textField(active:Element|null){
  return active instanceof HTMLTextAreaElement || active instanceof HTMLInputElement ||
@@ -262,7 +265,15 @@ function titleDoubleClick(event:MouseEvent) {
 }
 
 export function useDesktopKeys(){
- const prefs=useHQ(s=>s.prefs)
+ const prefs=useHQ(useShallow(s=>({
+   hideRecentDock:s.prefs.hideRecentDock,
+   newChatMode:s.prefs.newChatKey?.mode,
+   workspacePins:s.prefs.workspacePins,
+   nativePins:s.prefs.nativePins,
+   railLayout:s.prefs.railLayout,
+   kanban:s.prefs.appearance[kanbanKey],
+   canMemo:canUseMicrophone(s.host,s.prefs),
+ })))
  const host=useHQ(s=>s.host)
  const page=useHQ(s=>s.workspace?.page)
  const bots=useHQ(s=>s.bots)
@@ -270,8 +281,36 @@ export function useDesktopKeys(){
  const ready=useHQ(s=>s.status!=='connecting'||s.bots.length>0)
  const [editing,mark]=useState(false)
  const row=useChatRow()
- // Compared as text: a streaming reply must not redraw the app shell.
- const chat=useHQ(s=>JSON.stringify(chatMenuState(s,row)))
+ // Memoize inputs against threadMeta so streaming deltas & draft keystrokes
+ // never re-run chatMenuState() or JSON.stringify().
+ const chatCache=useRef<{inputs:unknown[];json:string|undefined}>({inputs:[],json:undefined})
+ const chat=useHQ(s=>{
+   const meta=s.noChat||s.workspace||s.manage||!s.bots.length?undefined:threadMeta(s)[s.key]
+   const covered=!!(s.modal||s.gatewayOpen||s.discardWork)
+   const bot=meta&&!covered?s.bots.find(b=>b.id===s.active):undefined
+   const inputs=[
+     meta,
+     bot,
+     covered,
+     s.key,
+     s.host,
+     s.status,
+     s.recording,
+     s.liveTalkKey,
+     row.key,
+     row.row,
+     canUseMicrophone(s.host,s.prefs),
+     bot?hasUnread(bot,s.prefs):false,
+     readsAloud(s.prefs),
+   ]
+   const prev=chatCache.current
+   if(prev.inputs.length===inputs.length&&inputs.every((v,i)=>Object.is(v,prev.inputs[i]))){
+     return prev.json
+   }
+   const next=meta&&bot&&!covered?JSON.stringify(chatMenuState(s,row)):undefined
+   chatCache.current={inputs,json:next}
+   return next
+ })
  const chatMenu=useMemo(()=>chat?JSON.parse(chat) as DesktopMenu['chat']:undefined,[chat])
  const recordingShortcut=useHQ(s=>s.recordingShortcut)
  useEffect(()=>{
@@ -296,15 +335,21 @@ export function useDesktopKeys(){
        window.removeEventListener('dblclick',titleDoubleClick)
     }
  },[])
+ const railPrefs=useMemo(()=>({
+   workspacePins:prefs.workspacePins,
+   nativePins:prefs.nativePins,
+   railLayout:prefs.railLayout,
+   appearance:prefs.kanban===undefined?undefined:{[kanbanKey]:prefs.kanban},
+ }),[prefs.workspacePins,prefs.nativePins,prefs.railLayout,prefs.kanban])
  const recent=prefs.hideRecentDock?[]:bots.filter(b=>!b.hidden).sort((a,b)=>b.lastActive-a.lastActive)
  const entries=recent.slice(0,2)
  const firstBot=recent.find(b=>!b.members)
  if(firstBot&&!entries.includes(firstBot))entries.push(firstBot)
  const menu:DesktopMenu={ready,editing,recordingShortcut,recent:entries.map(b=>({id:b.id,label:b.name,room:!!b.members})),talk,chat:chatMenu,tasks:page==='tasks',terminal:page==='terminal',
     canUseTasks:canOpenWork(host,'tasks'),canUseFavorites:canOpenWork(host,'quick-actions'),
-    canMemo:canUseMicrophone(host,prefs),
-    botChat:prefs.newChatKey?.mode==='botChat',
-    places:visibleRail(prefs,host).filter(id=>!isDivider(id)).map(id=>({id,label:railItem(id).label}))}
+    canMemo:prefs.canMemo,
+    botChat:prefs.newChatMode==='botChat',
+    places:visibleRail(railPrefs,host).filter(id=>!isDivider(id)).map(id=>({id,label:railItem(id).label}))}
  const signature=JSON.stringify(menu)
  useEffect(()=>{if(window.hq&&!window.hq.utility)void window.hq.call('desktopMenu',menu).catch(toast)},[signature])
 }

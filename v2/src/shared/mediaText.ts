@@ -50,20 +50,20 @@ function deliverable(path: string, explicit: boolean, inferred = false) {
 
 type Media = { text: string; paths: string[]; folders?: Set<string> }
 export function assistantMedia(text: string, streaming = false): Media {
-  const { places: _, ...media } = splitMedia(text, streaming, false)
+  const { places: _, ...media } = splitMedia(text, streaming, false, false)
   return media
 }
 
 // Also say where each file belongs in the cleaned text, so a reply can show a
 // picture beneath the words that introduce it.
 export function placedMedia(text: string) {
-  return splitMedia(text, false, false)
+  return splitMedia(text, false, false, true)
 }
 
 // Text-only transports cannot open attachments. Keep the filename in the reply
 // without handing a path to the renderer or the local file service.
 export function mediaWords(text: string, streaming = false): string {
-  return splitMedia(text, streaming, true).text
+  return splitMedia(text, streaming, true, false).text
 }
 
 function filename(path: string) {
@@ -81,6 +81,7 @@ function webFile(path: string, namesOnly: boolean) {
 // would split a code block, a table or an indented list item into two documents.
 function placeFiles(lines: string[], fenced: boolean[], found: Map<string, number>) {
   const places = new Map<string, number>()
+  if (!found.size) return places
   const starts = lineStarts(lines)
   const end = starts.at(-1)!
   // Links and footnotes can be defined in a later paragraph of the same text.
@@ -89,7 +90,13 @@ function placeFiles(lines: string[], fenced: boolean[], found: Map<string, numbe
     let at = end
     for (let i = line + 1; !whole && i < lines.length; i++) {
       if (fenced[i] || lines[i - 1].trim()) continue
-      const next = lines.slice(i).find((l) => l.trim())
+      let next = ''
+      for (let j = i; j < lines.length; j++) {
+        if (lines[j].trim()) {
+          next = lines[j]
+          break
+        }
+      }
       if (next && /^\s/.test(next)) continue
       at = starts[i]
       break
@@ -99,8 +106,18 @@ function placeFiles(lines: string[], fenced: boolean[], found: Map<string, numbe
   return places
 }
 
-function splitMedia(text: string, streaming: boolean, namesOnly: boolean): Media & { places: Map<string, number> } {
-  if (!/[\/\\]|media:|::preview\{|\[Preview:/i.test(text)) return { text, paths: [], places: new Map() }
+// Fast-path superset: a non-fenced line without any of these markers or media
+// extensions cannot match any delivery directive, preview tag or inferred media path.
+const lineHasMediaCandidate =
+  /media:|::preview\{|\[Preview:|@(?:file|image|folder):|\.(?:png|jpe?g|gif|webp|bmp|avif|heic|heif|tiff?|mp4|mov|m4v)(?=$|[\s`"'*_,;:.!?)\]}])/i
+
+function splitMedia(
+  text: string,
+  streaming: boolean,
+  namesOnly: boolean,
+  needPlaces = !namesOnly,
+): Media & { places: Map<string, number> } {
+  if (!lineHasMediaCandidate.test(text)) return { text, paths: [], places: new Map() }
   const paths = new Map<string, number>()
   // Prefer a dedicated delivery line over an earlier mention in prose.
   const alone = new Set<string>()
@@ -113,7 +130,7 @@ function splitMedia(text: string, streaming: boolean, namesOnly: boolean): Media
       if (!paths.has(path) || (standalone && !alone.has(path))) paths.set(path, index)
       if (standalone) alone.add(path)
     }
-    fenced.push(!!fence)
+    if (needPlaces) fenced.push(!!fence)
     const edge = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1]
     if (fence) {
       if (edge?.startsWith(fence) && line.trim() === edge) fence = ''
@@ -124,6 +141,7 @@ function splitMedia(text: string, streaming: boolean, namesOnly: boolean): Media
       return line
     }
     if (/^(?:    |\t)/.test(line)) return line
+    if (!lineHasMediaCandidate.test(line)) return line
     const last = streaming && index === lines.length - 1
     if (last && /^\s*(?:::preview\{|@(?:image|file|folder):)/.test(line)) return ''
     const preview = /^\s*::preview\{([^}\n]*)\}\s*$/.exec(line)
@@ -183,8 +201,8 @@ function splitMedia(text: string, streaming: boolean, namesOnly: boolean): Media
   })
   return {
     text: shown.join('\n'),
-    paths: [...paths.keys()],
-    places: placeFiles(shown, fenced, paths),
+    paths: namesOnly ? [] : [...paths.keys()],
+    places: !namesOnly && needPlaces ? placeFiles(shown, fenced, paths) : new Map(),
     ...(folders.size ? { folders } : {}),
   }
 }

@@ -2,6 +2,7 @@ import * as http from 'node:http'
 import * as https from 'node:https'
 import { isIP } from 'node:net'
 import * as tls from 'node:tls'
+import { clearProxyRuleCache } from './networkProxy'
 
 type ElectronNetResponse = {
   statusCode: number
@@ -10,6 +11,7 @@ type ElectronNetResponse = {
   on(event: 'end', listener: () => void): void
   on(event: 'error', listener: (error: Error) => void): void
   on(event: 'aborted', listener: () => void): void
+  pause?(): void
   resume?(): void
 }
 
@@ -37,14 +39,33 @@ export type SystemNetworkDeps = {
     resolveProxy(url: string): Promise<string>
     fetch(input: string | Request, init?: RequestInit & { bypassCustomProtocolHandlers?: boolean }): Promise<Response>
   }
-  net: { request: Function }
+  net: { request: Function; online?: boolean }
+  powerMonitor?: {
+    on(event: 'resume', listener: () => void): unknown
+    removeListener?(event: 'resume', listener: () => void): unknown
+    off?(event: 'resume', listener: () => void): unknown
+  }
 }
 
 const DEFAULT_PROXY_TIMEOUT_MS = 15_000
+const PROXY_CACHE_TTL_MS = 20_000
+const PROXY_CACHE_MAX = 256
 const LOOPBACK_IPV4 = /^127(?:\.\d{1,3}){3}$/
 
 let activeDeps: SystemNetworkDeps | undefined
 let baseFetch: typeof fetch | undefined
+let proxyCacheEpoch = 0
+let lastKnownOnline: boolean | undefined
+let detachPowerMonitor: (() => void) | undefined
+const proxyCache = new Map<string, { value: string; expiresAt: number }>()
+const proxyInFlight = new Map<string, Promise<string>>()
+
+export function clearSystemProxyCache(): void {
+  proxyCacheEpoch++
+  proxyCache.clear()
+  proxyInFlight.clear()
+  clearProxyRuleCache()
+}
 
 function abortError(reason?: unknown): Error {
   if (reason instanceof Error) return reason
@@ -233,6 +254,7 @@ function netRequestManual(
         resolve(new Response(null, { status: res.statusCode, headers: responseHeaders }))
         return
       }
+      let paused = false
       const stream = new ReadableStream<Uint8Array>({
         start(controller) {
           streamController = controller
@@ -240,6 +262,10 @@ function netRequestManual(
             if (!streamController) return
             try {
               streamController.enqueue(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength))
+              if ((streamController.desiredSize ?? 1) <= 0 && !paused) {
+                paused = true
+                res.pause?.()
+              }
             } catch {
               streamController = undefined
             }
@@ -252,7 +278,7 @@ function netRequestManual(
             try {
               ctrl.close()
             } catch {
-              // Stream already cancelled.
+              // Stream already closed or cancelled.
             }
           })
           res.on('error', (error) => {
@@ -263,6 +289,12 @@ function netRequestManual(
             cleanup()
             fail(abortError(signal?.reason ?? 'The response was aborted.'))
           })
+        },
+        pull() {
+          if (paused) {
+            paused = false
+            res.resume?.()
+          }
         },
         cancel() {
           streamController = undefined
@@ -333,7 +365,19 @@ export function installSystemCACertificates(): number {
 }
 
 export function installSystemNetwork(deps: SystemNetworkDeps): void {
+  detachPowerMonitor?.()
+  detachPowerMonitor = undefined
+  clearSystemProxyCache()
+  lastKnownOnline = typeof deps.net.online === 'boolean' ? deps.net.online : undefined
   activeDeps = deps
+  if (deps.powerMonitor) {
+    const onResume = () => clearSystemProxyCache()
+    deps.powerMonitor.on('resume', onResume)
+    detachPowerMonitor = () => {
+      if (deps.powerMonitor?.off) deps.powerMonitor.off('resume', onResume)
+      else deps.powerMonitor?.removeListener?.('resume', onResume)
+    }
+  }
   if (globalThis.fetch !== systemFetch) {
     baseFetch = globalThis.fetch
     globalThis.fetch = systemFetch as typeof fetch
@@ -341,6 +385,10 @@ export function installSystemNetwork(deps: SystemNetworkDeps): void {
 }
 
 export function resetSystemNetwork(): void {
+  detachPowerMonitor?.()
+  detachPowerMonitor = undefined
+  clearSystemProxyCache()
+  lastKnownOnline = undefined
   activeDeps = undefined
   if (baseFetch && globalThis.fetch === systemFetch) {
     globalThis.fetch = baseFetch
@@ -357,13 +405,52 @@ export async function resolveSystemProxy(url: string): Promise<string> {
   else if (parsed.protocol === 'wss:') parsed.protocol = 'https:'
   else if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return 'DIRECT'
   if (isLoopbackHost(parsed.hostname)) return 'DIRECT'
-  try {
-    // Strip query parameters and fragments so tickets or tokens never reach PAC scripts.
-    const resolved = await deps.session.resolveProxy(parsed.origin + parsed.pathname)
-    return typeof resolved === 'string' && resolved.trim() ? resolved.trim() : 'DIRECT'
-  } catch {
-    return 'DIRECT'
+
+  const onlineNow = deps.net.online
+  if (typeof onlineNow === 'boolean') {
+    if (lastKnownOnline !== undefined && lastKnownOnline !== onlineNow) {
+      clearSystemProxyCache()
+    }
+    lastKnownOnline = onlineNow
   }
+
+  // Strip query parameters and fragments so tickets or tokens never reach PAC scripts.
+  const key = parsed.origin + parsed.pathname
+  const now = Date.now()
+  const cached = proxyCache.get(key)
+  if (cached) {
+    if (cached.expiresAt > now) {
+      proxyCache.delete(key)
+      proxyCache.set(key, cached)
+      return cached.value
+    }
+    proxyCache.delete(key)
+  }
+
+  const pending = proxyInFlight.get(key)
+  if (pending) return pending
+
+  const epoch = proxyCacheEpoch
+  const flight = (async () => {
+    try {
+      const resolved = await deps.session.resolveProxy(key)
+      const value = typeof resolved === 'string' && resolved.trim() ? resolved.trim() : 'DIRECT'
+      if (epoch === proxyCacheEpoch && activeDeps === deps) {
+        proxyCache.delete(key)
+        proxyCache.set(key, { value, expiresAt: Date.now() + PROXY_CACHE_TTL_MS })
+        while (proxyCache.size > PROXY_CACHE_MAX) {
+          proxyCache.delete(proxyCache.keys().next().value!)
+        }
+      }
+      return value
+    } catch {
+      return 'DIRECT'
+    }
+  })().finally(() => {
+    if (proxyInFlight.get(key) === flight) proxyInFlight.delete(key)
+  })
+  proxyInFlight.set(key, flight)
+  return flight
 }
 
 function parseHttpProxyEntry(proxyRule: string): { scheme: 'http' | 'https'; host: string; port: number } | undefined {

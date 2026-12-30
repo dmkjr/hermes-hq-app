@@ -28,11 +28,28 @@ export function wakePhrases(value: string) {
     throw Error('Use up to 32 wake phrases, each at most 64 characters.')
   return triggers
 }
+const settle = <T,>(fn: () => Promise<T>) =>
+  fn().then(
+    (value) => ({ ok: true as const, value }),
+    (error: unknown) => ({ ok: false as const, error }),
+  )
 export async function speech(p: Page) {
   p.watch('voicewake.changed', 'voicewake.routing.changed', 'config.changed', 'talk.mode', 'talk.voice.change')
-  const base = await optionalConfig(p)
+  const canWake = p.can('voicewake.get')
+  const [baseRes, ttsRes, catalogRes, currentRes, voiceRes, wakeRes, routingRes] = await Promise.all([
+    settle(() => optionalConfig(p)),
+    settle(() => p.optional('tts.status')),
+    settle(() => p.optional('talk.catalog')),
+    settle(() => p.optional('talk.config')),
+    settle(() => p.optional('talk.voice.get')),
+    settle(() => p.optional('voicewake.get')),
+    canWake ? settle(() => p.optional('voicewake.routing.get')) : Promise.resolve({ ok: true as const, value: undefined }),
+  ])
+  if (!baseRes.ok) throw baseRes.error
+  const base = baseRes.value
   await p.part('Speech', async () => {
-    const data = await p.optional('tts.status')
+    if (!ttsRes.ok) throw ttsRes.error
+    const data = ttsRes.value
     if (!data && !base) return
     const speech = record(base?.value.tts)
     const provider = text(speech.provider || data?.provider)
@@ -94,9 +111,12 @@ export async function speech(p: Page) {
     ])
   })
   await p.part('Talk', async () => {
-    const catalog = await p.optional('talk.catalog')
-    const current = await p.optional('talk.config')
-    const voice = await p.optional('talk.voice.get')
+    if (!catalogRes.ok) throw catalogRes.error
+    if (!currentRes.ok) throw currentRes.error
+    if (!voiceRes.ok) throw voiceRes.error
+    const catalog = catalogRes.value
+    const current = currentRes.value
+    const voice = voiceRes.value
     if (!catalog && !base && !current && !voice) return
     const talk = record(base?.value.talk ?? at(current, 'config', 'talk')),
       rt = record(talk.realtime)
@@ -203,9 +223,11 @@ export async function speech(p: Page) {
       ])
   })
   await p.part('Voice wake', async () => {
-    const wake = await p.optional('voicewake.get')
+    if (!wakeRes.ok) throw wakeRes.error
+    const wake = wakeRes.value
     if (!wake) return
-    const routing = record((await p.optional('voicewake.routing.get'))?.config)
+    if (!routingRes.ok) throw routingRes.error
+    const routing = record(routingRes.value?.config)
     const phrases = strings(wake.triggers)
     p.group('Wake words', [
       row(

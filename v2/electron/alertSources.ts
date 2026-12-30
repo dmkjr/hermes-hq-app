@@ -25,6 +25,8 @@ export function hermesAlerts(
   const owners = new Map<string, string>()
   const working = new Set<string>()
   const readers = new Set<GatewayClient>()
+  const pooled = new Map<string, { client: GatewayClient; refs: number }>()
+  let closed = false
   let bots: Bot[] = [],
     rosterAt = 0,
     dirty = true
@@ -67,6 +69,7 @@ export function hermesAlerts(
       for (const [id, { status }] of live) if (rank[status]) working.add(id)
       const chats: AlertChat[] = []
       const own = new Set<string>()
+      const activeTips = new Set<string>()
       for (const bot of bots) {
         const row = profiles.rows.get(bot.id)
         const main = row?.canonical_session
@@ -77,6 +80,7 @@ export function hermesAlerts(
         const current = ids.map((id) => live.get(id)).find((state) => state && rank[state.status])
         for (const id of ids) own.add(id)
         tips.set(main.id, ids[0])
+        activeTips.add(main.id)
         chats.push({
           sid: main.id,
           profile: bot.id,
@@ -87,6 +91,8 @@ export function hermesAlerts(
           waiting: current?.status === 'waiting',
         })
       }
+      for (const key of tips.keys()) if (!activeTips.has(key)) tips.delete(key)
+      while (tips.size > 500) tips.delete(tips.keys().next().value!)
       const shown = new Set(bots.map((b) => b.id))
       for (const [sid, { status, at, preview, source }] of live) {
         const profile = owners.get(sid)
@@ -107,16 +113,24 @@ export function hermesAlerts(
     // A roster preview does not say who wrote it. A turn that failed, or one Bot
     // answering another, must not read as a reply for the person.
     async verify({ profile, sid }) {
+      if (closed) return
       const id = tips.get(sid) ?? sid
-      const own = profile === 'default' ? undefined : connect?.(profile)
-      if (profile !== 'default' && !own) return
-      if (own) {
-        readers.add(own)
-        own.start()
-        own.drain()
+      let entry: { client: GatewayClient; refs: number } | undefined
+      if (profile !== 'default') {
+        entry = pooled.get(profile)
+        if (!entry) {
+          const own = connect?.(profile)
+          if (!own) return
+          entry = { client: own, refs: 0 }
+          pooled.set(profile, entry)
+          readers.add(own)
+          own.start()
+          own.drain()
+        }
+        entry.refs++
       }
       try {
-        const page = await readTranscriptPage(own ?? client, id, 48)
+        const page = await readTranscriptPage(entry?.client ?? client, id, 48)
         if (
           page.available === false ||
           page.reset ||
@@ -126,9 +140,13 @@ export function hermesAlerts(
           return
         return finishedReply(toMessages(page.rows))
       } finally {
-        if (own) {
-          readers.delete(own)
-          own.kill()
+        if (entry) {
+          entry.refs--
+          if (entry.refs <= 0) {
+            if (pooled.get(profile) === entry) pooled.delete(profile)
+            readers.delete(entry.client)
+            entry.client.kill()
+          }
         }
       }
     },
@@ -136,8 +154,11 @@ export function hermesAlerts(
       dirty = true
     },
     close: () => {
+      closed = true
       client.kill()
+      pooled.clear()
       for (const reader of readers) reader.kill()
+      readers.clear()
     },
   }
 }
@@ -158,12 +179,19 @@ export function clawAlerts(
 ): AlertSource {
   let bots: Bot[] = []
   let listening = false
+  let rosterDirty = true
+  let rosterAt = 0
   const receive = (name: string, payload: Record<string, unknown>) => {
     if (name === 'connection.closed') {
       listening = false
+      rosterDirty = true
       return changed()
     }
-    if (name === 'connection.gap' || name === 'sessions.changed') return changed()
+    if (name === 'connection.gap' || name === 'agents.changed' || name === 'roster.changed') {
+      rosterDirty = true
+      return changed()
+    }
+    if (name === 'sessions.changed') return changed()
     const asks = /^(?:(?:exec|plugin|openclaw)\.approval|question)\.(requested|removed|resolved)$/.exec(name)
     if (!asks && name !== 'session.approval') return
     const over = asks ? asks[1] !== 'requested' : payload.phase === 'terminal'
@@ -194,7 +222,16 @@ export function clawAlerts(
   }
   return {
     async read() {
-      bots = named(await chat.roster({})).filter((b) => !b.hidden)
+      if (rosterDirty || !bots.length || Date.now() - rosterAt >= rosterGap) {
+        rosterDirty = false
+        try {
+          bots = named(await chat.roster({})).filter((b) => !b.hidden)
+        } catch (error) {
+          rosterDirty = true
+          throw error
+        }
+        rosterAt = Date.now()
+      }
       if (!listening && bots[0]) {
         chat.tools(bots[0].id).listen?.(receive)
         listening = true
@@ -204,6 +241,9 @@ export function clawAlerts(
         names: new Map(bots.map((b) => [b.id, b.name])),
         chats: (await chat.activity()).filter((row) => shown.has(row.profile)),
       }
+    },
+    stale: () => {
+      rosterDirty = true
     },
     close: () => chat.close(),
   }

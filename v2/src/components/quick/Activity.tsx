@@ -1,5 +1,7 @@
 import { uiText } from '../../shared/localization'
 import { createContext, useContext, useEffect, useRef, type ReactNode } from 'react'
+import { useShallow } from 'zustand/react/shallow'
+import { threadMeta } from '../../threadViews'
 import { get, loadMain, loadShareChat, selectBot, set, toast, useHQ } from '../../store'
 import type { QuickAction } from '../../shared/quickActions'
 import { presenceOf, usePresence } from '../../botPresence'
@@ -181,7 +183,7 @@ async function openOther({ gateway, profile, sid }: Pick<OtherRequest, 'gateway'
 
 function Requests({ a }: { a: QuickAction }) {
   const { snapshot, tick } = useContext(Context)
-  const threads = useHQ((s) => s.threads)
+  const threads = useHQ(threadMeta)
   const bots = useHQ((s) => s.bots).filter((b) => !b.hidden && !b.members)
   const name = (profile: string) => bots.find((b) => b.id === profile)?.name || profile
   const requests = openRequests(
@@ -293,10 +295,12 @@ function Requests({ a }: { a: QuickAction }) {
 
 // A standing problem, such as a provider that needs signing in again.
 function Problems({ a }: { a: QuickAction }) {
-  const presence = usePresence()
   const bots = useHQ((s) => s.bots).filter((b) => !b.hidden && !b.members && (!a.bot || a.bot === b.id))
-  return bots.map((bot) => {
-    const { attention } = presenceOf(presence, bot)
+  const alerts = usePresence(
+    useShallow((s) => bots.map((bot) => presenceOf(s, bot).attention ?? '')),
+  )
+  return bots.map((bot, i) => {
+    const attention = alerts[i]
     return (
       attention && (
         <section className="qa-request" key={bot.id} aria-label={bot.name}>
@@ -312,7 +316,7 @@ function Problems({ a }: { a: QuickAction }) {
 
 export function Activity({ a }: { a: QuickAction }) {
   const { snapshot, loading } = useContext(Context)
-  const threads = useHQ((s) => s.threads)
+  const threads = useHQ(threadMeta)
   const bots = useHQ((s) => s.bots).filter((b) => !b.hidden && !b.members)
   const online = useHQ((s) => s.status === 'online')
   const name = (profile: string) => bots.find((b) => b.id === profile)?.name || profile

@@ -66,16 +66,33 @@ export class BackgroundGateways {
     if (!watch) return
     if (watch.asleep) return Promise.resolve(watch.last!)
     clearTimeout(watch.timer)
-    return (watch.running ??= watch.reader.read().then((result) => {
-      if (this.watching.get(id) === watch && !watch.asleep) {
-        watch.running = undefined
-        watch.last = safePresence(result)
-        watch.timer = setTimeout(() => void this.refresh(id), 60_000)
-        this.changed()
-        return result
+    if (watch.running) return watch.running
+    let flight!: Promise<GatewayPresence>
+    flight = (async (): Promise<GatewayPresence> => {
+      try {
+        const result = await watch.reader.read()
+        if (this.watching.get(id) === watch && !watch.asleep) {
+          watch.last = safePresence(result)
+          watch.timer = setTimeout(() => void this.refresh(id), 60_000)
+          watch.timer.unref?.()
+          this.changed()
+          return result
+        }
+        return { state: 'closed' as const, bots: [] }
+      } catch {
+        if (this.watching.get(id) === watch && !watch.asleep) {
+          watch.last = { state: 'offline', bots: [] }
+          watch.timer = setTimeout(() => void this.refresh(id), 60_000)
+          watch.timer.unref?.()
+          this.changed()
+          return watch.last
+        }
+        return { state: 'closed' as const, bots: [] }
+      } finally {
+        if (watch.running === flight) watch.running = undefined
       }
-      return { state: 'closed' as const, bots: [] }
-    }))
+    })()
+    return (watch.running = flight)
   }
 
   sleepChanged(id: string, asleep: boolean) {

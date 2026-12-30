@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { get, stableGatewayScope, useHQ, type State } from '../store'
 import { offVisibilityChange, onVisibilityChange, windowHidden } from '../windowVisibility'
+import type { ProjectInfo } from '../../vendor/hermes/gateway-contract.generated'
 import {
   DIRECTORY_CONCURRENCY,
   collect,
@@ -12,6 +13,8 @@ import {
   readCached,
   deleteCached,
   writeCached,
+  PROJECTS_SWR_PREFIX,
+  clearProjectsSwr,
   currentReadEpoch,
   isCacheEpochValid,
   type CacheDomain,
@@ -28,12 +31,78 @@ import { folderKeys, homeProject, type ProjectHolder, type ProjectRowStatus } fr
 import { chatOrigin, mergeSession, ordinaryChat, primaryChat } from '../shared/sessionVisibility'
 import type { Bot, Ops, Thread } from '../shared/types'
 
-export { collect, DIRECTORY_CONCURRENCY, invalidateSessionCache, pairKey, stableGatewayScope }
+export { clearProjectsSwr, collect, DIRECTORY_CONCURRENCY, invalidateSessionCache, pairKey, stableGatewayScope }
 
 // Singleton IPC invalidation bridge across mounted directory consumers.
 let bridgeRefs = 0
 let bridgeOff: (() => void) | undefined
 let bridgeScope = ''
+
+const PROJECTS_SWR_MAX_AGE_MS = 24 * 60 * 60 * 1000
+const PROJECTS_SWR_MAX_SCOPES = 8
+
+type ProjectsSwrRecord = {
+  updatedAt: number
+  profiles: Record<string, { projects: ProjectInfo[]; active_id?: string | null }>
+}
+
+export function readProjectsSwr(scope: string): Record<string, { projects: ProjectInfo[]; active_id?: string | null }> | undefined {
+  if (!scope || typeof localStorage === 'undefined') return undefined
+  try {
+    const raw = localStorage.getItem(PROJECTS_SWR_PREFIX + scope)
+    if (!raw) return undefined
+    const parsed = JSON.parse(raw) as ProjectsSwrRecord
+    if (!parsed || typeof parsed.updatedAt !== 'number' || !parsed.profiles || typeof parsed.profiles !== 'object') {
+      localStorage.removeItem(PROJECTS_SWR_PREFIX + scope)
+      return undefined
+    }
+    if (Date.now() - parsed.updatedAt > PROJECTS_SWR_MAX_AGE_MS) {
+      localStorage.removeItem(PROJECTS_SWR_PREFIX + scope)
+      return undefined
+    }
+    return parsed.profiles
+  } catch {
+    return undefined
+  }
+}
+
+export function writeProjectsSwr(
+  scope: string,
+  profile: string,
+  data: { projects: ProjectInfo[]; active_id?: string | null },
+  allowedProfiles?: readonly string[],
+) {
+  if (!scope || typeof localStorage === 'undefined') return
+  try {
+    const existing = readProjectsSwr(scope) ?? {}
+    const next: Record<string, { projects: ProjectInfo[]; active_id?: string | null }> = { ...existing }
+    if (allowedProfiles) {
+      const allowed = new Set(allowedProfiles)
+      for (const id of Object.keys(next)) if (!allowed.has(id)) delete next[id]
+    }
+    // Always overwrite this profile authoritatively (including empty [] when projects were deleted).
+    next[profile] = { projects: data.projects, active_id: data.active_id ?? null }
+    localStorage.setItem(PROJECTS_SWR_PREFIX + scope, JSON.stringify({ updatedAt: Date.now(), profiles: next }))
+    // Keep stored scopes bounded.
+    const keys: { key: string; at: number }[] = []
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i)
+      if (!k?.startsWith(PROJECTS_SWR_PREFIX)) continue
+      try {
+        const at = (JSON.parse(localStorage.getItem(k) || '{}') as { updatedAt?: number }).updatedAt ?? 0
+        keys.push({ key: k, at })
+      } catch {
+        localStorage.removeItem(k)
+      }
+    }
+    if (keys.length > PROJECTS_SWR_MAX_SCOPES) {
+      keys.sort((a, b) => b.at - a.at)
+      for (const stale of keys.slice(PROJECTS_SWR_MAX_SCOPES)) localStorage.removeItem(stale.key)
+    }
+  } catch {
+    /* Storage quota or privacy mode: SWR is best-effort only. */
+  }
+}
 
 function retainCacheBridge(scope: string) {
   if (bridgeScope && bridgeScope !== scope) {
@@ -45,6 +114,7 @@ function retainCacheBridge(scope: string) {
     bridgeOff = window.hq.listen((event) => {
       if (event.kind === 'usageChanged' && event.accounts) {
         invalidateSessionCache()
+        clearProjectsSwr()
       } else if (event.kind === 'connection') {
         // Each Bot connects by itself, often one after another as its list is first read. Nothing kept is older than
         // that connection, so only a lost one drops lists, and only that Bot's.
@@ -54,7 +124,8 @@ function retainCacheBridge(scope: string) {
       } else if (event.kind === 'refresh' && event.jobs) {
         invalidateSessionCache({ scope: bridgeScope, profile: event.profile, domain: 'jobs' })
       } else if (event.kind === 'refresh' && event.projects) {
-        invalidateSessionCache({ scope: bridgeScope, domain: 'projects' })
+        invalidateSessionCache({ scope: bridgeScope, profile: event.profile, domain: 'projects' })
+        invalidateSessionCache({ scope: bridgeScope, domain: 'search' })
       } else if (event.kind === 'refresh' && !event.rooms && !event.jobs && !event.tasks && !event.projects) {
         invalidateSessionCache({ scope: bridgeScope, profile: event.profile, domain: 'sessions' })
         invalidateSessionCache({ scope: bridgeScope, domain: 'search' })
@@ -95,7 +166,7 @@ export function fetchProjectsList(scope: string, profile: string, force = false)
   return fetchShared(
     scope,
     'projects.list:' + profile,
-    () => window.hq.rpc(profile, 'projects.list', {}),
+    () => window.hq.rpc(profile, 'projects.list', force ? { refresh: true } : {}),
     // Singleflight-only: renderer SWR paints cached rows instantly and revalidates in background.
     { ttlMs: 0, profile, domain: 'projects', force },
   )
@@ -123,11 +194,11 @@ export function fetchSessionsPage(
     { ttlMs: 0, profile, domain: 'sessions', force: options?.force },
   )
   const signal = options?.signal
-  return shared.then(async (value) => {
+  return shared.then((value) => {
     signal?.throwIfAborted()
-    if (kind === 'stored' && isCacheEpochValid(scope, epoch, profile, 'sessions'))
-      await reconcileSideReads(profile, scope, value, snapshot, signal)
-    signal?.throwIfAborted()
+    if (kind === 'stored' && isCacheEpochValid(scope, epoch, profile, 'sessions')) {
+      void reconcileSideReads(profile, scope, value, snapshot, signal).catch(() => {})
+    }
     return value
   })
 }
@@ -247,15 +318,34 @@ export function useProfileResults<T>(
   const owner = useMemo(() => ({ key }), [key])
   const [tick, retry] = useState(0)
   const forceRef = useRef(false)
+  const pendingForceRef = useRef<{ owner?: typeof owner; ids: Set<string> }>({ ids: new Set() })
   const lastState = useRef<{ owner?: typeof owner; refreshKey?: string; dirtyRev?: number }>({})
   const outstandingRef = useRef<{ owner?: typeof owner; ids: Set<string> }>({ ids: new Set() })
+  const queuedDirtyRef = useRef<{ owner?: typeof owner; profiles: Set<string> }>({ profiles: new Set() })
+  const deferredRunRef = useRef<Set<string> | undefined>(undefined)
+  const seenDirtyRef = useRef<{ owner?: typeof owner; rev?: number; appliedRev: number }>({ appliedRev: 0 })
   const refreshKey = JSON.stringify(refresh)
-  const activity = cacheOptions?.dirty
-  const [batch, setBatch] = useState({ owner, activity })
-  const queued = useMemo(() => new Set<string>(), [owner])
-  const dirtyInfo = cacheOptions?.deferActivity && batch.owner === owner ? batch.activity : activity
-  const dirtyRev = dirtyInfo?.revision
-  const stamp = JSON.stringify([refreshKey, dirtyRev, tick, enabled])
+  const dirtyInfo = cacheOptions?.dirty
+  const deferActivity = !!cacheOptions?.deferActivity
+  if (seenDirtyRef.current.owner !== owner) {
+    queuedDirtyRef.current = { owner, profiles: new Set() }
+    deferredRunRef.current = undefined
+    seenDirtyRef.current = { owner, rev: dirtyInfo?.revision, appliedRev: dirtyInfo?.revision ?? 0 }
+  } else if (dirtyInfo && dirtyInfo.revision !== seenDirtyRef.current.rev) {
+    seenDirtyRef.current.rev = dirtyInfo.revision
+    const relevant = profiles.filter((p) => dirtyInfo.profiles.has(p))
+    if (relevant.length > 0) {
+      const inFlight = outstandingRef.current.owner === owner && outstandingRef.current.ids.size > 0
+      // While hidden or while a read is in flight, batch dirty profiles for one follow-up pass.
+      if (deferActivity && (!enabled || inFlight)) {
+        for (const p of relevant) queuedDirtyRef.current.profiles.add(p)
+      } else {
+        seenDirtyRef.current.appliedRev = dirtyInfo.revision
+      }
+    }
+  }
+  const appliedDirtyRev = seenDirtyRef.current.appliedRev
+  const stamp = JSON.stringify([refreshKey, appliedDirtyRev, tick, enabled])
   const generation = useMemo(() => ({ owner, stamp }), [owner, stamp])
   const cacheId = cacheOptions?.id
   const cacheDomain = cacheOptions?.domain
@@ -293,46 +383,36 @@ export function useProfileResults<T>(
         }
       : (undefined as never),
   )
-  // A busy project may receive activity faster than its history can load. Finish
-  // the current page, then revalidate the union of bots changed during the read.
-  // Scope changes and explicit reloads still supersede the read immediately.
-  useLayoutEffect(() => {
-    if (!cacheOptions?.deferActivity) return
-    if (batch.owner !== owner) {
-      queued.clear()
-      setBatch({ owner, activity })
-      return
-    }
-    if (!activity || activity.revision === dirtyRev) return
-    for (const id of activity.profiles) queued.add(id)
-    // Hiding aborts the read, so it cannot publish a final page. Carry all
-    // changes into the next visible pass, including earlier hidden revisions.
-    if (enabled && (page?.generation !== generation || !page.done)) return
-    if (batch.activity && batch.activity.revision !== lastState.current.dirtyRev) {
-      for (const id of batch.activity.profiles) queued.add(id)
-    }
-    setBatch({ owner, activity: { revision: activity.revision, profiles: new Set(queued) } })
-    queued.clear()
-  }, [owner, enabled, generation, page, activity?.revision, cacheOptions?.deferActivity])
   useLayoutEffect(() => {
     if (!enabled) return
     const forced = forceRef.current
     forceRef.current = false
+    const deferredProfiles = deferredRunRef.current
+    deferredRunRef.current = undefined
     const prev = lastState.current
     const sameOwner = prev.owner === owner
     const refreshChanged = sameOwner && prev.refreshKey !== refreshKey
-    const onlyDirtyChanged =
+    const dirtyRevChanged =
       sameOwner &&
       !refreshChanged &&
       dirtyInfo !== undefined &&
-      dirtyInfo.revision !== prev.dirtyRev &&
+      appliedDirtyRev !== prev.dirtyRev &&
       dirtyInfo.profiles.size > 0
-    lastState.current = { owner, refreshKey, dirtyRev: dirtyInfo?.revision }
+    const onlyDirtyChanged = dirtyRevChanged && !deferredProfiles?.size
+    lastState.current = { owner, refreshKey, dirtyRev: appliedDirtyRev }
 
     let targets = profiles
-    let forceRequest = forced
-    if (cacheOptions && !forced) {
+    let forceSet: ReadonlySet<string> | undefined
+    if (!sameOwner) {
+      pendingForceRef.current = { owner, ids: new Set() }
+    }
+    if (forced) {
+      queuedDirtyRef.current.profiles.clear()
+      pendingForceRef.current = { owner, ids: new Set(targets) }
+      forceSet = new Set(targets)
+    } else if (cacheOptions) {
       if (!sameOwner) {
+        queuedDirtyRef.current = { owner, profiles: new Set() }
         // True SWR: paint cached rows immediately on mount, then revalidate in background.
         const snap = hydrateProfiles<T>(gwScope, profiles, cacheOptions)
         if (snap) {
@@ -346,38 +426,83 @@ export function useProfileResults<T>(
             done: profiles.length === 0,
           })
         }
-      } else if (onlyDirtyChanged) {
-        const pendingIds = outstandingRef.current.owner === owner ? outstandingRef.current.ids : emptyRetained
-        const dirtyTargets = dirtyRefreshTargets(profiles, dirtyInfo!.profiles, pendingIds)
-        if (dirtyTargets.length) {
-          targets = dirtyTargets
-          forceRequest = true
+      } else if (deferredProfiles?.size) {
+        const combined = new Set<string>(deferredProfiles)
+        if (dirtyRevChanged && dirtyInfo) {
+          for (const p of dirtyInfo.profiles) combined.add(p)
         }
+        const dirtyInScope = new Set(profiles.filter((p) => combined.has(p)))
+        if (!dirtyInScope.size) return
+        const pendingIds = outstandingRef.current.owner === owner ? outstandingRef.current.ids : emptyRetained
+        const dirtyTargets = dirtyRefreshTargets(profiles, dirtyInScope, pendingIds)
+        if (!dirtyTargets.length) return
+        targets = dirtyTargets
+        forceSet = new Set([
+          ...dirtyInScope,
+          ...(pendingForceRef.current.owner === owner ? pendingForceRef.current.ids : []),
+        ])
+      } else if (onlyDirtyChanged) {
+        const dirtyInScope = new Set(profiles.filter((p) => dirtyInfo!.profiles.has(p)))
+        if (!dirtyInScope.size) return
+        const pendingIds = outstandingRef.current.owner === owner ? outstandingRef.current.ids : emptyRetained
+        const dirtyTargets = dirtyRefreshTargets(profiles, dirtyInScope, pendingIds)
+        if (!dirtyTargets.length) return
+        targets = dirtyTargets
+        // Force ONLY actually dirty profiles (plus any unfinished forced reload); unfinished outstanding profiles keep singleflight.
+        forceSet = new Set([
+          ...dirtyInScope,
+          ...(pendingForceRef.current.owner === owner ? pendingForceRef.current.ids : []),
+        ])
       } else if (!refreshChanged) {
-        // Re-enabled (e.g. tab became visible again): keep cached rows painted and revalidate.
-        const snap = hydrateProfiles<T>(gwScope, profiles, cacheOptions)
-        if (snap) {
-          setPage((old) =>
-            old?.owner === owner && old.generation === generation
-              ? old
-              : {
-                  gwScope,
-                  retainKey: cacheOptions.retainKey,
-                  owner,
-                  generation,
-                  value: snap.value,
-                  retainedIds: emptyRetained,
-                  done: profiles.length === 0,
-                },
-          )
+        const queuedHidden =
+          deferActivity && queuedDirtyRef.current.owner === owner && queuedDirtyRef.current.profiles.size > 0
+            ? new Set(queuedDirtyRef.current.profiles)
+            : undefined
+        queuedDirtyRef.current.profiles.clear()
+        if (queuedHidden) {
+          // Returning from hidden with accumulated activity: refresh every changed bot
+          // plus any interrupted unfinished read without re-fetching untouched bots.
+          const dirtyInScope = new Set(profiles.filter((p) => queuedHidden.has(p)))
+          const pendingIds = outstandingRef.current.owner === owner ? outstandingRef.current.ids : emptyRetained
+          const dirtyTargets = dirtyRefreshTargets(profiles, dirtyInScope, pendingIds)
+          if (!dirtyTargets.length) return
+          targets = dirtyTargets
+          forceSet = new Set([
+            ...dirtyInScope,
+            ...(pendingForceRef.current.owner === owner ? pendingForceRef.current.ids : []),
+          ])
+        } else {
+          // Re-enabled (e.g. tab became visible again): keep cached rows painted and revalidate.
+          // Preserve any unfinished forced reload profiles so switching tabs mid-refresh still refreshes them.
+          if (pendingForceRef.current.owner === owner && pendingForceRef.current.ids.size > 0) {
+            forceSet = new Set(pendingForceRef.current.ids)
+          }
+          const snap = hydrateProfiles<T>(gwScope, profiles, cacheOptions)
+          if (snap) {
+            setPage((old) =>
+              old?.owner === owner && old.generation === generation
+                ? old
+                : {
+                    gwScope,
+                    retainKey: cacheOptions.retainKey,
+                    owner,
+                    generation,
+                    value: snap.value,
+                    retainedIds: emptyRetained,
+                    done: profiles.length === 0,
+                  },
+            )
+          }
         }
       } else {
-        forceRequest = true
+        queuedDirtyRef.current.profiles.clear()
+        pendingForceRef.current = { owner, ids: new Set(targets) }
+        forceSet = new Set(targets)
       }
     }
 
-    if (cacheOptions && forceRequest) {
-      for (const id of targets) deleteCached(gwScope, cacheOptions.id + '\0' + id)
+    if (cacheOptions && forceSet?.size) {
+      for (const id of forceSet) deleteCached(gwScope, cacheOptions.id + '\0' + id)
     }
 
     const controller = new AbortController()
@@ -392,7 +517,10 @@ export function useProfileResults<T>(
       targets,
       async (id) => {
         try {
-          const data = await request(id, signal, forceRequest)
+          const data = await request(id, signal, !!forceSet?.has(id))
+          if (!signal.aborted && pendingForceRef.current.owner === owner) {
+            pendingForceRef.current.ids.delete(id)
+          }
           if (cacheOptions && !signal.aborted) {
             writeCached(gwScope, cacheOptions.id + '\0' + id, data, {
               profile: id,
@@ -434,6 +562,11 @@ export function useProfileResults<T>(
             done,
           }
         })
+        if (done && !signal.aborted && queuedDirtyRef.current.owner === owner && queuedDirtyRef.current.profiles.size > 0) {
+          deferredRunRef.current = new Set(queuedDirtyRef.current.profiles)
+          queuedDirtyRef.current.profiles.clear()
+          retry((n) => n + 1)
+        }
       },
       { concurrency: DIRECTORY_CONCURRENCY, prioritize: get().active },
     )
@@ -441,6 +574,8 @@ export function useProfileResults<T>(
   }, [generation])
   const reload = useCallback(() => {
     forceRef.current = true
+    queuedDirtyRef.current.profiles.clear()
+    deferredRunRef.current = undefined
     retry((n) => n + 1)
   }, [])
   const sameOwner = page?.owner === owner
@@ -506,8 +641,12 @@ async function projectSessions(gwScope: string, profile: string, signal: AbortSi
 
 // The overview includes IDs beyond the previews, even for projects without
 // a folder. Never fetch a page of conversations for every project.
-export async function projectOwners(profile: string, ids: ReadonlySet<string>) {
-  const tree = await window.hq.rpc(profile, 'projects.tree', { preview_limit: 1, include_discovered: false })
+export async function projectOwners(profile: string, ids: ReadonlySet<string>, force = false) {
+  const tree = await window.hq.rpc(profile, 'projects.tree', {
+    preview_limit: 1,
+    include_discovered: false,
+    ...(force ? { refresh: true } : {}),
+  })
   const owners = new Map<string, string>()
   for (const project of tree.projects) {
     if (project.isAuto || project.isNoProject) continue
@@ -531,31 +670,40 @@ export function useProfileActivity(profiles: string[], signature: string, enable
     let timer: number | undefined
     const pending = new Set<string>()
     const flush = () => {
-      if (!pending.size || windowHidden()) return
+      timer = undefined
+      if (windowHidden() || !pending.size) return
       const dirty = new Set(pending)
       pending.clear()
       setState((old) => ({ revision: old.revision + 1, profiles: dirty }))
     }
-    const onVisible = () => {
-      if (!windowHidden() && pending.size) {
-        window.clearTimeout(timer)
-        timer = undefined
-        flush()
-      }
+    const schedule = () => {
+      if (windowHidden() || timer !== undefined || !pending.size) return
+      timer = window.setTimeout(flush, 500)
     }
     const off = window.hq.listen(event => {
-      const changed = event.kind === 'refresh' && !event.rooms && !event.jobs && !event.tasks && !event.projects
+      const changed =
+        event.kind === 'refresh' &&
+        !event.rooms &&
+        !event.jobs &&
+        !event.tasks &&
+        !event.projects
       const turn = event.kind === 'chat' && ['message.start', 'message.complete', 'turn.interrupted', 'error'].includes(event.type)
       if ((!changed && !turn) || !profileSet.has(event.profile)) return
       pending.add(event.profile)
-      if (windowHidden() || timer !== undefined) return
-      timer = window.setTimeout(() => {
-        timer = undefined
-        flush()
-      }, 1500)
+      schedule()
     })
+    const onVisible = () => {
+      if (!windowHidden() && pending.size) {
+        window.clearTimeout(timer)
+        flush()
+      }
+    }
     onVisibilityChange(onVisible)
-    return () => { off(); offVisibilityChange(onVisible); window.clearTimeout(timer) }
+    return () => {
+      off()
+      offVisibilityChange(onVisible)
+      window.clearTimeout(timer)
+    }
   }, [signature, enabled, profileSet])
   return state
 }
@@ -588,7 +736,7 @@ export function useProjectStatus(
     [signature],
     [version],
     enabled,
-    { id: 'working.sessions', domain: 'sessions', ttlMs: SESSIONS_TTL_MS, dirty: activity },
+    { id: 'working.sessions', domain: 'sessions', ttlMs: SESSIONS_TTL_MS, dirty: activity, deferActivity: true },
   )
   // Mac builds with the Cards shelf also count work attached to an idle
   // chat. Read its existing index so a card change needs no picker refresh.
@@ -657,23 +805,65 @@ export function useProjectStatus(
     }
     return { candidates, unresolved }
   }, [enabled, projectIndex, threads, needs, pendingSet, bots, page.value, cards, profileSet, sideUnread, localRevision, withoutMain])
+  const unresolvedProfiles = useMemo(() => [...unresolved.keys()], [unresolved])
+  const prevUnresolved = useRef<{
+    sig: string
+    snapshotSig: string
+    byProfile: Map<string, string>
+    revision: number
+    result: { revision: number; profiles: ReadonlySet<string> }
+  }>({
+    sig: '',
+    snapshotSig: '',
+    byProfile: new Map(),
+    revision: 0,
+    result: { revision: 0, profiles: emptyRetained },
+  })
+  const ownersDirty = useMemo(() => {
+    const tracker = prevUnresolved.current
+    const nextByProfile = new Map<string, string>()
+    for (const [profile, ids] of unresolved) nextByProfile.set(profile, ids.join('\0'))
+    const snapshotSig = JSON.stringify([...nextByProfile.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+    if (tracker.sig === signature && tracker.snapshotSig === snapshotSig) return tracker.result
+    if (tracker.sig !== signature) {
+      tracker.sig = signature
+      tracker.snapshotSig = snapshotSig
+      tracker.byProfile = nextByProfile
+      tracker.revision = 0
+      tracker.result = { revision: 0, profiles: emptyRetained }
+      return tracker.result
+    }
+    const changed = new Set<string>()
+    for (const [profile, nextSig] of nextByProfile) {
+      if (tracker.byProfile.get(profile) !== nextSig) changed.add(profile)
+    }
+    tracker.byProfile = nextByProfile
+    tracker.snapshotSig = snapshotSig
+    if (changed.size) {
+      tracker.revision++
+      tracker.result = { revision: tracker.revision, profiles: changed }
+    }
+    return tracker.result
+  }, [signature, unresolved])
   const owners = useProfileResults(
-    [...unresolved.keys()],
+    unresolvedProfiles,
     (profile, _signal, force) => {
       // Profiles stream in separately. Reuse a Bot's lookup while other
       // Bots arrive, but refresh when its own active sessions change.
-      const ids = unresolved.get(profile)!
+      const ids = unresolved.get(profile)
+      if (!ids?.length) return Promise.resolve(new Map<string, string>())
       return fetchShared(
         gwScope,
         JSON.stringify(['working.owners', profile, ids, version]),
-        () => projectOwners(profile, new Set(ids)),
+        () => projectOwners(profile, new Set(ids), force),
         // A new chat may join its project a moment later.
         { profile, domain: 'projects', ttlMs: 15_000, force },
       )
     },
     [signature],
-    [[...unresolved], version],
+    [version],
     enabled && !!unresolved.size,
+    { id: 'working.owners', domain: 'projects', ttlMs: PROJECTS_TTL_MS, dirty: ownersDirty, deferActivity: true },
   )
   const previous = useRef<ReadonlyMap<string, ProjectRowStatus>>(new Map())
   const status = useMemo(() => {

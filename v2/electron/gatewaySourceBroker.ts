@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { safePresence, withoutWords, type GatewayPresence, type GatewaySection, type BrowseSection } from '../src/shared/gateways'
 
 /** A process-wide lane, shared across sources and operation-specific readers.
@@ -48,10 +49,78 @@ export type GatewaySource = {
 }
 type Entry = { source: GatewaySource; value: GatewayPresence; flight?: Promise<GatewayPresence> }
 type Offer = { id: string; profile?: string; sid?: string; stamp: string; expires: number }
-type View = { token: string; send: (sections: BrowseSection[]) => void; offers: Map<string, Offer>; sections:BrowseSection[] }
+type View = {
+  token: string
+  send: (sections: BrowseSection[]) => void
+  offers: Map<string, Offer>
+  sections: BrowseSection[]
+  published?: boolean
+}
 const closed: GatewayPresence = { state: 'closed', bots: [] }
 const unavailable = 'This gateway changed. Refresh and try again.'
 const stamp = (s: GatewaySource) => JSON.stringify([s.id, s.generation, s.permissions])
+
+/** Structural equality for BrowseSection[] that compares base64 avatar strings directly without JSON.stringify. */
+function sameFace(a: BrowseSection['bots'][number]['face'], b: BrowseSection['bots'][number]['face']): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  if (a.image !== b.image || a.shape !== b.shape || a.color !== b.color) return false
+  return a.head === b.head || isDeepStrictEqual(a.head, b.head)
+}
+
+function sameStringList(a?: string[], b?: string[]): boolean {
+  if (a === b) return true
+  if (!a || !b || a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false
+  return true
+}
+
+function sameBrowseSections(prev: BrowseSection[], next: BrowseSection[]): boolean {
+  if (prev.length !== next.length) return false
+  for (let i = 0; i < prev.length; i++) {
+    const a = prev[i]
+    const b = next[i]
+    if (
+      a.id !== b.id ||
+      a.name !== b.name ||
+      a.state !== b.state ||
+      a.sleeping !== b.sleeping ||
+      a.background !== b.background ||
+      a.engine !== b.engine ||
+      a.row !== b.row ||
+      a.signedOut !== b.signedOut ||
+      a.bots.length !== b.bots.length
+    )
+      return false
+    for (let j = 0; j < a.bots.length; j++) {
+      const ba = a.bots[j]
+      const bb = b.bots[j]
+      if (
+        ba.profile !== bb.profile ||
+        ba.name !== bb.name ||
+        ba.unread !== bb.unread ||
+        ba.working !== bb.working ||
+        ba.attention !== bb.attention ||
+        ba.row !== bb.row ||
+        ba.room !== bb.room ||
+        ba.chatUnread !== bb.chatUnread ||
+        ba.chatWorking !== bb.chatWorking ||
+        ba.lastActive !== bb.lastActive ||
+        ba.created !== bb.created ||
+        ba.order !== bb.order ||
+        ba.photoPending !== bb.photoPending ||
+        ba.preview !== bb.preview ||
+        ba.role !== bb.role ||
+        ba.people !== bb.people ||
+        ba.pinned !== bb.pinned ||
+        !sameStringList(ba.members, bb.members) ||
+        !sameFace(ba.face, bb.face)
+      )
+        return false
+    }
+  }
+  return true
+}
 
 /** Main owns accounts, adapters and lifetimes. A view can request only a directory
  * refresh or a previously offered navigation. This is not a generic RPC router. */
@@ -187,18 +256,20 @@ export class GatewaySourceBroker {
     if (typeof token !== 'string' || !token || token.length > 128) throw Error(unavailable)
     const previous = this.views.get(window)
     if (previous?.token === token) return this.snapshot(window, token)
-    this.views.set(window, { token, send, offers: new Map(), sections:[] })
+    this.views.set(window, { token, send, offers: new Map(), sections: [], published: false })
     // Publish open sources immediately; closed sources settle independently.
-    this.publish()
-    for (const source of this.sources()) {
+    const list = this.sources()
+    this.publish(list)
+    for (const source of list) {
       if (!source.presence && !this.entries.has(source.id)) void this.read(source.id, false)
     }
     return this.snapshot(window, token)
   }
   refresh(window: number, token: string) {
     this.view(window, token)
-    for (const source of this.sources()) if (!source.presence) void this.read(source.id, false)
-    this.publish()
+    const list = this.sources()
+    for (const source of list) if (!source.presence) void this.read(source.id, false)
+    this.publish(list)
     return this.snapshot(window, token)
   }
   stop(window: number, token?: string) {
@@ -210,15 +281,17 @@ export class GatewaySourceBroker {
   changed(id?: string) {
     // Account removal, connection/permission changes and presence replace a
     // section, never append rows or preserve an offline search/counter cache.
+    const list = this.sources()
+    const byId = new Map(list.map(source => [source.id, source]))
     for (const [key, entry] of this.entries) {
-      const source = this.source(key)
+      const source = byId.get(key)
       if (!source || stamp(source) !== stamp(entry.source) || source.presence) {
         this.entries.delete(key)
         this.release(key, entry)
       }
     }
-    this.publish()
-    if (this.views.size) for (const source of this.sources()) {
+    this.publish(list, byId)
+    if (this.views.size) for (const source of list) {
       if (!source.presence && !this.entries.has(source.id) && (id === undefined || id === source.id)) void this.read(source.id, false)
     }
   }
@@ -227,31 +300,38 @@ export class GatewaySourceBroker {
     if (!view || view.token !== token) throw Error(unavailable)
     return view
   }
+  private sectionFor(source: GatewaySource): GatewaySection {
+    const entry = this.entries.get(source.id)
+    const presence = source.presence?.() ?? (entry && stamp(entry.source) === stamp(source) ? entry.value : { state: 'connecting' as const, bots: [] })
+    return { id: source.id, name: source.name, ...(source.sleeping ? {sleeping:true} : {}), ...(source.engine ? { engine: source.engine } : {}), ...safePresence(presence, true, true) }
+  }
   /** With last messages, for main only. Main and the picker below strip them for whoever may not show them. */
-  sections(): GatewaySection[] {
-    return this.sources().map(source => {
-      const entry = this.entries.get(source.id)
-      const presence = source.presence?.() ?? (entry && stamp(entry.source) === stamp(source) ? entry.value : { state: 'connecting' as const, bots: [] })
-      return { id: source.id, name: source.name, ...(source.sleeping ? {sleeping:true} : {}), ...(source.engine ? { engine: source.engine } : {}), ...safePresence(presence, true, true) }
-    })
+  sections(list = this.sources()): GatewaySection[] {
+    return list.map(source => this.sectionFor(source))
   }
   snapshot(window: number, token: string): BrowseSection[] {
     return this.view(window, token).sections
   }
-  private project(window: number, token: string): BrowseSection[] {
+  private project(
+    window: number,
+    token: string,
+    baseSections: Omit<GatewaySection, 'hidden'>[],
+    byId: Map<string, GatewaySource>,
+  ): BrowseSection[] {
     const view = this.view(window, token)
     const targetKey = (value: Pick<Offer, 'id' | 'profile' | 'sid' | 'stamp'>) => JSON.stringify([value.id, value.profile, value.sid, value.stamp])
-    const prior = new Map([...view.offers].filter(([,value]) => value.expires > this.now()).map(entry => [targetKey(entry[1]), entry]))
+    const now = this.now()
+    const prior = new Map([...view.offers].filter(([,value]) => value.expires > now).map(entry => [targetKey(entry[1]), entry]))
     const offers = new Map<string, Offer>()
-    const sections = this.sections().map(withoutWords).map(({hidden: _hidden, ...section}) => {
-      const source = this.source(section.id)!
+    const sections = baseSections.map(section => {
+      const source = byId.get(section.id)!
+      const scope = this.scope(source)
       const offer = (profile?: string, sid?: string) => {
-        const scope = this.scope(source)
         // An unchanged presence update must not revoke a row between pointer
         // down and click. Removed rows and changed incarnations are not retained.
         const old = prior.get(targetKey({id:source.id, profile, sid, stamp:scope}))
         const row = old?.[0] ?? randomUUID()
-        offers.set(row, old?.[1] ?? { id: source.id, profile, sid, stamp: scope, expires: this.now() + 60_000 })
+        offers.set(row, old?.[1] ?? { id: source.id, profile, sid, stamp: scope, expires: now + 60_000 })
         return row
       }
       return { ...section, row: offer(), bots: section.bots.map(bot => ({ ...bot, row: offer(bot.profile, bot.attention) })) }
@@ -265,15 +345,23 @@ export class GatewaySourceBroker {
     if (operation !== 'open' || !offer || !source || offer.expires <= this.now() || offer.stamp !== this.scope(source)) throw Error(unavailable)
     if (source.sleeping) throw Error('Manage this gateway in Hermes Cloud.')
     if (offer.profile) {
-      const section = this.sections().find(s => s.id === offer.id)
-      if (section?.state !== 'online' || !section.bots.some(bot => bot.profile === offer.profile && bot.attention === offer.sid)) throw Error(unavailable)
+      const section = this.sectionFor(source)
+      if (section.state !== 'online' || !section.bots.some(bot => bot.profile === offer.profile && bot.attention === offer.sid)) throw Error(unavailable)
     }
     return { id: offer.id, ...(offer.profile ? { profile: offer.profile } : {}), ...(offer.sid ? { sid: offer.sid } : {}) }
   }
-  private publish() {
+  private publish(list?: GatewaySource[], byId?: Map<string, GatewaySource>) {
+    if (!this.views.size) return
+    const sources = list ?? this.sources()
+    const index = byId ?? new Map(sources.map(source => [source.id, source]))
+    const baseSections = this.sections(sources).map(withoutWords).map(({hidden: _hidden, ...section}) => section)
     for (const [window, view] of this.views) {
-      view.sections = this.project(window, view.token)
-      view.send(view.sections)
+      const prev = view.sections
+      const next = this.project(window, view.token, baseSections, index)
+      const changed = !view.published || !sameBrowseSections(prev, next)
+      view.sections = next
+      view.published = true
+      if (changed) view.send(view.sections)
     }
   }
 }

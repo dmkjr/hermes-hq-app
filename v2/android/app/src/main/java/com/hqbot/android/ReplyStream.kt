@@ -1,5 +1,9 @@
 package com.hqbot.android
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Job
 import org.json.JSONObject
 
 /** Transient wire buffer. Neither its unprojected contents nor an incomplete offset goes to disk. */
@@ -12,6 +16,136 @@ internal data class ReplyStream(
 }
 
 private const val MAX_LIVE_TEXT = 2_000_000
+internal const val STREAM_COALESCE_MS = 40L
+
+/** Narrow per-session Compose holder for active streaming text outside structural `chats[key]`. */
+internal class LiveStreamText {
+    var bubbleKey by mutableStateOf("")
+    var text by mutableStateOf("")
+
+    fun update(key: String, value: String) {
+        if (bubbleKey != key) bubbleKey = key
+        if (text != value) text = value
+    }
+
+    fun clear() {
+        if (bubbleKey.isNotEmpty()) bubbleKey = ""
+        if (text.isNotEmpty()) text = ""
+    }
+}
+
+/** Mutable StringBuilder accumulator for an active streaming run, coalesced onto UI frames. */
+internal class LiveReplyBuffer(
+    val chatKey: String,
+    val key: String,
+    val run: String,
+    val segment: Long?,
+    val start: Long,
+    initialSource: String,
+    var incomplete: Boolean,
+    var sequence: Long,
+    var replayEpoch: String,
+    var lastVisible: String,
+) {
+    val source = StringBuilder(initialSource.length + 256).apply { append(initialSource) }
+    var dirty = false
+    var flushJob: Job? = null
+    var lastDeltaAt: Long = timeNow()
+
+    fun canCoalesce(active: ChatSnapshot, event: GatewayEvent): Boolean {
+        if (event.replayed || (event.name != "message.delta" && event.name != "message.replace")) return false
+        if (event.session.isBlank() || event.session !in setOf(active.runtime, active.thread.sid)) return false
+        val data = event.payload
+        val nextGeneration = data.optLong("execution_generation", active.generation)
+        if (nextGeneration != active.generation) return false
+        if (data.text("subscription_id").let { it.isNotEmpty() && active.subscription.isNotEmpty() && it != active.subscription }) return false
+        val stampEpoch = data.text("replay_epoch")
+        if (stampEpoch.isNotEmpty() && active.replayEpoch.isNotEmpty() && stampEpoch != active.replayEpoch) return false
+        if (event.sequence > 0 && event.sequence <= maxOf(active.sequence, sequence)) return false
+        if (active.recovered?.covers(event) == true) return false
+        val replace = event.name == "message.replace" || data.opt("replace") == true
+        if (!data.publicBlock() && !replace) return false
+        val stream = active.stream ?: return false
+        if (!active.running || stream.sealed || stream.key != key || active.providerWait != null) return false
+        val incomingRun = data.text("run_id")
+        if (!stream.matches(incomingRun)) return false
+        if (run.isBlank() && incomingRun.isNotBlank()) return false
+        val incomingSegment = data.position("segment")
+        if (incomingSegment != null && (segment == null || incomingSegment != segment)) return false
+        if (event.name == "message.replace" && !data.isNull("usage")) return false
+        val tail = active.rows.lastOrNull() ?: return false
+        return tail.role == "assistant" && tail.partial && tail.key == key
+    }
+
+    /** Append or replace into the O(1) StringBuilder buffer. Returns false if the delta was a no-op. */
+    fun append(event: GatewayEvent): Boolean {
+        val data = event.payload
+        val replace = event.name == "message.replace" || data.opt("replace") == true
+        val delta = if (data.publicBlock()) data.words() else ""
+        if (delta.isEmpty() && !replace) {
+            if (event.sequence > sequence) sequence = event.sequence
+            return false
+        }
+        val oldLen = source.length
+        val at = if (replace) 0L else data.position("offset") ?: oldLen.toLong()
+        val gap = !replace && (incomplete || at > oldLen ||
+            !data.isNull("offset") && data.position("offset") == null)
+        when {
+            gap -> {
+                incomplete = true
+                source.setLength(0)
+            }
+            replace -> {
+                incomplete = false
+                source.setLength(0)
+                if (delta.length > MAX_LIVE_TEXT) incomplete = true else source.append(delta)
+            }
+            else -> {
+                val skip = (oldLen - at.toInt()).coerceAtLeast(0)
+                val added = (delta.length - skip).coerceAtLeast(0)
+                if (oldLen + added > MAX_LIVE_TEXT) {
+                    incomplete = true
+                    source.setLength(0)
+                } else if (skip < delta.length) {
+                    source.append(delta, skip, delta.length)
+                }
+            }
+        }
+        if (event.sequence > sequence) sequence = event.sequence
+        val stampEpoch = data.text("replay_epoch")
+        if (stampEpoch.isNotEmpty()) replayEpoch = stampEpoch
+        lastDeltaAt = timeNow()
+        dirty = true
+        return true
+    }
+
+    fun projectVisible(): String {
+        val projected = if (incomplete) "" else replyText(source.toString(), streaming = true)
+        lastVisible = projected
+        dirty = false
+        return projected
+    }
+
+    fun commitInto(active: ChatSnapshot): ChatSnapshot {
+        val raw = if (incomplete) "" else source.toString()
+        val visible = if (incomplete) "" else replyText(raw, streaming = true)
+        lastVisible = visible
+        dirty = false
+        val nextStream = ReplyStream(key, run, segment, start, raw, incomplete)
+        val prior = active.rows.lastOrNull { it.role == "assistant" && it.key == key }
+        val nextRows = when {
+            visible.isBlank() -> if (prior == null) active.rows else active.rows.filterNot { it === prior }
+            prior != null -> active.rows.map { if (it === prior) it.copy(text = visible) else it }
+            else -> active.rows + Bubble(key, "assistant", visible, start, partial = true)
+        }
+        return active.copy(
+            rows = nextRows,
+            stream = nextStream,
+            sequence = maxOf(active.sequence, sequence),
+            replayEpoch = replayEpoch.ifEmpty { active.replayEpoch },
+        )
+    }
+}
 
 /** Tool ids can be reused in later turns. Never move a previously stored call into a new reply. */
 internal fun List<Bubble>.currentToolIndex(key: String): Int {

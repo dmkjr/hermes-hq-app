@@ -153,7 +153,7 @@ export function startReadSync(get:()=>State,save:(p:Partial<Preferences>)=>void,
          schedule()
        }
      }
-   }else if(event.kind==='refresh'&&!event.jobs&&!event.rooms&&!windowHidden()){
+   }else if(event.kind==='refresh'&&!event.jobs&&!event.rooms&&!event.tasks&&!event.projects&&!windowHidden()){
      // A sessions change is a positive hint only. A quiet transcript
      // cannot prove another device hasn't changed its read watermark.
      const probe=last.get(event.profile)

@@ -5,7 +5,7 @@ import type {Ops} from '../src/shared/types'
 import {storedId} from '../src/shared/identity'
 import {protectedChat} from '../src/shared/sessionReview'
 import {clawFacts, type ClawGroupName} from '../src/shared/clawSessionList'
-import {historyPage, type LinkedHistory} from './linkedHistory'
+import {createHistoryAccumulator, type LinkedHistory} from './linkedHistory'
 import {OwnerReads, type ReadOwner} from './ownerReads'
 import type {ReadBudget} from './gatewaySourceBroker'
 
@@ -13,6 +13,7 @@ type Row = SessionDispatch['row']
 type Batch = {items: {bot: GatewayBot; row: Row; chat: LinkedHistory['items'][number]}[]; partial:boolean}
 type Source = ReadOwner<Batch> & {bots: GatewayBot[]; writable:boolean; claw:boolean; groups?:()=>Promise<ClawGroupName[]|undefined>}
 const changed = 'This gateway changed. Refresh Sessions and try again.'
+const maxOffers = 2000
 
 // A page cursor never leaves its adapter or gets reused on another gateway.
 export async function readGatewaySessions(bots: GatewayBot[], pages:number, current:()=>boolean,
@@ -21,17 +22,17 @@ export async function readGatewaySessions(bots: GatewayBot[], pages:number, curr
   for (const bot of bots) {
     const profile = bot.profile
     const rows = new Map<string,Row>()
-    let history: LinkedHistory | undefined
+    const acc = createHistoryAccumulator(profile, main(profile))
     for (let i=0;i<pages;i++) {
       if (!current()) throw Error(changed)
-      const page = await load(profile,history?.next)
+      const page = await load(profile, acc.next)
       if (!current()) throw Error(changed)
-      history = historyPage(page, profile, main(profile), history)
+      const next = acc.add(page)
       for (const row of page.sessions) { const sid = storedId(row); if (sid) rows.set(sid,row) }
-      if (!history.next) break
+      if (!next) break
     }
-    if (history?.next) batch.partial = true
-    for (const chat of history?.items ?? []) {
+    if (acc.next) batch.partial = true
+    for (const chat of acc.items()) {
       const row = rows.get(chat.id)
       if (row && !protectedChat(row)) batch.items.push({bot,row,chat})
     }
@@ -65,6 +66,7 @@ export class GatewaySessions {
     }))
     if (revision !== this.revision) throw Error(changed)
     const result:SessionList = {rows:[],unavailable:[],partial:false}
+    const staged: Offer[] = []
     batches.forEach((batch,index)=>{
       if (!batch?.current()) { result.unavailable.push(ids[index]); return }
       const {source,value,current} = batch
@@ -80,7 +82,7 @@ export class GatewaySessions {
           writable:writable && source.writable && !chat.running, deletable:!source.claw,
           ...(source.claw && {claw:clawFacts(row)}), ...(bot.attention===chat.id && {waiting:true}),
         }
-        this.offers.set(item.ticket,{item,row,current})
+        staged.push({item,row,current})
         result.rows.push(item)
       }
       if (botChats && !source.claw) for (const bot of source.bots) {
@@ -92,11 +94,15 @@ export class GatewaySessions {
           time:bot.lastActive ?? 0, pinned:false, running:!!bot.chatWorking,
           ...(bot.chatUnread && {unread:true}), writable:false, deletable:false,
         }
-        this.offers.set(item.ticket,{item,current})
+        staged.push({item,current})
         result.rows.push(item)
       }
     })
     result.rows.sort((a,b)=>b.time-a.time)
+    staged.sort((a,b)=>b.item.time-a.item.time)
+    for (const entry of staged.slice(0, maxOffers)) {
+      this.offers.set(entry.item.ticket, entry)
+    }
     return result
   }
   take({action,ticket}:OfferedSessionRequest, writable:boolean) {
@@ -106,7 +112,11 @@ export class GatewaySessions {
     const profile = item.bot.profile
     // Without a chat ID the owner opens the Bot's main chat.
     const target = {id:item.gateway,profile,...(!item.main && {sid:item.sid})}
-    if (action === 'open') return {target}
+    if (action === 'open') {
+      this.offers.delete(ticket)
+      this.offers.set(ticket, offer)
+      return {target}
+    }
     if (!row || !writable || !item.writable || !this.resolve(item.gateway,1)?.writable ||
         !['pin','unpin','rename','archive','delete'].includes(action) ||
         (action === 'delete' && !item.deletable)) throw Error(changed)

@@ -1,7 +1,9 @@
 import { computerWords } from '../computerText'
 import { uiText } from '../shared/localization'
 import {DetachButton,useUtilityEdits} from '../utilityWindows'
-import {lazy,Suspense,useEffect,useLayoutEffect,useRef,useState} from 'react'
+import {lazy,Suspense,useEffect,useLayoutEffect,useMemo,useRef,useState} from 'react'
+import { useShallow } from 'zustand/react/shallow'
+import { threadMeta } from '../threadViews'
 import {ChevronLeft,ChevronRight,FolderOpen,Download,Share,MessagesSquare} from 'lucide-react'
 import type {Attachment,FilePreview,FolderRef} from '../shared/types'
 import {errorText} from '../shared/identity'
@@ -93,7 +95,31 @@ export function FileViewer(){
   const viewer=useHQ(s=>s.viewer)!
   const origin=useHQ(s=>s.fileSource)
   const {key,profile,photos}=viewer
-  const thread=useHQ(s=>s.threads[key])
+  const [index,page]=useState(()=>isPicture(first)?photos.findIndex(f=>f===first||f.id===first.id):-1)
+  const file:Input=photos[index]??first
+  const threadInfo=useHQ(
+    useShallow((s)=>{
+      const t=threadMeta(s)[key]
+      return {
+        exists:!!t,
+        profile:t?.profile,
+        sid:t?.sid,
+        storedId:t?.storedId,
+        title:t?.title,
+        readonly:t?.readonly,
+        archived:!!t?.archived,
+        submitting:!!t?.submitting,
+        loading:!!t?.loading,
+        hasPrompts:!!t?.prompts.length,
+        roomFiles:!!t?.roomFiles,
+        drafted:!!t?.files.some(f=>f.id===file.id&&!f.missing),
+      }
+    }),
+  )
+  const pinThread=useMemo(
+    ()=>threadInfo.exists?get().threads[key]:undefined,
+    [threadInfo.exists,threadInfo.storedId,threadInfo.sid,threadInfo.title,key],
+  )
   const [sourceSid,chooseSource]=useState(origin?.sid)
   const [displace,chooseDisplace]=useState(false)
   const inReply=useHQ(s=>!!s.reply)
@@ -101,8 +127,6 @@ export function FileViewer(){
   const remote=useHQ(s=>isRemote(s.host))
   const claw=useHQ(s=>isOpenClaw(s.host))
   const readOnly=useHQ(s=>s.host?.readOnly)
-  const [index,page]=useState(()=>isPicture(first)?photos.findIndex(f=>f===first||f.id===first.id):-1)
-  const file:Input=photos[index]??first
   const gallery=index>=0&&photos.length>1
   const pin=origin?.pin
   const link=file.mime==='text/uri-list'
@@ -144,10 +168,10 @@ export function FileViewer(){
   }
   const path=v?.path||file.path
   const generated=v?.type==='text'&&/\.html?$/i.test(file.name)
-  const canDraft=!!thread&&thread.profile===profile&&thread.sid===viewer.sid&&!thread.readonly&&!thread.archived&&!thread.submitting&&
-    !thread.prompts.length&&!readOnly&&!thread.loading&&!get().workEdit&&
-    (!profile.startsWith('room:')||!!thread.roomFiles)
-  const newDraft=!window.hq?.utility&&thread?.profile!==profile&&!!otherBot&&!readOnly&&!inReply
+  const canDraft=threadInfo.exists&&threadInfo.profile===profile&&threadInfo.sid===viewer.sid&&!threadInfo.readonly&&!threadInfo.archived&&!threadInfo.submitting&&
+    !threadInfo.hasPrompts&&!readOnly&&!threadInfo.loading&&!get().workEdit&&
+    (!profile.startsWith('room:')||threadInfo.roomFiles)
+  const newDraft=!window.hq?.utility&&threadInfo.profile!==profile&&!!otherBot&&!readOnly&&!inReply
   const canAsk=(canDraft||newDraft)&&!file.roomFile&&!profile.startsWith('room:')&&!link
   const online=useHQ(s=>s.status==='online')
   const pages=usePageAsking({file,pin,profile,chat:canDraft?key:undefined,page:generated&&!linked,shown:resource.value,replace:resource.replace})
@@ -170,7 +194,7 @@ export function FileViewer(){
     setDraft([t.draft,note].filter(Boolean).join('\n\n'),key)
     if(!keepOpen)navigate('chat')
   }
-  const drafted=(t?:typeof thread)=>!!t?.files.some(f=>f.id===file.id&&!f.missing)
+  const drafted=(t?:{files:Attachment[]})=>!!t?.files.some(f=>f.id===file.id&&!f.missing)
   async function attach(name:string,data:ArrayBuffer,note:string){
     eligible()
     const copy=await window.hq.call('stage',{name,mime:'image/png',data})
@@ -228,9 +252,9 @@ export function FileViewer(){
     canAsk,
     draftChanged,
     readOnly,
-    threadReadonly: thread?.readonly,
-    archived: thread?.archived,
-    busy: !!(thread?.submitting || thread?.loading || thread?.prompts.length || get().workEdit),
+    threadReadonly: threadInfo.readonly,
+    archived: threadInfo.archived,
+    busy: !!(threadInfo.submitting || threadInfo.loading || threadInfo.hasPrompts || get().workEdit),
     roomBlocked: !!(file.roomFile || profile.startsWith('room:')),
     hasLink: link,
   })
@@ -266,14 +290,14 @@ export function FileViewer(){
           else void selectBot(origin.profile,sourceSid)
         }}><MessagesSquare size={15}/><span>{uiText("Open source chat")}</span></button>}
         {!claw&&origin&&!linked&&<HideArtifact source={origin} dirty={draftChanged}/>}
-        {!linked&&!file.taskFile&&!file.roomFile&&!file.folderRef&&!draftChanged&&<PinControl key={file.id} profile={profile} file={file} thread={thread} sid={origin?.sid} pin={pin}/>}
+        {!linked&&!file.taskFile&&!file.roomFile&&!file.folderRef&&!draftChanged&&<PinControl key={file.id} profile={profile} file={file} thread={pinThread} sid={origin?.sid} pin={pin}/>}
       </div>}
       </div>
       {resource.progress?<div className="progress" role="status"><Spinner/><TransferWords row={resource.progress}/>
         <button className="secondary" onClick={()=>cancelTransfer(resource.progress!.id)}>{uiText("Cancel")}</button></div>:<Feedback {...resource}/>}
       {v?.truncated&&<p className="hint">{uiText("Preview shortened. Save a copy for the complete file.")}</p>}
       {v?.type==='image'&&v.data&&<PhotoMarkup key={file.id} source={v.data} name={file.name} edits={edits}
-        update={next=>mark(old=>({...old,[index]:next}))} attach={canDraft?attach:undefined} replaces={drafted(thread)}/>}
+        update={next=>mark(old=>({...old,[index]:next}))} attach={canDraft?attach:undefined} replaces={threadInfo.drafted}/>}
       {(v?.type==='video'||v?.type==='audio')&&<MediaPlayer file={file} preview={v}/>}
       {v?.type==='pdf'&&v.data&&<Suspense fallback={<Feedback loading/>}><PdfPreview data={v.data} name={file.name}/></Suspense>}
       {v?.type==='workbook'&&v.data&&<WorkbookPreview data={v.data}/>}

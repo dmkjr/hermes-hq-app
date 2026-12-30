@@ -7,6 +7,12 @@ import type { DesktopEvent } from '../src/shared/types'
 type ChatEvent = Extract<DesktopEvent, { kind: 'chat' }>
 type Verdict = 'shown' | 'withheld' | 'timeout' | undefined
 
+const MAX_WORDS_PER_CHAT = 256
+const MAX_WORDS_CHATS = 64
+const MAX_QUEUE_PER_CHAT = 256
+const MAX_QUEUED_CHATS = 64
+const MAX_FAILED = 64
+
 // A turn delivered by another Bot (or by anything else using `bot:`) is only a
 // candidate: its live answer can arrive in full although history withholds it.
 // Its words wait here for the stored row. Every other turn passes straight on.
@@ -34,15 +40,37 @@ export class ReplyGate {
     const { profile, sid, type, payload: p } = event
     const chat = JSON.stringify([profile, sid])
     const queue = this.queues.get(chat)
-    if (queue) { queue.push(event); return }
+    if (queue) {
+      if (queue.length >= MAX_QUEUE_PER_CHAT) {
+        const drop = queue.findIndex((item) => item.type === 'message.delta' || item.type === 'thinking.delta' || item.type === 'reasoning.delta')
+        queue.splice(drop >= 0 ? drop : 0, 1)
+      }
+      queue.push(event)
+      return
+    }
     if (type === 'session.info') this.pending(profile, sid, p.pending)
     const run = event.run || (typeof p.admission_id === 'string' ? p.admission_id : '')
     const candidate = !!run && this.bots.has(JSON.stringify([profile, sid, run])) ||
       String(record(p.persisted_turn).submission_id).startsWith('bot:')
     if (candidate && (type === 'message.delta' || type === 'message.interim')) {
       const held = this.words.get(chat) ?? []
-      held.push(event)
+      const last = held.at(-1)
+      if (
+        held.length >= MAX_WORDS_PER_CHAT &&
+        type === 'message.delta' &&
+        last?.type === 'message.delta' &&
+        last.run === event.run &&
+        typeof last.payload.text === 'string' &&
+        typeof p.text === 'string'
+      ) {
+        held[held.length - 1] = { ...last, payload: { ...last.payload, text: last.payload.text + p.text } }
+      } else {
+        if (held.length >= MAX_WORDS_PER_CHAT) held.shift()
+        held.push(event)
+      }
+      this.words.delete(chat)
       this.words.set(chat, held)
+      while (this.words.size > MAX_WORDS_CHATS) this.words.delete(this.words.keys().next().value!)
       return
     }
     if (type === 'message.start' || type === 'error') this.words.delete(chat)
@@ -50,7 +78,9 @@ export class ReplyGate {
       const words = this.words.get(chat) ?? []
       this.words.delete(chat)
       if (candidate && !hiddenBody(p) && displayText(p).trim()) {
+        this.queues.delete(chat)
         this.queues.set(chat, [])
+        while (this.queues.size > MAX_QUEUED_CHATS) this.queues.delete(this.queues.keys().next().value!)
         void this.check(chat, { ...event, run }, words)
         return
       }
@@ -93,7 +123,12 @@ export class ReplyGate {
       words.forEach(this.emit)
       this.emit({ ...event, payload: { ...event.payload, reply_check: 'shown' } })
     } else {
-      if (verdict !== 'withheld') this.failed.set(JSON.stringify([event.profile, event.sid, event.run]), event)
+      if (verdict !== 'withheld') {
+        const failedKey = JSON.stringify([event.profile, event.sid, event.run])
+        this.failed.delete(failedKey)
+        this.failed.set(failedKey, event)
+        while (this.failed.size > MAX_FAILED) this.failed.delete(this.failed.keys().next().value!)
+      }
       const { final_assistant_row_id: _final, ...turn } = record(event.payload.persisted_turn)
       this.emit({ ...event, payload: {
         text: '', content: '', status: event.payload.status, usage: event.payload.usage, persisted_turn: turn,
@@ -114,8 +149,16 @@ export class ReplyGate {
       payload: verdict === 'withheld' ? { withheld: true } : event.payload })
   }
 
-  reset(profile: string) {
-    for (const map of [this.words, this.queues])
+  reset(profile?: string) {
+    if (profile === undefined) {
+      this.words.clear()
+      this.queues.clear()
+      this.failed.clear()
+      this.bots.clear()
+      return
+    }
+    for (const map of [this.words, this.queues, this.failed])
       for (const key of map.keys()) if (JSON.parse(key)[0] === profile) map.delete(key)
+    for (const key of this.bots) if (JSON.parse(key)[0] === profile) this.bots.delete(key)
   }
 }

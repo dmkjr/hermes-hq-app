@@ -31,6 +31,15 @@ export class BrowserHistory{
   }
   perform(q:BrowserHistoryCommand):SavedPages{
     const identity=this.identity(q.profile)
+    if(q.action==='restore'){
+      const book=this.file.peek()??{pins:{},groups:[]}
+      const pins=book.pins[identity]??[]
+      const saved=!q.remember?undefined:book.groups.find(g=>g.identity===identity&&g.sid===q.sid)
+      const pages=clean([...pins,...saved?.pages??[]]).slice(0,32)
+      const active=saved?.active&&savedURL(saved.active)
+      if(active&&!pages.includes(active))pages.splice(31,1,active)
+      return {pages,active,pins:[...pins]}
+    }
     const book=this.file.read()??{pins:{},groups:[]}
     const other=()=>book.groups.filter(group=>group.identity!==identity||group.sid!==q.sid)
     let pins=book.pins[identity]??[]
@@ -56,7 +65,7 @@ export class BrowserHistory{
       book.groups=book.groups.slice(0,32)
       this.file.save(book)
     }
-    const saved=q.action==='restore'&&!q.remember?undefined:book.groups.find(g=>g.identity===identity&&g.sid===q.sid)
+    const saved=book.groups.find(g=>g.identity===identity&&g.sid===q.sid)
     const pages=clean([...pins,...saved?.pages??[]]).slice(0,32)
     const active=saved?.active&&savedURL(saved.active)
     if(active&&!pages.includes(active))pages.splice(31,1,active)

@@ -11,6 +11,7 @@ import com.hqbot.android.work.PlanSnapshot
 import com.hqbot.android.work.TASKS
 import com.hqbot.android.work.checked
 import java.time.ZoneId
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.*
 
@@ -44,7 +45,9 @@ internal class TaskReminders(private val context: Context, private val store: Lo
 
     private fun cancel(target: AlertTarget) = manager.cancel(target.accountKey, target.systemId)
     fun remove(owner: String) {
-        unschedule(ReminderBatch.restore(store.read(storage(owner))))
+        val batch = ReminderBatch.restore(store.read(storage(owner)))
+        TaskReminderReceiver.cancelWake(batch?.ticket)
+        unschedule(batch)
         store.remove(storage(owner))
         store.dismissAlerts(owner) { it.kind == AlertKind.TASK }.forEach(::cancel)
     }
@@ -149,12 +152,48 @@ class TaskReminderReceiver : BroadcastReceiver() {
         if (!clock && ticket == null) return
         val pending = goAsync()
         val app = context.applicationContext
-        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+        val key = ticket ?: "rearm"
+        val scope = activeScope()
+        activeJobs.remove(key)?.cancel()
+        val job = scope.launch {
             try {
-                val reminders = TaskReminders(app, Vault(app))
-                if (ticket != null) reminders.wake(ticket) else withContext(storeDispatcher) { reminders.rearm() }
+                withTimeoutOrNull(9_000L) {
+                    val reminders = TaskReminders(app, Vault(app))
+                    if (ticket != null) reminders.wake(ticket) else withContext(storeDispatcher) { reminders.rearm() }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (_: Exception) { /* A connected refresh will reconcile the list. */ }
-            finally { pending.finish() }
+            finally {
+                activeJobs.remove(key, coroutineContext[Job])
+                pending.finish()
+            }
+        }
+        activeJobs[key] = job
+    }
+
+    companion object {
+        private val scopeLock = Any()
+        private var wakeScope: CoroutineScope? = null
+        private val activeJobs = ConcurrentHashMap<String, Job>()
+
+        private fun activeScope(): CoroutineScope = synchronized(scopeLock) {
+            val current = wakeScope
+            if (current != null && current.isActive) current
+            else CoroutineScope(SupervisorJob() + Dispatchers.IO).also { wakeScope = it }
+        }
+
+        internal fun cancelWake(ticket: String?) {
+            if (ticket != null) activeJobs.remove(ticket)?.cancel()
+        }
+
+        internal fun cancelAll() {
+            val scope = synchronized(scopeLock) {
+                wakeScope.also { wakeScope = null }
+            }
+            activeJobs.values.forEach { it.cancel() }
+            activeJobs.clear()
+            scope?.cancel()
         }
     }
 }

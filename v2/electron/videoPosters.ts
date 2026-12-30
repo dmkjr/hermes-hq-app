@@ -18,6 +18,8 @@ type Deps = {
 // never touches the video, so a reply alone can't start a download.
 export class VideoPosters {
   private recent = new Map<string, VideoFacts>()
+  private diskCount?: number
+  private saves = 0
   constructor(private deps: Deps) {}
 
   async apply({ ref, save }: { ref: VideoRef; save?: VideoFacts }): Promise<VideoFacts | undefined> {
@@ -41,7 +43,7 @@ export class VideoPosters {
       const hit = this.recent.get(id)
       if (hit) return this.remember(id, hit)
       try {
-        const saved = videoFacts(file.read())
+        const saved = videoFacts(file.peek())
         return saved && this.remember(id, saved)
       } catch {
         return // A locked or damaged copy is only a missing picture.
@@ -53,8 +55,11 @@ export class VideoPosters {
     if (this.deps.owner(profile) !== owner) return
     this.remember(id, facts)
     try {
-      file.save(facts)
-      await this.prune()
+      await file.saveAsync(facts)
+      if (this.diskCount !== undefined) this.diskCount++
+      if (this.diskCount === undefined || this.diskCount > keep || ++this.saves % 25 === 0) {
+        await this.prune()
+      }
     } catch {
       // Without secure storage the picture lasts until HQ quits.
     }
@@ -70,11 +75,15 @@ export class VideoPosters {
 
   private async prune() {
     const names = (await readdir(this.deps.root)).filter((name) => /^[a-f0-9]{64}\.bin$/.test(name))
-    if (names.length <= keep) return
+    if (names.length <= keep) {
+      this.diskCount = names.length
+      return
+    }
     const rows = await Promise.all(
       names.map(async (name) => ({ name, time: (await stat(join(this.deps.root, name))).mtimeMs })),
     )
     rows.sort((a, b) => b.time - a.time)
     await Promise.all(rows.slice(keep).map(({ name }) => rm(join(this.deps.root, name), { force: true })))
+    this.diskCount = keep
   }
 }

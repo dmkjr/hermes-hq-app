@@ -18,11 +18,13 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 internal data class PhoneConfirmation(
     val token: String,
@@ -92,7 +94,8 @@ internal class PhoneServiceModel(
     private val fixture: PhoneWire? = null,
     // The direct samplehost account has usage-based rates. A fixed-price integration must
     // never fall back to these terms when a quote is unavailable.
-    private val providerRates: Boolean = false
+    private val providerRates: Boolean = false,
+    private val accessFlow: StateFlow<PhoneAccess?>? = null
 ) : CallPhoneTransport, AutoCloseable {
     private val demoWire = if (demo) PhoneDemo() else null
     private val storage = Mutex()
@@ -102,6 +105,8 @@ internal class PhoneServiceModel(
     private val ticket = AtomicReference<Ticket?>(null)
     private val _changes = MutableStateFlow(0L)
     val changes: StateFlow<Long> = _changes.asStateFlow()
+    private val _accessSignal = MutableStateFlow(0L)
+    @Volatile private var waitingForForeground = false
     @Volatile private var closed = false
     @Volatile private var book: PhoneBook? = null
     @Volatile private var inventory: PhoneInventory? = null
@@ -118,6 +123,7 @@ internal class PhoneServiceModel(
         book = next
         dirty = unsaved
         _changes.value++
+        _accessSignal.value++
     }
 
     private fun current() = book ?: throw PhoneProblem(STORAGE_ERROR)
@@ -191,6 +197,11 @@ internal class PhoneServiceModel(
         book = null
         inventory = null
         _changes.value++
+        _accessSignal.value++
+    }
+
+    fun notifyAccessChanged() {
+        _accessSignal.value++
     }
 
     suspend fun signOut() {
@@ -203,6 +214,9 @@ internal class PhoneServiceModel(
     /** No provider I/O. A history list is profile scoped. A chat card must additionally match the full owner. */
     fun view(owner: CallOwner): PhoneView? {
         val stamp = access() ?: return null
+        if (waitingForForeground && stamp.foreground && stamp.owner.account == accountId && stamp.owner.demo == demo) {
+            notifyAccessChanged()
+        }
         if (closed || owner != stamp.owner || owner.account != accountId || owner.demo != demo ||
             stamp.profileKey.isBlank() || owner.profile.isBlank()) return null
         val data = book
@@ -509,20 +523,46 @@ internal class PhoneServiceModel(
         restore()
         while (!closed && currentCoroutineContext().isActive) {
             val version = _changes.value
-            val stamp = access()
             val data = book ?: break
+            val hasPollable = data.records.any {
+                it.receipt != null && it.accountTag == data.account?.tag && (it.active || it.settling)
+            }
+            if (!hasPollable || dirty) {
+                // Idle (or unsaved local write / unconfirmed dial without receipt): suspend with zero access() polling.
+                _changes.first { it != version || closed }
+                continue
+            }
+            val stamp = access()
             if (stamp == null || !stamp.foreground || stamp.owner.account != accountId || stamp.owner.demo != demo) {
-                delay(2000)
+                if (accessFlow != null) {
+                    combine(accessFlow, _accessSignal) { next, _ -> next }.first { next ->
+                        closed || book?.records?.none {
+                            it.receipt != null && it.accountTag == book?.account?.tag && (it.active || it.settling)
+                        } == true ||
+                            (next != null && next.foreground && next.owner.account == accountId && next.owner.demo == demo)
+                    }
+                } else {
+                    val signal = _accessSignal.value
+                    waitingForForeground = true
+                    try {
+                        // Wake immediately on notifyAccessChanged() / publish() / close(), with a 30s safety cap
+                        // when an active call exists without an external accessFlow so focus loss can never deadlock.
+                        withTimeoutOrNull(30_000L) {
+                            _accessSignal.first { it != signal || closed }
+                        }
+                    } finally {
+                        waitingForForeground = false
+                    }
+                }
                 continue
             }
             val target = data.records.firstOrNull {
                 it.belongsTo(stamp) && it.receipt != null && it.accountTag == data.account?.tag &&
                     (it.active || it.settling)
             }
-            if (target == null || dirty) {
-                // Also wake when the host changes Bot with no state mutation.
-                if (data.records.any { (it.active || it.settling) && !it.belongsTo(stamp) }) delay(2500)
-                else _changes.first { it != version }
+            if (target == null) {
+                // Active call belongs to another Bot on this account; wake immediately on state change/close or bot switch.
+                withTimeoutOrNull(2500L) { _changes.first { it != version || closed } }
                 continue
             }
             val updated = phoneReadOrNull { refresh(stamp, target) }

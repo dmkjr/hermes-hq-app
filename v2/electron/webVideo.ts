@@ -77,11 +77,23 @@ export class WebVideos {
   async open(raw: string): Promise<FilePreview> {
     const { size, mime, name } = await this.info(raw)
     return this.media.remote(name, mime, size, async (start, end, signal) => {
-      const hop = await this.get(raw, `bytes=${start}-${end}`, signal)
-      if (hop.status === 206) return Readable.toWeb(hop.body) as ReadableStream<Uint8Array>
-      const part = slice(start, end)
-      void pipeline(hop.body, part).catch(() => {})
-      return Readable.toWeb(part) as ReadableStream<Uint8Array>
+      const stop = new AbortController()
+      const onAbort = () => stop.abort(signal.reason)
+      if (signal.aborted) stop.abort(signal.reason)
+      else signal.addEventListener('abort', onAbort, { once: true })
+      let hop: Hop
+      try {
+        hop = await this.get(raw, `bytes=${start}-${end}`, stop.signal)
+      } catch (error) {
+        signal.removeEventListener('abort', onAbort)
+        throw error
+      }
+      const cleanup = () => {
+        signal.removeEventListener('abort', onAbort)
+        stop.abort()
+        if (!hop.body.destroyed) hop.body.destroy()
+      }
+      return toSlicedWebStream(hop.body, hop.status === 206 ? undefined : { start, end }, cleanup)
     })
   }
   /** Writes beside the chosen file first, so a dropped download never leaves half a video in its place. */
@@ -108,17 +120,80 @@ export class WebVideos {
     }
   }
 }
-// Some hosts ignore Range and always send the whole file.
-function slice(start: number, end: number) {
+// Some hosts ignore Range and always send the whole file. Pull-driven slicing
+// stops and tears down the upstream body as soon as the requested range ends or cancels.
+function toSlicedWebStream(
+  body: Readable,
+  range: { start: number; end: number } | undefined,
+  cleanup: () => void,
+): ReadableStream<Uint8Array> {
   let at = 0
-  return new Transform({
-    transform(chunk: Buffer, _encoding, done) {
-      const from = Math.max(0, start - at)
-      const to = Math.min(chunk.length, end + 1 - at)
-      at += chunk.length
-      if (from < to) this.push(chunk.subarray(from, to))
-      if (at > end) this.push(null)
-      done()
+  let closed = false
+  let ctrl!: ReadableStreamDefaultController<Uint8Array>
+  const detach = () => {
+    body.off('data', onData)
+    body.off('end', onEnd)
+    body.off('close', onClose)
+    body.off('error', onError)
+  }
+  const finish = () => {
+    if (closed) return
+    closed = true
+    detach()
+    cleanup()
+    try {
+      ctrl.close()
+    } catch { /* Already closed or errored. */ }
+  }
+  const fail = (error: unknown) => {
+    if (closed) return
+    closed = true
+    detach()
+    cleanup()
+    try {
+      ctrl.error(error)
+    } catch { /* Already closed or errored. */ }
+  }
+  const onData = (chunk: Buffer | Uint8Array) => {
+    if (closed) return
+    const buf = chunk instanceof Uint8Array ? chunk : Buffer.from(chunk)
+    if (range) {
+      const from = Math.max(0, range.start - at)
+      const to = Math.min(buf.length, range.end + 1 - at)
+      at += buf.length
+      if (from < to) ctrl.enqueue(buf.subarray(from, to))
+      if (at > range.end) {
+        finish()
+        return
+      }
+    } else {
+      ctrl.enqueue(buf)
+    }
+    if ((ctrl.desiredSize ?? 1) <= 0) body.pause()
+  }
+  const onEnd = () => finish()
+  const onClose = () => finish()
+  const onError = (error: unknown) => fail(error)
+
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      ctrl = controller
+      body.on('data', onData)
+      body.pause()
+      body.once('end', onEnd)
+      body.once('close', onClose)
+      body.once('error', onError)
+      body.on('error', () => {})
+      if (body.destroyed || body.readableEnded) finish()
+    },
+    pull() {
+      if (!closed) body.resume()
+    },
+    cancel() {
+      if (closed) return
+      closed = true
+      detach()
+      cleanup()
     },
   })
 }

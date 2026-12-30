@@ -22,10 +22,18 @@ const token = new RegExp(
   ].join('|'),
   'gim',
 )
+const thinkingTag = new RegExp('<\\/?(?:' + thinking.join('|') + ')>', 'i')
 type Block = { at: number; end?: number }
 
 export function publicAnswer(text: string, streaming = false): string {
   if (!text.includes('<')) return text
+  if (!thinkingTag.test(text)) {
+    if (!streaming) return text
+    const tailAt = text.lastIndexOf('<')
+    if (tailAt < 0 || tailAt <= text.length - 24) return text
+    const suffix = text.slice(tailAt).toLowerCase()
+    if (!thinking.some((name) => ('<' + name + '>').startsWith(suffix))) return text
+  }
   let fence = ''
   // Pair prose tags by name in opening order. An unmatched mention cannot
   // swallow a later block, and a code example cannot close a prose block.

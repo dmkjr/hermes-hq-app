@@ -78,7 +78,16 @@ import kotlinx.coroutines.launch
     val previewSource = m.previewTransport()
     val marks = m.bots.filterNot { it.key in excluded }.mapNotNull(Bot::primaryMark)
     LaunchedEffect(previewSource, marks) {
-        if (previewSource != null && marks.isNotEmpty()) m.loadBotPreviews(previewSource, marks)
+        if (previewSource != null && marks.isNotEmpty()) m.requestBotPreviews(previewSource, marks)
+    }
+    val unreadBots by remember(m) {
+        derivedStateOf { m.threads.filter { it.unread }.mapTo(hashSetOf()) { it.profile } }
+    }
+    val questionBots by remember(m) {
+        derivedStateOf { m.chats.values.filter { it.questions.isNotEmpty() }.mapTo(hashSetOf()) { it.thread.profile } }
+    }
+    val runningBots by remember(m) {
+        derivedStateOf { m.chats.values.filter { it.running }.mapTo(hashSetOf()) { it.thread.profile } }
     }
     val latest = m.bots.associate { bot ->
         val main = rosterChat(bot, byBot[bot.key].orEmpty(), m.deletingKeys)
@@ -203,7 +212,10 @@ import kotlinx.coroutines.launch
                             BotSwipe(bot, revealed == bot.key, m.prefs.isMuted(bot.key, LocalMuteClock.current.now()),
                                 reveal = { revealed = if (it) bot.key else "" },
                                 chats = { chatsFor(bot) }, mute = { m.requestMute(bot.key) }, more = { menu = bot }) {
-                                RosterRow(bot, latest[bot.key], m, bot.key in pinned) { menu = bot }
+                                RosterRow(bot, latest[bot.key], m, bot.key in pinned,
+                                    unread = bot.key in unreadBots,
+                                    request = bot.key in questionBots,
+                                    running = bot.key in runningBots) { menu = bot }
                             }
                         }
                         val linked = tasks[bot.key].orEmpty()
@@ -232,7 +244,7 @@ import kotlinx.coroutines.launch
                                 horizontalAlignment = Alignment.CenterHorizontally) {
                                 Box {
                                     Face(bot, 74.dp)
-                                    val unread = m.threads.any { it.profile == bot.key && it.unread }
+                                    val unread = bot.key in unreadBots
                                     val silent = m.prefs.isMuted(bot.key, LocalMuteClock.current.now())
                                     if (unread || silent) Row(Modifier.align(Alignment.TopEnd),
                                         verticalAlignment = Alignment.CenterVertically) {
@@ -273,7 +285,12 @@ import kotlinx.coroutines.launch
                 }
                 if (concealed.isNotEmpty()) {
                     item { LinkRow("Hidden · " + concealed.size, onClick = { hidden = !hidden }) }
-                    if (hidden || query.isNotBlank()) items(concealed, key = Bot::key) { bot -> RosterRow(bot, latest[bot.key], m, bot.key in pinned) { menu = bot } }
+                    if (hidden || query.isNotBlank()) items(concealed, key = Bot::key) { bot ->
+                        RosterRow(bot, latest[bot.key], m, bot.key in pinned,
+                            unread = bot.key in unreadBots,
+                            request = bot.key in questionBots,
+                            running = bot.key in runningBots) { menu = bot }
+                    }
                 }
                 if (matchingChats.isNotEmpty()) item { Section("Chats") }
                 items(matchingChats, key = { "match." + it.key }) { thread ->
@@ -374,13 +391,14 @@ import kotlinx.coroutines.launch
     }
 }
 
-@Composable private fun RosterRow(bot: Bot, thread: ThreadRef?, m: HqModel, pinned: Boolean, menu: () -> Unit) {
+@Composable private fun RosterRow(
+    bot: Bot, thread: ThreadRef?, m: HqModel, pinned: Boolean,
+    unread: Boolean, request: Boolean, running: Boolean, menu: () -> Unit,
+) {
     val silent = m.prefs.isMuted(bot.key, LocalMuteClock.current.now())
     val large = androidx.compose.ui.platform.LocalDensity.current.fontScale >= 1.4f
-    val unread = m.threads.any { it.profile == bot.key && it.unread }
     val draft = m.drafts[thread?.key]?.text?.takeIf { it.isNotBlank() }
     val use = m.screens.active(bot.key)
-    val request = m.chats.values.any { it.thread.profile == bot.key && it.questions.isNotEmpty() }
     val preview = when {
         request -> "Waiting for your answer"
         use != null -> use.detail
@@ -399,7 +417,7 @@ import kotlinx.coroutines.launch
     Row(Modifier.fillMaxWidth().screenCard().combinedClickable(role = Role.Button, onClick = { m.openBot(bot) }, onLongClick = menu)
         .heightIn(min = (60 + gap * 2).dp).padding(horizontal = 20.dp, vertical = gap.dp),
         verticalAlignment = Alignment.CenterVertically) {
-        ActivityFace(bot, m.chats.values.any { it.thread.profile == bot.key && it.running }, 53.dp)
+        ActivityFace(bot, running, 53.dp)
         Spacer(Modifier.width(11.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {

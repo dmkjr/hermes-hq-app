@@ -101,57 +101,111 @@ type Deps = {
   tree(profile: string): Promise<unknown>
   config(profile: string): Promise<Record<string, unknown>>
   mainFolder(profile: string): Promise<string | undefined>
+  knownMainFolder?(profile: string): string | undefined
+  failBackoffMs?: number
+  concurrency?: number
+  now?: () => number
 }
+type OwnFolder = { until: number; config?: string; main?: string }
 const keepFor = 600_000
+const defaultFailBackoff = 15_000
+const defaultConcurrency = 3
 
 export class FoundFolders {
-  private own = new Map<string, { at: number; config?: string; main?: string }>()
-  constructor(private deps: Deps) {}
+  private own = new Map<string, OwnFolder>()
+  private epoch = 0
   // The list of every Bot asks at once. One read each is enough.
-  private asking = new Map<string, ReturnType<FoundFolders['read']>>()
+  private asking = new Map<string, Promise<OwnFolder>>()
+  private listing = new Map<string, Promise<FoundFolder[]>>()
+  constructor(private deps: Deps) {}
+  private now() {
+    return this.deps.now ? this.deps.now() : Date.now()
+  }
+  private backoffMs() {
+    return this.deps.failBackoffMs ?? defaultFailBackoff
+  }
+  private maxConcurrency() {
+    return Math.max(1, Math.min(3, this.deps.concurrency ?? defaultConcurrency))
+  }
+  forget(profile?: string) {
+    this.epoch++
+    this.listing.clear()
+    if (profile === undefined) {
+      this.own.clear()
+      this.asking.clear()
+      return
+    }
+    this.own.delete(profile)
+    this.asking.delete(profile)
+  }
   private learn(profile: string) {
     const running = this.asking.get(profile)
     if (running) return running
-    const next = this.read(profile).finally(() => this.asking.delete(profile))
+    const myEpoch = this.epoch
+    const next = this.read(profile, myEpoch).finally(() => {
+      if (this.asking.get(profile) === next) this.asking.delete(profile)
+    })
     this.asking.set(profile, next)
     return next
   }
-  private async read(profile: string): Promise<{ at: number; config?: string; main?: string }> {
+  private async read(profile: string, myEpoch: number): Promise<OwnFolder> {
     const known = this.own.get(profile)
-    if (known && Date.now() - known.at < keepFor) return known
+    if (known && this.now() < known.until) return known
     let failed = false
     const miss = () => {
       failed = true
       return undefined
     }
+    const fastMain = configFolder(this.deps.knownMainFolder?.(profile))
     const [config, main] = await Promise.all([
       this.deps.config(profile).catch(miss),
-      this.deps.mainFolder(profile).catch(miss),
+      fastMain ? Promise.resolve(fastMain) : this.deps.mainFolder(profile).catch(miss),
     ])
-    const next = {
-      at: failed ? 0 : Date.now(),
+    const now = this.now()
+    const next: OwnFolder = {
+      until: failed ? now + this.backoffMs() : now + keepFor,
       config: config ? configFolder(record(record(config).terminal).cwd) : known?.config,
       main: configFolder(main) ?? known?.main,
     }
-    this.own.set(profile, next)
+    if (myEpoch === this.epoch) this.own.set(profile, next)
     return next
   }
-  async list(profile: string): Promise<FoundFolder[]> {
-    if (!this.deps.profiles().includes(profile)) throw Error('Choose an available Bot.')
+  private async loadList(profile: string): Promise<FoundFolder[]> {
     const answer = await this.deps.tree(profile)
     if (!treeFolders(answer).some((node) => node.found)) return []
-    const known = new Map(
-      await Promise.all(this.deps.profiles().map(async (id) => [id, await this.learn(id)] as const)),
+    const ids = [...new Set(this.deps.profiles())]
+    const known = new Map<string, OwnFolder>()
+    const queue = [...ids]
+    const workers = Math.min(this.maxConcurrency(), queue.length)
+    await Promise.all(
+      Array.from({ length: workers }, async () => {
+        for (let id = queue.shift(); id !== undefined; id = queue.shift()) {
+          known.set(id, await this.learn(id))
+        }
+      }),
     )
     const folders = [...known.values()].flatMap(({ config, main }) =>
       [config, main].flatMap((path) => path ?? []),
     )
     return foundFolders(answer, profile, folders, known.get(profile)?.main)
   }
+  async list(profile: string): Promise<FoundFolder[]> {
+    if (!this.deps.profiles().includes(profile)) throw Error('Choose an available Bot.')
+    const running = this.listing.get(profile)
+    if (running) return running
+    const task = this.loadList(profile).finally(() => {
+      if (this.listing.get(profile) === task) this.listing.delete(profile)
+    })
+    this.listing.set(profile, task)
+    return task
+  }
   /** Only a folder this Bot's gateway still reports can start a chat. */
   async check(profile: string, path: unknown) {
-    if (typeof path === 'string' && (await this.list(profile)).some((folder) => folder.path === path))
-      return path
+    if (typeof path !== 'string')
+      throw Error('This folder is no longer listed for this Bot. Choose where to start the chat.')
+    if (!this.deps.profiles().includes(profile)) throw Error('Choose an available Bot.')
+    const answer = await this.deps.tree(profile)
+    if (foundFolders(answer, profile, []).some((folder) => folder.path === path)) return path
     throw Error('This folder is no longer listed for this Bot. Choose where to start the chat.')
   }
 }

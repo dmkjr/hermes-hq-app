@@ -4,7 +4,7 @@ import type * as W from '../vendor/hermes/gateway-contract.generated'
 import {allowedWhileWorking,checkSnapshot,protectedChat} from '../src/shared/sessionReview'
 import { storedId } from '../src/shared/identity'
 import type { Ops } from '../src/shared/types'
-import { localProfile } from './agent'
+import { localProfileAsync, withLocalHelperSlot } from './agent'
 import { localCommand } from './connection'
 import type { Profiles } from './profiles'
 
@@ -60,6 +60,8 @@ with contextlib.redirect_stdout(sys.stderr):
 print(json.dumps(dict(sessions=rows, readReceipts=receipts, scope="stored", next_cursor=str(index) if more else None)))
 `
 
+const filteredFlights = new Map<string, Promise<W.CanonicalListResult>>()
+
 export async function filteredSessions(
   profiles: Profiles,
   q: Ops['sessions'][0],
@@ -75,28 +77,37 @@ export async function filteredSessions(
     throw new Error('Refresh the session list and try again.')
   if (process.env.HQ_BOT_HERMES && !process.env.HERMES_HOME)
     throw new Error('The selected gateway has no local history index.')
-  const { python, home, root } = localProfile(profiles, profile)
-  const { env, cwd } = localCommand()
-  delete (env as NodeJS.ProcessEnv).HERMES_HOME
-  try {
-    const running = promisify(execFile)(
-      python,
-      ['-I', '-c', listScript, root, home, profile, scope, cursor],
-      {
-        env: { ...env, HERMES_DISABLE_LAZY_INSTALLS: '1' },
-        cwd,
-        timeout: 16000,
-        maxBuffer: 2 * 1024 * 1024,
-      },
-    )
-    running.child.stdin?.on('error', () => {})
-    running.child.stdin?.end(query ?? '')
-    const response = JSON.parse((await running).stdout)
-    if (Array.isArray(response.sessions)) return response
-  } catch {
-    // Never forward a subprocess error or any of its output to the renderer.
-  }
-  throw new Error('Hermes could not read this Bot’s history index.')
+  const { python, home, root } = await localProfileAsync(profiles, profile)
+  const key = JSON.stringify([home, profile, scope, cursor, query ?? ''])
+  const existing = filteredFlights.get(key)
+  if (existing) return existing
+  const flight = withLocalHelperSlot(async () => {
+    const { env, cwd } = localCommand()
+    delete (env as NodeJS.ProcessEnv).HERMES_HOME
+    try {
+      const running = promisify(execFile)(
+        python,
+        ['-I', '-c', listScript, root, home, profile, scope, cursor],
+        {
+          env: { ...env, HERMES_DISABLE_LAZY_INSTALLS: '1' },
+          cwd,
+          timeout: 16000,
+          maxBuffer: 2 * 1024 * 1024,
+        },
+      )
+      running.child.stdin?.on('error', () => {})
+      running.child.stdin?.end(query ?? '')
+      const response = JSON.parse((await running).stdout)
+      if (Array.isArray(response.sessions)) return response
+    } catch {
+      // Never forward a subprocess error or any of its output to the renderer.
+    }
+    throw new Error('Hermes could not read this Bot’s history index.')
+  }).finally(() => {
+    if (filteredFlights.get(key) === flight) filteredFlights.delete(key)
+  })
+  filteredFlights.set(key, flight)
+  return flight
 }
 
 type Request = Ops['sessionAction'][0]

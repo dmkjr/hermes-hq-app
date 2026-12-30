@@ -129,6 +129,8 @@ export function jsonRpcErrorFromFrame(raw: unknown, fallbackMessage = 'Hermes RP
  */
 export interface JsonRpcTransport {
   send(text: string): void
+  /** Optional hint that the underlying socket is actively draining a large fragmented frame. */
+  isDraining?: () => boolean
 }
 
 export interface JsonRpcRequestChannelOptions {
@@ -159,6 +161,8 @@ export interface JsonRpcRequestChannelOptions {
   onUncorrelatedError?: (error: JsonRpcGatewayError) => void
   requestIdPrefix?: string
   requestTimeoutMs?: number
+  /** Cap concurrent bulk/background read RPCs so interactive traffic stays responsive (default 3). */
+  maxBackgroundConcurrency?: number
   /**
    * What resets the heartbeat deadline. `'response'` (default): only a
    * `gateway.ping` pong or a response to one of our requests — a backend
@@ -242,6 +246,57 @@ interface PendingCall {
   reject: (error: Error) => void
   resolve: (value: unknown) => void
   timer?: ReturnType<typeof setTimeout>
+  background?: boolean
+  dispatched?: boolean
+}
+
+interface QueuedBackgroundCall {
+  id: GatewayRequestId
+  transport: JsonRpcTransport
+  payload: string
+  detachAbort: () => void
+  reject: (error: Error) => void
+}
+
+const DEFAULT_BACKGROUND_CONCURRENCY = 3
+const LARGE_UPLOAD_FRAME_BYTES = 256 * 1024
+const UPLOAD_TAIL_LEN = 64
+
+const BACKGROUND_RPC_METHODS = new Set([
+  'session.transcript',
+  'session.list',
+  'session.active_list',
+  'projects.list',
+  'projects.tree',
+  'projects.project_sessions',
+  'profiles.list',
+  'profiles.get_asset',
+  'inbox.list',
+  'usage.bars',
+  'sessions.usage'
+])
+
+function isBackgroundRpc(method: string, params: Record<string, unknown>): boolean {
+  if (BACKGROUND_RPC_METHODS.has(method)) {
+    return true
+  }
+
+  return method === 'cron.manage' && (!params.action || params.action === 'list')
+}
+
+const activeUploadChannels = new Set<JsonRpcRequestChannel>()
+
+/** Notify any channel currently draining a large fragmented frame so heartbeat accounting tracks live chunk progress. */
+export function noteUploadChunkProgress(frameTail: string): void {
+  if (!frameTail || !activeUploadChannels.size) {
+    return
+  }
+
+  const now = Date.now()
+
+  for (const channel of activeUploadChannels) {
+    channel.noteUploadTailProgress(frameTail, now)
+  }
 }
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 120_000
@@ -291,6 +346,10 @@ const unrefTimer = (timer: unknown) => {
 export class JsonRpcRequestChannel {
   private nextId = 0
   private readonly pending = new Map<GatewayRequestId, PendingCall>()
+  private readonly largeUploads = new Map<GatewayRequestId, string>()
+  private lastUploadProgressAt = 0
+  private activeBackground = 0
+  private readonly backgroundQueue: QueuedBackgroundCall[] = []
   private transport: JsonRpcTransport | null = null
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null
   private heartbeatSequence = 0
@@ -380,6 +439,7 @@ export class JsonRpcRequestChannel {
       onUnhandledRequest: options.onUnhandledRequest,
       requestIdPrefix: options.requestIdPrefix ?? 'r',
       requestTimeoutMs: options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+      maxBackgroundConcurrency: Math.max(1, options.maxBackgroundConcurrency ?? DEFAULT_BACKGROUND_CONCURRENCY),
       unrefTimers: options.unrefTimers ?? false,
       userDevice: options.userDevice,
       workingSessionCount: options.workingSessionCount
@@ -488,6 +548,70 @@ export class JsonRpcRequestChannel {
     return { ...params, surface: this.options.replySurface }
   }
 
+  /** Internal hook called by `noteUploadChunkProgress` when a matching fragmented upload advances. */
+  noteUploadTailProgress(frameTail: string, at: number): void {
+    for (const tail of this.largeUploads.values()) {
+      if (tail === frameTail || frameTail.includes(tail) || tail.includes(frameTail)) {
+        this.lastUploadProgressAt = Math.max(this.lastUploadProgressAt, at)
+        return
+      }
+    }
+  }
+
+  private trackLargeUpload(id: GatewayRequestId, payload: string): void {
+    if (payload.length < LARGE_UPLOAD_FRAME_BYTES) {
+      return
+    }
+
+    this.largeUploads.set(id, payload.slice(-UPLOAD_TAIL_LEN))
+    this.lastUploadProgressAt = Date.now()
+    activeUploadChannels.add(this)
+  }
+
+  private untrackLargeUpload(id: GatewayRequestId): void {
+    if (this.largeUploads.delete(id) && this.largeUploads.size === 0) {
+      activeUploadChannels.delete(this)
+    }
+  }
+
+  private removeQueuedBackground(id: GatewayRequestId): void {
+    const idx = this.backgroundQueue.findIndex(item => item.id === id)
+
+    if (idx >= 0) {
+      this.backgroundQueue.splice(idx, 1)
+    }
+  }
+
+  private pumpBackgroundQueue(): void {
+    while (this.activeBackground < this.options.maxBackgroundConcurrency && this.backgroundQueue.length > 0) {
+      const next = this.backgroundQueue.shift()!
+      const call = this.pending.get(next.id)
+
+      if (!call) {
+        continue
+      }
+
+      if (this.transport !== next.transport) {
+        this.clearPending(next.id)
+        next.detachAbort()
+        next.reject(new GatewayTransportError('not_connected', 'gateway not connected'))
+        continue
+      }
+
+      call.dispatched = true
+      this.activeBackground += 1
+
+      try {
+        this.trackLargeUpload(next.id, next.payload)
+        next.transport.send(next.payload)
+      } catch (error) {
+        this.clearPending(next.id)
+        next.detachAbort()
+        next.reject(error instanceof Error ? error : new Error(String(error)))
+      }
+    }
+  }
+
   request<T>(
     method: string,
     params: Record<string, unknown> = {},
@@ -506,6 +630,8 @@ export class JsonRpcRequestChannel {
     }
 
     const id = this.options.createRequestId(++this.nextId)
+    const background = isBackgroundRpc(method, params)
+    const payload = JSON.stringify({ jsonrpc: '2.0', id, method, params: this.submissionParams(method, params) })
 
     return new Promise<T>((resolve, reject) => {
       let onAbort: (() => void) | undefined
@@ -517,6 +643,8 @@ export class JsonRpcRequestChannel {
       }
 
       const pending: PendingCall = {
+        background,
+        dispatched: false,
         resolve: value => {
           detachAbort()
           resolve(value as T)
@@ -529,7 +657,8 @@ export class JsonRpcRequestChannel {
 
       if (timeoutMs > 0) {
         pending.timer = setTimeout(() => {
-          if (this.pending.delete(id)) {
+          if (this.pending.has(id)) {
+            this.clearPending(id)
             detachAbort()
             // Include the configured timeout so a caller (or a user looking
             // at an error toast) can tell whether the default window fired
@@ -558,8 +687,20 @@ export class JsonRpcRequestChannel {
 
       this.pending.set(id, pending)
 
+      if (background && this.activeBackground >= this.options.maxBackgroundConcurrency) {
+        this.backgroundQueue.push({ id, transport, payload, detachAbort, reject })
+        return
+      }
+
+      pending.dispatched = true
+
+      if (background) {
+        this.activeBackground += 1
+      }
+
       try {
-        transport.send(JSON.stringify({ jsonrpc: '2.0', id, method, params: this.submissionParams(method, params) }))
+        this.trackLargeUpload(id, payload)
+        transport.send(payload)
       } catch (error) {
         this.clearPending(id)
         detachAbort()
@@ -989,6 +1130,21 @@ export class JsonRpcRequestChannel {
       lastTickAt = now
       previousTickLate = late
 
+      // While a large fragmented upload is actively draining chunks across this socket,
+      // WS data frames cannot interleave with its fragments; pause heartbeat deadline
+      // accounting as long as chunk writes continue advancing within the deadline window.
+      const activelyUploading =
+        (transport.isDraining?.() === true || this.largeUploads.size > 0) &&
+        this.lastUploadProgressAt > 0 &&
+        now - this.lastUploadProgressAt < this.options.heartbeatDeadlineMs
+
+      if (activelyUploading) {
+        this.lastLivenessAt = Math.max(this.lastLivenessAt, this.lastUploadProgressAt || now)
+        graceProbeSent = false
+        this.endStallProbeEpisode()
+        return
+      }
+
       const unanswered = lastPingAt > this.lastLivenessAt
 
       if (!unanswered) {
@@ -1172,9 +1328,24 @@ export class JsonRpcRequestChannel {
     }
 
     this.pending.delete(id)
+    this.untrackLargeUpload(id)
+
+    if (call?.background) {
+      if (call.dispatched) {
+        this.activeBackground = Math.max(0, this.activeBackground - 1)
+        this.pumpBackgroundQueue()
+      } else {
+        this.removeQueuedBackground(id)
+      }
+    }
   }
 
   private rejectAllPending(error: Error): void {
+    this.backgroundQueue.length = 0
+    this.activeBackground = 0
+    this.largeUploads.clear()
+    activeUploadChannels.delete(this)
+
     for (const [id, call] of this.pending) {
       if (call.timer) {
         clearTimeout(call.timer)

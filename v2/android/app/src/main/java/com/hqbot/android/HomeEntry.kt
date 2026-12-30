@@ -71,14 +71,23 @@ class HqWidget : AppWidgetProvider() {
     LaunchedEffect(m.account, m.pages.map { it.id }, m.link) {
         if (m.online && m.engine != Engine.DEMO) m.publishShortcuts()
     }
-    val gateway = m.api
+    val accountId = m.account?.key
     val workspace = m.nav.page == "workspace"
-    LaunchedEffect(m.account, gateway, m.inForeground, m.online, workspace) {
-        if (m.inForeground && m.online && gateway != null && m.engine != Engine.OPENCLAW) m.taskSwitch.refresh(gateway)
+    LaunchedEffect(accountId, m.workEpoch, m.inForeground, m.online, workspace) {
+        if (m.inForeground && m.online && m.engine != Engine.OPENCLAW) {
+            if (!workspace) kotlinx.coroutines.delay(500)
+            val currentApi = m.api
+            if (currentApi != null && m.inForeground && m.online && (workspace || m.taskSwitch.state == null)) {
+                m.taskSwitch.refresh(currentApi)
+            }
+        }
     }
     val enabled = m.prefs.taskRemindersEnabled()
-    LaunchedEffect(m.account, m.api, enabled, m.inForeground, m.online, m.deadlineRevision) {
-        if (enabled && m.inForeground && m.online) m.monitorDeadlines()
+    LaunchedEffect(accountId, m.workEpoch, enabled, m.inForeground, m.online) {
+        if (enabled && m.inForeground && m.online) {
+            kotlinx.coroutines.delay(350)
+            m.monitorDeadlines()
+        }
     }
     val visible = m.selected?.takeIf { m.focused && !it.fresh && !m.credentialsForm }
     DisposableEffect(visible?.key, m.account) {

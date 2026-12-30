@@ -1,5 +1,7 @@
 package com.hqbot.android
 
+import android.content.ComponentCallbacks2
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Build
@@ -25,8 +27,15 @@ import androidx.compose.ui.graphics.colorspace.ColorSpaces
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import com.hqbot.android.library.ArtifactIndexStore
+import com.hqbot.android.projects.ProjectDirectoryCache
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import kotlin.math.hypot
@@ -46,24 +55,159 @@ internal fun ActivityFace(bot: Bot, working: Boolean, size: Dp = 48.dp, modifier
     Face(bot, size, if (label.isNotEmpty()) framed.semantics { stateDescription = label } else framed)
 }
 
+private val defaultBackdropPresets = listOf(
+    BackdropPreset("glow", "Theme Glow", "Classic"),
+    BackdropPreset("solidTint", "Theme Tint", "Solids"),
+)
+
+@Volatile private var cachedBackdropPresets: List<BackdropPreset>? = null
+
+internal object BackdropCache {
+    private class Flight(val generation: Long, val deferred: Deferred<Bitmap?>, var readers: Int = 0)
+
+    val previews = object : LruCache<String, Bitmap>(8 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap) = value.allocationByteCount.coerceAtLeast(1)
+    }
+    val fullSize = LruCache<String, Bitmap>(3)
+    private val accountLock = Any()
+    private val flightLock = Any()
+    private val flightScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val inFlight = HashMap<String, Flight>()
+    private var generation = 0L
+    private var lastAccount: String? = null
+
+    fun onAccountActive(accountKey: String?) {
+        val prev = synchronized(accountLock) {
+            val before = lastAccount
+            lastAccount = accountKey
+            before
+        }
+        if (accountKey == null) {
+            evictFullAndCancelFlights()
+            PortraitCache.evictAll()
+            ProjectDirectoryCache.clearAll()
+            ArtifactIndexStore.clearAll()
+            GatewayRoomsCache.invalidate(null)
+        } else if (prev != null && prev != accountKey) {
+            evictFullAndCancelFlights()
+            PortraitCache.evictAll()
+            ProjectDirectoryCache.clearExcept(accountKey)
+            ArtifactIndexStore.clearExceptAccount(accountKey)
+            GatewayRoomsCache.invalidateExcept(accountKey)
+        }
+    }
+
+    private fun evictFullAndCancelFlights() {
+        fullSize.evictAll()
+        synchronized(flightLock) {
+            generation++
+            val iter = inFlight.entries.iterator()
+            while (iter.hasNext()) {
+                val (_, flight) = iter.next()
+                iter.remove()
+                flight.deferred.cancel()
+            }
+        }
+    }
+
+    suspend fun getOrLoadFull(key: String, loader: suspend () -> Bitmap?): Bitmap? {
+        fullSize.get(key)?.takeUnless { it.isRecycled }?.let { return it }
+        val flight = synchronized(flightLock) {
+            fullSize.get(key)?.takeUnless { it.isRecycled }?.let { return it }
+            val gen = generation
+            val existing = inFlight[key]
+            val target = if (existing != null && existing.generation == gen &&
+                !existing.deferred.isCancelled && !existing.deferred.isCompleted
+            ) {
+                existing
+            } else {
+                val deferred = flightScope.async(start = CoroutineStart.LAZY) {
+                    val decoded = loader()
+                    if (decoded != null && !decoded.isRecycled) {
+                        synchronized(flightLock) {
+                            if (generation == gen) fullSize.put(key, decoded)
+                        }
+                    }
+                    decoded
+                }
+                Flight(gen, deferred).also { inFlight[key] = it }
+            }
+            target.readers++
+            target
+        }
+        return try {
+            flight.deferred.await()
+        } finally {
+            synchronized(flightLock) {
+                flight.readers--
+                if (flight.readers <= 0 && inFlight[key] === flight) {
+                    inFlight.remove(key)
+                    if (!flight.deferred.isCompleted) flight.deferred.cancel()
+                }
+            }
+        }
+    }
+
+    fun evictAll() {
+        evictFullAndCancelFlights()
+        previews.evictAll()
+    }
+}
+
 @Composable
 internal fun WithAppearance(m: HqModel, content: @Composable () -> Unit) {
-    val assets = LocalContext.current.assets
-    val catalog = remember(assets) {
-        try {
-            val text = assets.open("backdrops/presets.json").bufferedReader().use { it.readText() }
-            BackdropPreset.read(JSONArray(text))
-        } catch (_: Exception) {
-            listOf(BackdropPreset("glow", "Theme Glow", "Classic"), BackdropPreset("solidTint", "Theme Tint", "Solids"))
+    val context = LocalContext.current
+    val assets = context.assets
+    val catalog by produceState(cachedBackdropPresets ?: defaultBackdropPresets, assets) {
+        if (cachedBackdropPresets == null) {
+            val loaded = withContext(Dispatchers.IO) {
+                try {
+                    val text = assets.open("backdrops/presets.json").bufferedReader().use { it.readText() }
+                    BackdropPreset.read(JSONArray(text))
+                } catch (_: Exception) {
+                    defaultBackdropPresets
+                }
+            }
+            cachedBackdropPresets = loaded
+            value = loaded
+        }
+    }
+    val accountKey = m.account?.key
+    LaunchedEffect(accountKey) {
+        BackdropCache.onAccountActive(accountKey)
+    }
+    DisposableEffect(context) {
+        val app = context.applicationContext ?: context
+        val callbacks = object : ComponentCallbacks2 {
+            override fun onConfigurationChanged(newConfig: Configuration) = Unit
+            @Deprecated("Deprecated in Java")
+            override fun onLowMemory() {
+                BackdropCache.evictAll()
+                PortraitCache.evictAll()
+            }
+            override fun onTrimMemory(level: Int) {
+                if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+                    BackdropCache.fullSize.evictAll()
+                }
+                if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
+                    BackdropCache.previews.evictAll()
+                    PortraitCache.evictAll()
+                }
+            }
+        }
+        app.registerComponentCallbacks(callbacks)
+        onDispose {
+            app.unregisterComponentCallbacks(callbacks)
+            if (m.account == null) BackdropCache.onAccountActive(null)
         }
     }
     val chat = m.selected?.key.orEmpty()
     val app = remember(m.prefs) { Backdrop.read(m.prefs, BackgroundPlace.APP) }
     val conversation = remember(m.prefs, chat) { m.prefs.resolvedBackdrop(BackgroundPlace.THREAD, chat) }
     val high = m.prefs.optBoolean("contrast")
-    val bot = m.bot?.let(m::styled)
+    val bot = m.bot?.withAppearance(m.prefs)
     val palette = LocalSkin.current
-    val bubble = remember(m.prefs, chat, bot?.key, bot?.color, palette, conversation.bubble) {
+    val bubble = remember(m.prefs, chat, bot?.key, bot?.color, bot?.form, palette, conversation.bubble, high) {
         val choice = m.prefs.messageColor(bot?.key.orEmpty(), chat, conversation.bubble)
         bubblePaint(choice, bot?.portrait()?.tone.orEmpty(), palette, high)
     }
@@ -121,10 +265,6 @@ internal fun adaptedPigment(rgb: Color, dark: Boolean, tint: Boolean): Color {
     return Color(l, lab.green * scale, lab.blue * scale, 1f, ColorSpaces.Oklab).convert(ColorSpaces.Srgb)
 }
 
-private val previews = object : LruCache<String, Bitmap>(8 * 1024 * 1024) {
-    override fun sizeOf(key: String, value: Bitmap) = value.allocationByteCount
-}
-
 private suspend fun readBitmap(raw: ByteArray, edge: Int): Bitmap? = withContext(Dispatchers.Default) {
     val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(raw, 0, raw.size, options)
@@ -145,15 +285,29 @@ private fun Picture(m: HqModel, picture: Backdrop, dark: Boolean, picked: ByteAr
     val blur = picture.blur && !thumbnail
     val soft = blur && Build.VERSION.SDK_INT < 31
     val edge = if (soft) 36 else if (thumbnail) 240 else if (blur) 720 else 2560
-    val cacheKey = if (thumbnail && source != "photo") key else null
+    val thumbKey = if (thumbnail && source != "photo") key else null
+    val fullKey = if (!thumbnail && picked == null) {
+        if (source == "photo") "$owner|photo|${picture.photo}|$edge" else "asset|$key|$edge"
+    } else null
     val image = key(owner, key, picture.photo, edge, picked) {
-        produceState(cacheKey?.let(previews::get)) {
+        val initial = when {
+            thumbKey != null -> BackdropCache.previews.get(thumbKey)?.takeUnless { it.isRecycled }
+            fullKey != null -> BackdropCache.fullSize.get(fullKey)?.takeUnless { it.isRecycled }
+            else -> null
+        }
+        produceState(initial) {
             if (value != null) return@produceState
             try {
-                val data = if (source == "photo") picked ?: m.backgroundPhoto(owner, picture.photo)
-                else withContext(Dispatchers.IO) { assets.open("backdrops/" + key).use { it.readBytes() } }
-                val decoded = data?.let { readBitmap(it, edge) }
-                if (decoded != null && cacheKey != null) previews.put(cacheKey, decoded)
+                suspend fun loadFresh(): Bitmap? {
+                    val data = if (source == "photo") picked ?: m.backgroundPhoto(owner, picture.photo)
+                    else withContext(Dispatchers.IO) { assets.open("backdrops/" + key).use { it.readBytes() } }
+                    return data?.let { readBitmap(it, edge) }
+                }
+                val decoded = if (fullKey != null) {
+                    BackdropCache.getOrLoadFull(fullKey, ::loadFresh)
+                } else {
+                    loadFresh()?.also { if (thumbKey != null) BackdropCache.previews.put(thumbKey, it) }
+                }
                 value = decoded
             } catch (cancel: CancellationException) { throw cancel }
             catch (_: Exception) { value = null }

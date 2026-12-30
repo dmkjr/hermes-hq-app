@@ -55,6 +55,44 @@ internal fun shareText(context: Context, value: String) {
     }, "Share"))
 }
 
+/** Disambiguate duplicate row keys forward from oldest so prepending older history never shifts existing keys. */
+internal fun stableConversationKeys(rows: List<Bubble>): List<String> {
+    val seen = HashMap<String, Int>(rows.size)
+    val keys = ArrayList<String>(rows.size)
+    for (row in rows) {
+        val count = seen[row.key] ?: 0
+        seen[row.key] = count + 1
+        keys.add(if (count == 0) row.key else "${row.key}#$count")
+    }
+    return keys
+}
+
+private data class MarkwonCacheKey(val appIdentity: Int, val densityDpi: Int, val links: Boolean)
+
+private val markdownCache = android.util.LruCache<MarkwonCacheKey, Markwon>(8)
+
+internal fun cachedMarkwon(context: Context, links: Boolean): Markwon {
+    val appContext = context.applicationContext ?: context
+    val key = MarkwonCacheKey(
+        System.identityHashCode(appContext),
+        appContext.resources.configuration.densityDpi,
+        links,
+    )
+    return synchronized(markdownCache) {
+        markdownCache.get(key) ?: Markwon.builder(appContext)
+            .usePlugin(StrikethroughPlugin.create())
+            .usePlugin(TablePlugin.create(appContext))
+            .usePlugin(LinkifyPlugin.create(android.text.util.Linkify.WEB_URLS))
+            .usePlugin(object : io.noties.markwon.AbstractMarkwonPlugin() {
+                override fun configureConfiguration(builder: io.noties.markwon.MarkwonConfiguration.Builder) {
+                    builder.linkResolver { view, url ->
+                        if (links && url.startsWith("https://")) (view as? ReplyTextView)?.review?.invoke(url)
+                    }
+                }
+            }).build().also { markdownCache.put(key, it) }
+    }
+}
+
 @Composable internal fun Conversation(
     m: HqModel, tablet: Boolean, currentHold: () -> MemoHold?, holdMemo: (MemoHold) -> Unit,
 ) {
@@ -120,6 +158,7 @@ internal fun shareText(context: Context, value: String) {
     }
     val activity = activityRows(timeline.rows, protected, query.isBlank() && !finding)
     val rows = activity.rows
+    val rowKeys = remember(rows) { stableConversationKeys(rows) }
     val previousTimes = remember(rows) {
         var previous = 0L
         LongArray(rows.size) { i ->
@@ -288,12 +327,12 @@ internal fun shareText(context: Context, value: String) {
                             com.hqbot.android.phone.PhoneChatCards(service, owner, m.phones::show)
                     }
                     state?.questions?.asReversed()?.forEach { question ->
-                        item { QuestionCard(m, question) }
+                        item(key = "question/${question.kind}/${question.family}/${question.id}") { QuestionCard(m, question) }
                     }
-                    if (timeline.live.isNotEmpty() && timeline.layout == "line") item { ActiveToolLine(timeline.live, viewTools) }
+                    if (timeline.live.isNotEmpty() && timeline.layout == "line") item(key = "active-tool-line") { ActiveToolLine(timeline.live, viewTools) }
                     if (state?.running == true && state.questions.isEmpty() && !rows.hasActiveStep() &&
                         timeline.live.isEmpty()) {
-                        item { Row(Modifier.padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        item(key = "working-indicator") { Row(Modifier.padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                             CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
                             Text(state.providerWait ?: (bot.name + " is working"),
                                 Modifier.padding(start = 8.dp).testTag("chat.waiting")
@@ -302,8 +341,9 @@ internal fun shareText(context: Context, value: String) {
                         } }
                     }
                 }
-                itemsIndexed(rows.asReversed(), key = { index, item -> item.key + "/" + (rows.size - index) }) { index, row ->
+                itemsIndexed(rows.asReversed(), key = { index, _ -> rowKeys[rows.lastIndex - index] }) { index, row ->
                     val at = rows.lastIndex - index
+                    val itemKey = rowKeys[at]
                     val earlier = rows.getOrNull(at - 1)
                     val next = rows.getOrNull(at + 1)
                     fun joins(a: Bubble, b: Bubble) = joinReplies(a, b) &&
@@ -322,11 +362,11 @@ internal fun shareText(context: Context, value: String) {
                         }
                         if (!row.decisionOnly && activity.inline(row)?.canReplace != true && (row.text.isNotEmpty() || row.media.isNotEmpty() || row.comparisons.isEmpty() && row.workOffers.isEmpty())) {
                             val play = !voiceBusy && !finding && row === latestSpeech && state?.running != true
-                            MessageBubble(m, row, bot, matches, activeMatch, previews, above, below, playback,
+                            MessageBubble(m, ref.key, row, bot, matches, activeMatch, previews, above, below, playback,
                                 reading = play && speech.isReading(row.text, row.key),
                                 onRead = if (play) ({ speak(row) }) else null, visible = {
                                     !finding && query.isBlank() && sheet.isEmpty() && bubble == null && sideRequest == null &&
-                                        scroll.layoutInfo.visibleItemsInfo.any { it.key == row.key + "/" + (rows.size - index) }
+                                        scroll.layoutInfo.visibleItemsInfo.any { it.key == itemKey }
                                 }) { bubble = row }
                         }
                         if (row.role == "assistant") changes[row.key]?.let { patches ->
@@ -345,17 +385,17 @@ internal fun shareText(context: Context, value: String) {
                         if (query.isEmpty()) children.filter { it.anchor.matches(row) }.forEach { SideThreadLine(m, it) }
                     }
                 }
-                if (state?.older != null) item {
+                if (state?.older != null) item(key = "load-older") {
                     TextButton(m::loadOlder, Modifier.fillMaxWidth(), enabled = !waiting) { Text("Load earlier messages") }
                 }
             }
             if (introduce) SessionIntroduction(m, ref, bot, draft, composerLocked)
             if (!finding) ChatEdgeHandle(m, ref, ::chooseEdge)
             // Keep the floating shortcut clear of an inline checkout's review controls.
-            val orderRows = remember(rows) {
+            val orderRows = remember(rows, rowKeys) {
                 rows.mapIndexedNotNull { index, row ->
                     if (row.comparisons.any { it.card.route == com.hqbot.android.compare.ComparisonRoutes.ORDERS })
-                        row.key + "/" + (index + 1) else null
+                        rowKeys[index] else null
                 }.toSet()
             }
             val showJump by remember(scroll, orderRows) { derivedStateOf {
@@ -491,7 +531,8 @@ internal fun shareText(context: Context, value: String) {
     }
     bubble?.let { row ->
         val memo = row.memoPresentation()
-        val message = memo?.copyText ?: row.text
+        val message = memo?.copyText ?: if (row.partial && row.role == "assistant")
+            m.streamingText(ref.key, row.key, row.text) else row.text
         val key = ref.key + "/" + row.key
         val saved = savedInThread(ref.key, row, m.prefs.child("saved"))
         WorkspaceSheet({ bubble = null }, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
@@ -564,7 +605,12 @@ internal fun shareText(context: Context, value: String) {
     m.activeQuestion?.let { question -> if (state?.questions?.contains(question) == true) QuestionReview(m, question) }
 }
 
-@Composable private fun MessageBubble(m: HqModel, row: Bubble, bot: Bot, matches: ChatIndex, active: ChatHit?,
+@Composable private fun StreamingReplyText(m: HqModel, chatKey: String, bubbleKey: String, fallback: String, color: Color) {
+    val text = m.streamingText(chatKey, bubbleKey, fallback)
+    Text(text, color = color, fontSize = 17.sp, lineHeight = 23.sp)
+}
+
+@Composable private fun MessageBubble(m: HqModel, chatKey: String, row: Bubble, bot: Bot, matches: ChatIndex, active: ChatHit?,
                                       previews: com.hqbot.android.weblinks.WebLinkPreviews, above: Boolean, below: Boolean, playback: MemoPlayback,
                                       reading: Boolean, onRead: (() -> Unit)?, visible: () -> Boolean, menu: () -> Unit) {
     val mine = row.role == "user"
@@ -629,6 +675,7 @@ internal fun shareText(context: Context, value: String) {
                                     Text(row.text, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
                                 }
                             }
+                            row.partial && row.role == "assistant" -> StreamingReplyText(m, chatKey, row.key, row.text, color)
                             row.partial -> Text(row.text, color = color, fontSize = 17.sp, lineHeight = 23.sp)
                             else -> LinkedMessage(m, row, color, previews, visible, menu)
                         }
@@ -662,15 +709,7 @@ internal fun shareText(context: Context, value: String) {
     val px = with(density) { 17.sp.toPx() }
     val linkColor = accent
     val reviewLink by rememberUpdatedState(onOpen)
-    val renderer = remember(context, links, color) {
-        Markwon.builder(context).usePlugin(StrikethroughPlugin.create()).usePlugin(TablePlugin.create(context))
-            .usePlugin(LinkifyPlugin.create(android.text.util.Linkify.WEB_URLS))
-            .usePlugin(object : io.noties.markwon.AbstractMarkwonPlugin() {
-                override fun configureConfiguration(builder: io.noties.markwon.MarkwonConfiguration.Builder) {
-                    builder.linkResolver { _, url -> if (links && url.startsWith("https://")) reviewLink(url) }
-                }
-            }).build()
-    }
+    val renderer = remember(context, links) { cachedMarkwon(context, links) }
     AndroidView(factory = { ReplyTextView(it).apply {
         includeFontPadding = false
         setLineSpacing(0f, 1.12f)

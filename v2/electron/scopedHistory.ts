@@ -24,7 +24,8 @@ export async function scopedHistory(service:GatewayHttp,{profile,query,scope,cur
   const receipts=()=>readReceipts.length?{readReceipts}:{}
   const sessions:(CanonicalSessionListRow&{unread?:boolean; last_read_at?:number})[]=[]
   let offset=Number(cursor??0)
-  for(let page=0;page<6;page++){
+  const maxPages=!cursor||cursor==='0'?3:6
+  for(let page=0;page<maxPages;page++){
    const res=await service({profile,path:'/api/sessions',includeDefaultProfile:true,
      query:{order:'recent',archived:scope==='archived'?'only':'exclude',limit:'100',offset:String(offset)}})
    const rows=res.sessions
@@ -47,7 +48,6 @@ export async function scopedHistory(service:GatewayHttp,{profile,query,scope,cur
      seen.add(id)
      sessions.push({session_id:id,id:root,resolved_id:id,title,preview,source:string(r.source)||null,
        started_at:Number(r.started_at)||null,last_active_at:Number.isFinite(active)?active:null,
-       ...(string(r.cwd)?{cwd:string(r.cwd)}:{}),...(string(r.git_branch)?{git_branch:string(r.git_branch)}:{}),
        ...(typeof r.last_read_at==='number'?{last_read_at:r.last_read_at}:{}),
        ...(string(r.cwd)?{cwd:string(r.cwd)}:{}),...(string(r.git_branch)?{git_branch:string(r.git_branch)}:{}),
        ...(string(r.handoff_platform)?{handoff_platform:string(r.handoff_platform),handoff_state:string(r.handoff_state)}:{}),

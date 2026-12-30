@@ -6,6 +6,7 @@ import { chatKey, elsewhere, LiveFollower, type LiveTalk } from './shared/livePr
 import { attached, useLiveWaiting } from './liveWaiting'
 import { chatOrigin, ordinaryChat } from './shared/sessionVisibility'
 import type { Thread } from './shared/types'
+import { threadMeta } from './threadViews'
 import { windowHidden } from './windowVisibility'
 
 type RunJob = {
@@ -188,7 +189,7 @@ export function startLiveProgress() {
       follower.clear()
     }
     if (
-      state.threads !== old.threads ||
+      threadMeta(state) !== threadMeta(old) ||
       state.bots !== old.bots ||
       state.liveTalkKey !== old.liveTalkKey ||
       state.modal !== old.modal ||

@@ -382,6 +382,8 @@ final class DashboardReading {
     }
 
     func watch() async {
+        await PowerPolls.waitUntilVisible()
+        guard !Task.isCancelled, approved && activity.isActive && !legacy && ownsSource else { return }
         let interval = document?.seconds ?? 30
         let elapsed = Date().timeIntervalSince(checked ?? .distantPast)
         if loading || (!failed && (checked == nil || (interval > 0 && elapsed >= Double(interval)))) {
@@ -391,7 +393,8 @@ final class DashboardReading {
             let seconds = document?.seconds ?? 30
             guard seconds > 0 else { return }
             let wait = max(seconds, min(seconds * (1 << failures), 3600))
-            do { try await Task.sleep(for: .seconds(wait)) } catch { return }
+            await PowerPolls.wait(.seconds(wait), floor: .zero)
+            guard !Task.isCancelled, approved && activity.isActive && !legacy && ownsSource else { return }
             if checked.map({ Date().timeIntervalSince($0) >= Double(seconds) - 1 }) != false { await load() }
         }
     }

@@ -12,9 +12,13 @@ import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.hqbot.android.calls.CallGroup
 import com.hqbot.android.calls.CallHeading
@@ -47,6 +51,18 @@ internal fun PhoneProposalCard(owner: CallOwner, link: String, onOpen: (PhoneEnt
 @Composable
 internal fun PhoneChatCards(model: PhoneServiceModel, owner: CallOwner, onOpen: (PhoneEntry) -> Unit) {
     if (!owner.valid) return
+    val windowFocused = LocalWindowInfo.current.isWindowFocused
+    LaunchedEffect(model, windowFocused) {
+        if (windowFocused) model.notifyAccessChanged()
+    }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(model, lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) model.notifyAccessChanged()
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
     val version by model.changes.collectAsStateWithLifecycle()
     val state = key(version) { model.view(owner) } ?: return
     val rows = state.history.filter { it.call.owner == owner && (it.call.active || it.status != DraftStatus.Added) }

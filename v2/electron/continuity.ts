@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { mkdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import { draftKeyOK, labelOnly, shelfCopy, type DraftIndex, type DraftRef, type Shelf } from '../src/shared/continuity'
@@ -13,38 +14,198 @@ export type VaultCipher = {
   encryptString(plain:string):Buffer
   decryptString(sealed:Buffer):string
 }
+
+type SealedCacheEntry = {
+  cipher: VaultCipher
+  decryptFn: VaultCipher['decryptString']
+  encryptFn: VaultCipher['encryptString']
+  stamp: string
+  value: unknown
+}
+
+const MAX_SEALED_BYTES = 16 * 1024 * 1024
+const MAX_SEALED_CACHE = 128
+
+function statStamp(path: string): { stamp: string; size: bigint } | undefined {
+  try {
+    const st = statSync(path, { bigint: true })
+    return { stamp: `${st.dev}:${st.ino}:${st.mtimeNs}:${st.ctimeNs}:${st.size}`, size: st.size }
+  } catch {
+    return undefined
+  }
+}
+
+async function statStampAsync(path: string): Promise<{ stamp: string; size: bigint } | undefined> {
+  try {
+    const st = await stat(path, { bigint: true })
+    return { stamp: `${st.dev}:${st.ino}:${st.mtimeNs}:${st.ctimeNs}:${st.size}`, size: st.size }
+  } catch {
+    return undefined
+  }
+}
+
 export class SealedFile<T> {
+  private static cache = new Map<string, SealedCacheEntry>()
+  private static gen = new Map<string, number>()
+  private static queues = new Map<string, Promise<void>>()
   private readonly path:string
   constructor(private root:string,private cipher:VaultCipher,name:string) {
     this.path=join(root,name+'.bin')
+  }
+  private static putCache(path: string, entry: SealedCacheEntry) {
+    SealedFile.cache.delete(path)
+    SealedFile.cache.set(path, entry)
+    if (SealedFile.cache.size > MAX_SEALED_CACHE) {
+      const oldest = SealedFile.cache.keys().next().value
+      if (oldest !== undefined) SealedFile.cache.delete(oldest)
+    }
+  }
+  private static bumpGen(path: string): number {
+    const next = (SealedFile.gen.get(path) ?? 0) + 1
+    SealedFile.gen.set(path, next)
+    if (SealedFile.gen.size > MAX_SEALED_CACHE * 4) {
+      const oldest = SealedFile.gen.keys().next().value
+      if (oldest !== undefined && oldest !== path) SealedFile.gen.delete(oldest)
+    }
+    return next
   }
   assertUnlocked(){
     if (!this.cipher.isEncryptionAvailable() || this.cipher.getSelectedStorageBackend?.()==='basic_text')
       throw Error('Unlock secure storage to save offline data.')
   }
-  read():T|undefined {
-    if (!existsSync(this.path)) return
+  private loadCached():T|undefined {
+    const info = statStamp(this.path)
+    if (!info) {
+      SealedFile.cache.delete(this.path)
+      return undefined
+    }
     this.assertUnlocked()
+    const cached = SealedFile.cache.get(this.path)
+    if (
+      cached &&
+      cached.cipher === this.cipher &&
+      cached.decryptFn === this.cipher.decryptString &&
+      cached.encryptFn === this.cipher.encryptString &&
+      cached.stamp === info.stamp
+    ) {
+      SealedFile.cache.delete(this.path)
+      SealedFile.cache.set(this.path, cached)
+      return cached.value as T
+    }
     try {
-      if (statSync(this.path).size>16*1024*1024) throw Error()
-      return JSON.parse(this.cipher.decryptString(readFileSync(this.path)))
-    } catch {throw Error('Could not open the encrypted offline copy. Unlock secure storage and try again.')}
+      if (info.size > BigInt(MAX_SEALED_BYTES)) throw Error()
+      const parsed = JSON.parse(this.cipher.decryptString(readFileSync(this.path))) as T
+      SealedFile.putCache(this.path, {
+        cipher: this.cipher,
+        decryptFn: this.cipher.decryptString,
+        encryptFn: this.cipher.encryptString,
+        stamp: info.stamp,
+        value: parsed,
+      })
+      return parsed
+    } catch {
+      SealedFile.cache.delete(this.path)
+      throw Error('Could not open the encrypted offline copy. Unlock secure storage and try again.')
+    }
+  }
+  read():T|undefined {
+    const data = this.loadCached()
+    return data === undefined ? undefined : structuredClone(data)
+  }
+  /** Read-only cached snapshot without cloning. Callers must not mutate the returned value. */
+  peek():Readonly<T>|undefined {
+    return this.loadCached()
   }
   save(next:T) {
     this.assertUnlocked()
+    SealedFile.bumpGen(this.path)
     const temp=this.path+'.'+randomUUID()
     try {
-      const bytes=this.cipher.encryptString(JSON.stringify(next))
-      if (bytes.length>16*1024*1024) throw Error()
+      const snapshot = structuredClone(next)
+      const bytes=this.cipher.encryptString(JSON.stringify(snapshot))
+      if (bytes.length>MAX_SEALED_BYTES) throw Error()
       mkdirSync(this.root,{recursive:true,mode:0o700})
       writeFileSync(temp,bytes,{flag:'wx',mode:0o600})
       renameSync(temp,this.path)
+      const info = statStamp(this.path)
+      if (info) {
+        SealedFile.putCache(this.path, {
+          cipher: this.cipher,
+          decryptFn: this.cipher.decryptString,
+          encryptFn: this.cipher.encryptString,
+          stamp: info.stamp,
+          value: snapshot,
+        })
+      } else {
+        SealedFile.cache.delete(this.path)
+      }
     } catch {
+      SealedFile.cache.delete(this.path)
       rmSync(temp,{force:true})
       throw Error('Could not replace the encrypted offline copy.')
     }
   }
-  clear(){rmSync(this.path,{force:true})}
+  async saveAsync(next:T):Promise<void> {
+    this.assertUnlocked()
+    const gen = SealedFile.bumpGen(this.path)
+    let snapshot: T
+    let bytes: Buffer
+    try {
+      snapshot = structuredClone(next)
+      bytes = this.cipher.encryptString(JSON.stringify(snapshot))
+      if (bytes.length > MAX_SEALED_BYTES) throw Error()
+    } catch {
+      throw Error('Could not replace the encrypted offline copy.')
+    }
+    const prior = SealedFile.queues.get(this.path) ?? Promise.resolve()
+    const run = prior
+      .catch(() => {})
+      .then(async () => {
+        if (SealedFile.gen.get(this.path) !== gen) return
+        const temp = this.path + '.' + randomUUID()
+        try {
+          await mkdir(this.root, { recursive: true, mode: 0o700 })
+          if (SealedFile.gen.get(this.path) !== gen) return
+          await writeFile(temp, bytes, { flag: 'wx', mode: 0o600 })
+          if (SealedFile.gen.get(this.path) !== gen) {
+            await rm(temp, { force: true }).catch(() => {})
+            return
+          }
+          await rename(temp, this.path)
+          if (SealedFile.gen.get(this.path) === gen) {
+            const info = await statStampAsync(this.path)
+            if (info && SealedFile.gen.get(this.path) === gen) {
+              SealedFile.putCache(this.path, {
+                cipher: this.cipher,
+                decryptFn: this.cipher.decryptString,
+                encryptFn: this.cipher.encryptString,
+                stamp: info.stamp,
+                value: snapshot,
+              })
+            }
+          }
+        } catch {
+          if (SealedFile.gen.get(this.path) === gen) SealedFile.cache.delete(this.path)
+          await rm(temp, { force: true }).catch(() => {})
+          throw Error('Could not replace the encrypted offline copy.')
+        }
+      })
+    const tracked = run
+      .then(
+        () => {},
+        () => {},
+      )
+      .finally(() => {
+        if (SealedFile.queues.get(this.path) === tracked) SealedFile.queues.delete(this.path)
+      })
+    SealedFile.queues.set(this.path, tracked)
+    await run
+  }
+  clear(){
+    SealedFile.bumpGen(this.path)
+    SealedFile.cache.delete(this.path)
+    rmSync(this.path,{force:true})
+  }
 }
 import {uniqueLinks} from '../src/shared/draftLinks'
 type SavedDraft = DraftRef & {owner:string; files: FileGrant[];links?:string[]}

@@ -1,5 +1,6 @@
 import { uiText } from '../shared/localization'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import {
   ArrowDown,
   ArrowLeft,
@@ -100,7 +101,14 @@ function MainChat({
   gateway: string
 }) {
   const { name } = bot
-  const { commandSend, spellcheck, hideChatIntro, readableThoughts } = useHQ((s) => s.prefs)
+  const { commandSend, spellcheck, hideChatIntro, readableThoughts } = useHQ(
+    useShallow((s) => ({
+      commandSend: s.prefs.commandSend,
+      spellcheck: s.prefs.spellcheck,
+      hideChatIntro: s.prefs.hideChatIntro,
+      readableThoughts: s.prefs.readableThoughts,
+    })),
+  )
   const [draft, edit] = useState<Draft>({ text: '' })
   const saveDraft = (key: string, next: Draft) => saveLinkedDraft(key, next, target.id)
   const latest = useRef(draft.text)

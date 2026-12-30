@@ -2,6 +2,11 @@ package com.hqbot.android.library
 
 import java.net.URI
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -24,7 +29,8 @@ internal data class Artifact(val file: LibraryFile, val count: Int = 1, val ment
 }
 
 internal data class ArtifactShelf(
-    val artifacts: List<Artifact>, val scanned: Int, val skipped: Int, val missingBots: Int, val hasOlder: Boolean
+    val artifacts: List<Artifact>, val scanned: Int, val skipped: Int, val missingBots: Int, val hasOlder: Boolean,
+    val hasDeep: Boolean = false
 )
 
 internal fun groupArtifacts(values: List<Artifact>): List<Artifact> = values.groupBy { it.file.id }.values
@@ -227,9 +233,16 @@ private suspend fun LibraryClient.listChats(owner: String, offset: Int): Pair<Li
     return rows.take(50).mapNotNull { artifactChat(it, owner) } to (rows.size >= 50)
 }
 
-private suspend fun LibraryClient.chatFiles(chat: ArtifactChat): List<Artifact> {
+private const val DEFAULT_MAX_PAGES_PER_CHAT = 3
+private const val DEEP_SCAN_MAX_PAGES = 50
+
+private suspend fun LibraryClient.chatFiles(chat: ArtifactChat, deepScan: Boolean = false): Pair<List<Artifact>, Boolean> {
+    val maxPages = if (deepScan) DEEP_SCAN_MAX_PAGES else DEFAULT_MAX_PAGES_PER_CHAT
+    val windowSize = maxPages * 100
     val collected = mutableListOf<Artifact>()
-    var offset = 0
+    var offset = if (!deepScan && chat.messageCount > windowSize) chat.messageCount - windowSize else 0
+    var truncated = offset > 0
+    var clampedRetry = false
     val visited = hashSetOf<String>()
     var pageCount = 0
     do {
@@ -247,25 +260,166 @@ private suspend fun LibraryClient.chatFiles(chat: ArtifactChat): List<Artifact> 
         val first = rows.firstOrNull()?.word("id")?.ifBlank { null }
         if (first != null && !visited.add(first)) error("HQ returned this chat page twice.")
         check(++pageCount <= 1000) { "This chat is too large to index on this device." }
-        collected += ArtifactCollector.page(chat, rows)
         val pagination = response.optJSONObject("pagination")
         val limit = pagination?.optInt("limit", 100)?.coerceAtLeast(1) ?: 100
-        offset += messages.length()
         val total = pagination?.optInt("total", -1) ?: -1
+        if (!clampedRetry && pageCount == 1 && offset > 0 && messages.length() == 0 && total in 0 until offset) {
+            clampedRetry = true
+            offset = (total - windowSize).coerceAtLeast(0)
+            truncated = offset > 0
+            pageCount = 0
+            continue
+        }
+        collected += ArtifactCollector.page(chat, rows)
+        offset += messages.length()
         if (messages.length() == 0 || pagination?.opt("has_more") == false || total >= 0 && offset >= total ||
             (messages.length() < limit && pagination?.opt("has_more") != true)) break
+        if (pageCount >= maxPages) {
+            truncated = true
+            break
+        }
         check(offset < 100_000) { "This chat is too large to index on this device." }
     } while (true)
-    return groupArtifacts(collected)
+    return groupArtifacts(collected) to truncated
+}
+
+/** Account-keyed bounded LRU cache with per-chat ref-counted singleflight. Cleared on account switch/sign-out. */
+internal object ArtifactIndexStore {
+    internal data class AccountKey(val account: String, val demo: Boolean)
+    internal data class Entry(val chat: ArtifactChat, val items: List<Artifact>, val deep: Boolean, val truncated: Boolean)
+    private data class FlightKey(val account: AccountKey, val chatKey: String, val deep: Boolean)
+    private class Flight(
+        val generation: Long,
+        val chat: ArtifactChat,
+        val deferred: Deferred<Pair<List<Artifact>, Boolean>>,
+        var readers: Int = 0,
+    )
+
+    private const val MAX_ACCOUNTS = 2
+    private const val MAX_CHATS_PER_ACCOUNT = 300
+
+    private val lock = Any()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val generations = HashMap<AccountKey, Long>()
+    private var globalEpoch = 0L
+    private val byAccount = LinkedHashMap<AccountKey, LinkedHashMap<String, Entry>>(4, 0.75f, true)
+    private val flights = HashMap<FlightKey, Flight>()
+
+    private fun currentGenLocked(account: AccountKey): Long = generations[account] ?: globalEpoch
+
+    fun generation(account: AccountKey): Long = synchronized(lock) { currentGenLocked(account) }
+
+    fun get(account: AccountKey, chatKey: String): Entry? = synchronized(lock) {
+        byAccount[account]?.get(chatKey)
+    }
+
+    fun put(account: AccountKey, generation: Long, entry: Entry) = synchronized(lock) {
+        val currentGen = currentGenLocked(account)
+        if (generation != currentGen) return
+        val table = byAccount.getOrPut(account) { LinkedHashMap(64, 0.75f, true) }
+        table[entry.chat.key] = entry
+        while (table.size > MAX_CHATS_PER_ACCOUNT) table.remove(table.keys.first())
+        while (byAccount.size > MAX_ACCOUNTS) {
+            val evicted = byAccount.keys.first()
+            byAccount.remove(evicted)
+            generations[evicted] = currentGenLocked(evicted) + 1L
+            cancelFlightsLocked { it.account == evicted }
+        }
+    }
+
+    fun clearAccount(account: String) = synchronized(lock) {
+        for (demo in listOf(false, true)) {
+            val key = AccountKey(account, demo)
+            generations[key] = currentGenLocked(key) + 1L
+        }
+        byAccount.keys.removeAll { it.account == account }
+        cancelFlightsLocked { it.account.account == account }
+    }
+
+    fun clearExceptAccount(account: String) = synchronized(lock) {
+        val keepFalse = AccountKey(account, false)
+        val keepTrue = AccountKey(account, true)
+        val genFalse = currentGenLocked(keepFalse)
+        val genTrue = currentGenLocked(keepTrue)
+        globalEpoch = maxOf(globalEpoch, generations.values.maxOrNull() ?: 0L) + 1L
+        generations.clear()
+        generations[keepFalse] = genFalse
+        generations[keepTrue] = genTrue
+        byAccount.keys.removeAll { it.account != account }
+        cancelFlightsLocked { it.account.account != account }
+    }
+
+    fun clearExcept(account: String, demo: Boolean) = synchronized(lock) {
+        val keep = AccountKey(account, demo)
+        val keepGen = currentGenLocked(keep)
+        globalEpoch = maxOf(globalEpoch, generations.values.maxOrNull() ?: 0L) + 1L
+        generations.clear()
+        generations[keep] = keepGen
+        byAccount.keys.removeAll { it != keep }
+        cancelFlightsLocked { it.account != keep }
+    }
+
+    fun clearAll() = synchronized(lock) {
+        globalEpoch = maxOf(globalEpoch, generations.values.maxOrNull() ?: 0L) + 1L
+        generations.clear()
+        byAccount.clear()
+        cancelFlightsLocked { true }
+    }
+
+    private fun cancelFlightsLocked(predicate: (FlightKey) -> Boolean) {
+        val iter = flights.entries.iterator()
+        while (iter.hasNext()) {
+            val (key, flight) = iter.next()
+            if (predicate(key)) {
+                iter.remove()
+                flight.deferred.cancel()
+            }
+        }
+    }
+
+    suspend fun singleflight(
+        account: AccountKey,
+        generation: Long,
+        chat: ArtifactChat,
+        deep: Boolean,
+        force: Boolean,
+        work: suspend () -> Pair<List<Artifact>, Boolean>,
+    ): Pair<List<Artifact>, Boolean> {
+        if (force) return work()
+        val key = FlightKey(account, chat.key, deep)
+        val flight = synchronized(lock) {
+            val existing = flights[key]
+            val target = if (existing != null && existing.generation == generation &&
+                existing.chat == chat && !existing.deferred.isCancelled
+            ) {
+                existing
+            } else {
+                val deferred = scope.async(start = CoroutineStart.LAZY) { work() }
+                Flight(generation, chat, deferred).also { flights[key] = it }
+            }
+            target.readers++
+            target
+        }
+        return try {
+            flight.deferred.await()
+        } finally {
+            synchronized(lock) {
+                flight.readers--
+                if (flight.readers <= 0 && flights[key] === flight) {
+                    flights.remove(key)
+                    if (!flight.deferred.isCompleted) flight.deferred.cancel()
+                }
+            }
+        }
+    }
 }
 
 /** In-memory, per-account index. Only completed scans get a reusable stamp. */
 internal class ArtifactIndex(private val client: LibraryClient) {
-    private data class Entry(val chat: ArtifactChat, val items: List<Artifact>)
-    private val cache = LinkedHashMap<String, Entry>(64, 0.75f, true)
+    private val accountKey = ArtifactIndexStore.AccountKey(client.account, client.demo)
 
     suspend fun load(
-        profiles: List<String>, windows: Int = 1, force: Boolean = false,
+        profiles: List<String>, windows: Int = 1, force: Boolean = false, deepScan: Boolean = false,
         progress: suspend (ArtifactShelf) -> Unit = {}
     ): ArtifactShelf = coroutineScope {
         val chats = linkedMapOf<String, ArtifactChat>()
@@ -306,28 +460,33 @@ internal class ArtifactIndex(private val client: LibraryClient) {
         val all = mutableListOf<Artifact>()
         var scanned = 0
         var skipped = 0
-        fun shelf() = ArtifactShelf(groupArtifacts(all), scanned, skipped, missing, older && windows < 6)
+        var hasDeep = false
+        fun shelf() = ArtifactShelf(groupArtifacts(all), scanned, skipped, missing, older && windows < 6, hasDeep)
         for (batch in chats.values.sortedByDescending { it.time }.chunked(3)) {
             val results = batch.map { chat ->
-                val previous = synchronized(cache) { cache[chat.key] }
+                val gen = ArtifactIndexStore.generation(accountKey)
+                val previous = ArtifactIndexStore.get(accountKey, chat.key)
                 async {
-                    if (!force && chat.cacheable && previous?.chat == chat) return@async previous.items to false
+                    if (!force && chat.cacheable && previous?.chat == chat && (!deepScan || previous.deep)) {
+                        return@async Triple(previous.items, false, previous.truncated)
+                    }
                     try {
-                        val items = client.chatFiles(chat)
-                        synchronized(cache) {
-                            cache[chat.key] = Entry(chat, items)
-                            while (cache.size > 300) cache.remove(cache.keys.first())
+                        val (items, truncated) = ArtifactIndexStore.singleflight(accountKey, gen, chat, deepScan, force) {
+                            client.chatFiles(chat, deepScan)
                         }
-                        items to false
+                        client.checkScope()
+                        ArtifactIndexStore.put(accountKey, gen, ArtifactIndexStore.Entry(chat, items, deepScan, truncated))
+                        Triple(items, false, truncated)
                     } catch (error: Exception) {
                         if (error is CancellationException) throw error
                         client.checkScope()
-                        previous?.items.orEmpty() to true
+                        Triple(previous?.items.orEmpty(), true, previous?.truncated == true)
                     }
                 }
             }.awaitAll()
-            for ((items, failed) in results) {
+            for ((items, failed, truncated) in results) {
                 if (failed) skipped++ else scanned++
+                if (truncated) hasDeep = true
                 all.addAll(items)
             }
             if (scanned + skipped <= 3 || (scanned + skipped) % 15 == 0) progress(shelf())

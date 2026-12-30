@@ -45,12 +45,23 @@ export function useFreshWaiting(open: boolean) {
   }, [open])
 }
 
+export function sameWaitingChats(a: readonly Chat[] | undefined, b: readonly Chat[] | undefined) {
+  if (a === b) return true
+  if (!a || !b || a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].profile !== b[i].profile || a[i].sid !== b[i].sid || a[i].main !== b[i].main) return false
+  }
+  return true
+}
+
+export const WAITING_STARTUP_DELAY_MS = 1500
 const changeGap = 3000,
   confirmGap = 2000,
-  busyGap = 15_000,
-  idleGap = 30_000
+  busyGap = 10_000,
+  idleGap = 30_000,
+  hiddenBusyGap = 30_000
 /** Keeps that list current while the window can be seen, at the iPhone's pace. */
-export function useWaitingReads(active: boolean, scope: string) {
+export function useWaitingReads(active: boolean, scope: string, initialDelay = WAITING_STARTUP_DELAY_MS) {
   useEffect(() => {
     if (!active) return
     let stopped = false,
@@ -68,13 +79,15 @@ export function useWaitingReads(active: boolean, scope: string) {
       if (stopped || reading || resting()) return
       const pace = failures
         ? Math.min(60_000, 2000 * 2 ** failures)
-        : once.size
-          ? confirmGap
-          : dirty
-            ? changeGap
-            : busy
-              ? busyGap
-              : idleGap
+        : windowHidden()
+          ? hiddenBusyGap
+          : once.size
+            ? confirmGap
+            : dirty
+              ? changeGap
+              : busy
+                ? busyGap
+                : idleGap
       timer = setTimeout(read, Math.max(0, last + pace - Date.now()))
     }
     async function read() {
@@ -88,11 +101,11 @@ export function useWaitingReads(active: boolean, scope: string) {
         failures = 0
         busy = result.busy
         const old = useLiveWaiting.getState().chats
-        if (JSON.stringify(result.working) !== JSON.stringify(useLiveWaiting.getState().working))
+        if (!sameWaitingChats(result.working, useLiveWaiting.getState().working))
           useLiveWaiting.setState({ working: result.working })
         const next = confirmWaiting(result.chats, new Set(old.map(chatId)), once)
         once = next.once
-        if (next.chats.length || old.length) useLiveWaiting.setState({ chats: next.chats })
+        if (!sameWaitingChats(next.chats, old)) useLiveWaiting.setState({ chats: next.chats })
       } catch {
         // A failed read cannot confirm that a chat is still waiting.
         failures++
@@ -105,22 +118,39 @@ export function useWaitingReads(active: boolean, scope: string) {
     const off = window.hq.listen((event) => {
       if (event.kind !== 'refresh' || event.rooms || event.jobs || event.tasks || event.projects) return
       dirty = true
-      plan()
+      if (!windowHidden()) plan()
     })
-    const visible = () => {
+    const requestFresh = () => {
+      if (windowHidden()) return
+      dirty = true
+      if (last === 0) {
+        clearTimeout(timer)
+        void read()
+      } else {
+        plan()
+      }
+    }
+    const onVisibility = () => {
+      if (windowHidden()) {
+        // Never set dirty on hide; pause or back off to slow hidden cadence.
+        clearTimeout(timer)
+        plan()
+        return
+      }
       dirty = true
       plan()
     }
-    onVisibilityChange(visible)
-    ask = visible
-    timer = setTimeout(read, 2500)
+    onVisibilityChange(onVisibility)
+    ask = requestFresh
+    if (initialDelay > 0) timer = setTimeout(read, initialDelay)
+    else void read()
     return () => {
       stopped = true
-      if (ask === visible) ask = undefined
+      if (ask === requestFresh) ask = undefined
       clearTimeout(timer)
       off()
-      offVisibilityChange(visible)
+      offVisibilityChange(onVisibility)
       useLiveWaiting.setState({ chats: [] })
     }
-  }, [active, scope])
+  }, [active, scope, initialDelay])
 }

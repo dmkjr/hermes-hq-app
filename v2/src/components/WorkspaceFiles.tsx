@@ -2,7 +2,8 @@ import { uiText } from '../shared/localization'
 import { onReturn, useFirstMatch } from './useFirstMatch'
 import { PageActionField } from './PageActionField'
 import { noteList } from '../moreDetails'
-import { conversationFrame, threadList } from '../threadViews'
+import { conversationFrame, threadMeta } from '../threadViews'
+import { useShallow } from 'zustand/react/shallow'
 import { placeTone } from '../icons/catalog'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
@@ -200,10 +201,16 @@ function combine(
 }
 
 export default function WorkspaceFiles({ bot, t }: { bot: Bot; t: Thread }) {
-  const threads = useHQ(threadList)
+  const threads = useHQ(threadMeta)
   const key = useHQ((s) => s.key)
   const [showHidden, reveal] = useState(false)
-  const { language, timezone, hiddenArtifacts } = useHQ((s) => s.prefs)
+  const { language, timezone, hiddenArtifacts } = useHQ(
+    useShallow((s) => ({
+      language: s.prefs.language,
+      timezone: s.prefs.timezone,
+      hiddenArtifacts: s.prefs.hiddenArtifacts,
+    })),
+  )
   const [folder, choose] = useState<FolderGrant>()
   const granted = useHQ((s) => s.quickFolder)
   useEffect(() => {

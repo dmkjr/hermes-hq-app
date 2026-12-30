@@ -25,8 +25,28 @@ const ledger = 'openclaw.changes.list'
 const masked = 'Sensitive reply sent'
 type Turn = { name: string; message: string }
 type Session = { info: AskSession; turns: Turn[]; response: Data }
+const askStoreCache = new WeakMap<object, AskSession[] | undefined>()
+
+function readAskStore(store: NonNullable<Page['host']['ask']>) {
+  if (askStoreCache.has(store)) {
+    const cached = askStoreCache.get(store)
+    if (cached !== undefined) store.assertUnlocked?.()
+    return structuredClone(cached)
+  }
+  const value = store.read()
+  askStoreCache.set(store, structuredClone(value))
+  return value
+}
+
+function saveAskStore(store: NonNullable<Page['host']['ask']>, next: AskSession[]) {
+  store.save(next)
+  askStoreCache.set(store, structuredClone(next))
+}
+
 function sessions(p: Page) {
-  return (p.host.ask?.read() || []).filter((d) => /^hq-custodian-[\da-f-]{8,36}$/.test(d.id)).slice(0, 8)
+  return (p.host.ask ? readAskStore(p.host.ask) || [] : [])
+    .filter((d) => /^hq-custodian-[\da-f-]{8,36}$/.test(d.id))
+    .slice(0, 8)
 }
 function changes(beforeCursor?: string) {
   return screen('Gateway changes', async (p) => {
@@ -100,7 +120,7 @@ async function send(p: Page, state: Session, params: Data = {}, display = '', se
   if (name && !secret) state.info.label = safe(name, 160)
   if (p.host.ask) {
     try {
-      p.host.ask.save([state.info, ...sessions(p).filter((s) => s.id !== sessionId)].slice(0, 8))
+      saveAskStore(p.host.ask, [state.info, ...sessions(p).filter((s) => s.id !== sessionId)].slice(0, 8))
     } catch {
       return 'The gateway responded. Unlock local storage to remember this session on this Mac.'
     }

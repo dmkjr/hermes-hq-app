@@ -7,19 +7,20 @@ import { treeChats } from './shared/projectChats'
 
 // session_limit truncates the entire profile before project grouping. Use
 // the per-project limit and follow cursors beyond the gateway's page cap.
-export async function projectPage(profile: string, id: string, limit: number, signal?: AbortSignal) {
+export async function projectPage(profile: string, id: string, limit: number, signal?: AbortSignal, force = false) {
   const chats = new Map<string, ReturnType<typeof treeChats>[number]>()
   const seen = new Set<string>()
   let cursor: string | undefined
   for (;;) {
     signal?.throwIfAborted()
+    const refresh = force && !cursor ? { refresh: true } : {}
     const {project} = await window.hq.rpc(profile, 'projects.project_sessions', {
-      project_id: id, limit: Math.min(200, limit - chats.size), ...(cursor ? {cursor} : {}),
+      project_id: id, limit: Math.min(200, limit - chats.size), ...(cursor ? {cursor} : {}), ...refresh,
     }).catch((error) => {
       // Gateways from before paging refuse an unknown field.
       if (cursor) throw error
       signal?.throwIfAborted()
-      return window.hq.rpc(profile, 'projects.project_sessions', {project_id: id, session_limit: limit})
+      return window.hq.rpc(profile, 'projects.project_sessions', {project_id: id, session_limit: limit, ...refresh})
     })
     signal?.throwIfAborted()
     if (!project || project.id !== id) throw Error('Could not load the selected project.')
@@ -54,14 +55,18 @@ export async function sessionPage(request: Ops['sessions'][0], includeRuns = fal
   }
 }
 
+const MAX_PROJECT_UNREAD_PAGES = 10
+
 // The canonical picker can omit read markers or stop before older unread
 // chats. Supplement it from the filtered index without losing live activity,
 // folder paths or the original source of a scheduled conversation.
 export async function addProjectUnreads(profile: string, rows: Map<string, SessionRow>, signal: AbortSignal) {
   const seen = new Set<string>()
   let cursor: string | undefined
-  do {
+  let pages = 0
+  while (pages < MAX_PROJECT_UNREAD_PAGES) {
     signal.throwIfAborted()
+    pages++
     const page = await window.hq.call('sessions', { profile, scope: 'unread', cursor }).catch(() => undefined)
     signal.throwIfAborted()
     if (!page) return // Older gateways may have only the picker.
@@ -71,9 +76,9 @@ export async function addProjectUnreads(profile: string, rows: Map<string, Sessi
       rows.set(sid, { ...row, ...rows.get(sid), unread: true })
     }
     cursor = page.next_cursor || undefined
-    if (!cursor || seen.has(cursor)) return
+    if (!cursor || seen.has(cursor) || pages >= MAX_PROJECT_UNREAD_PAGES) return
     seen.add(cursor)
-  } while (seen.size < 10)
+  }
 }
 
 // The project tree and picker can both omit read state. Only decorate

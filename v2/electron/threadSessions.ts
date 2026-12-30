@@ -13,6 +13,8 @@ import {toMessages} from '../src/shared/messages'
 const changed='This chat changed. Check the original message before starting a thread.'
 const unconfirmed='Couldn’t verify that the queued message was withdrawn. Check the main chat before sending again.'
 
+const MAX_MEMORY_SEEDS = 128
+
 // Only pending first turns need a seed. Never persist their content as plain
 // text, and never restore it to another account or a recreated profile.
 export class ThreadSeeds {
@@ -28,17 +30,28 @@ export class ThreadSeeds {
  }
  save(profile:string,sid:string,seed:SeedRow[]){
    const k=this.key(profile,sid)
+   this.memory.delete(k)
    this.memory.set(k,seed)
+   while(this.memory.size>MAX_MEMORY_SEEDS)this.memory.delete(this.memory.keys().next().value!)
    try{this.file(k)?.save(seed)}catch{/* The live owner can still send in this window. */}
  }
  take(profile:string,sid:string){
    const k=this.key(profile,sid)
-   return this.memory.get(k)??this.file(k)?.read()
+   const cached=this.memory.get(k)
+   if(cached){
+     this.memory.delete(k)
+     this.memory.set(k,cached)
+     return cached
+   }
+   return this.file(k)?.read()
  }
  clear(profile:string,sid:string){
    const k=this.key(profile,sid)
    this.memory.delete(k)
    try{this.file(k)?.clear()}catch{}
+ }
+ forget(){
+   this.memory.clear()
  }
 }
 export async function startSideThread(hermes:Hermes,seeds:ThreadSeeds,q:Ops['branch'][0],snapshot:W.CanonicalSnapshot){

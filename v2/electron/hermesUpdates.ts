@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 import { errorText } from '../src/shared/identity'
 import {
   installMethod,
@@ -44,6 +45,7 @@ type Live = {
   job?: maintenance.Run
   progress: UpdateProgress
   shown: Set<number>
+  wake?: () => void
 }
 const lockedMessage = 'Read-only gateway. Open Gateways to allow changes.'
 
@@ -77,7 +79,9 @@ export class HermesUpdates {
     this.host.changed(this.answer())
   }
   private patch(live: Live, change: Partial<HermesUpdateRun>) {
-    live.run = { ...live.run, ...change }
+    const next = { ...live.run, ...change }
+    if (isDeepStrictEqual(live.run, next)) return
+    live.run = next
     if (this.runs.get(live.run.gateway) === live) this.publish()
   }
   private target(gateway: unknown) {
@@ -113,7 +117,11 @@ export class HermesUpdates {
     const live = this.runs.get(gateway)
     switch (q.action) {
       case 'show':
-        live?.shown.add(viewer)
+        if (live) {
+          const wasClosed = live.shown.size === 0
+          live.shown.add(viewer)
+          if (wasClosed) live.wake?.()
+        }
         return this.answer()
       case 'hide':
         this.hide(gateway, viewer)
@@ -411,7 +419,18 @@ export class HermesUpdates {
     let tracked = true
     // The wait for Bots alone can take half an hour. The steps say where it is.
     while (Date.now() - began < 3 * 3600_000) {
-      await this.wait(live.progress.gap ? 5000 : 2000)
+      const delay = live.shown.size > 0 ? (live.progress.gap ? 5000 : 2000) : live.progress.gap ? 15000 : 10000
+      await new Promise<void>((resolve) => {
+        let done = false
+        const finish = () => {
+          if (done) return
+          done = true
+          if (live.wake === finish) live.wake = undefined
+          resolve()
+        }
+        live.wake = finish
+        void this.wait(delay).then(finish, finish)
+      })
       if (!this.current(live)) return
       let read: Awaited<ReturnType<typeof maintenance.updateStatus>> | undefined
       try {

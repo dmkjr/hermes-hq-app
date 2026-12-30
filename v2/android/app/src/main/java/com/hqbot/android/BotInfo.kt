@@ -190,12 +190,14 @@ internal enum class InfoTab(val title: String) {
     }
     fun ModelChoice.displayName() = menus.modelName(provider, model) ?: model
     fun providerLabel(provider: String) = menus.providerName(provider) ?: provider
-    val filtered = items.filter {
-        (chosenProvider.isEmpty() || it.provider == chosenProvider) &&
-            (query.isBlank() || it.model.contains(query, true) || it.provider.contains(query, true) ||
-                it.displayName().contains(query, true) || providerLabel(it.provider).contains(query, true) ||
-                inline && it.model.replace('-', ' ').contains(query, true)) &&
-            when (filter) { 1 -> it.tag() in favorites; 2 -> it.tag() in recent; else -> true }
+    val filtered = remember(items, chosenProvider, query, filter, favorites, recent, menus, inline) {
+        items.filter {
+            (chosenProvider.isEmpty() || it.provider == chosenProvider) &&
+                (query.isBlank() || it.model.contains(query, true) || it.provider.contains(query, true) ||
+                    it.displayName().contains(query, true) || providerLabel(it.provider).contains(query, true) ||
+                    inline && it.model.replace('-', ' ').contains(query, true)) &&
+                when (filter) { 1 -> it.tag() in favorites; 2 -> it.tag() in recent; else -> true }
+        }
     }
     fun select(row: ModelChoice) {
         val options = availability.options(row)
@@ -356,7 +358,7 @@ internal enum class InfoTab(val title: String) {
         LazyColumn(Modifier.weight(1f)) {
             if (filtered.isEmpty() && !loading) item { EmptyState("No models found", "Change the search or check your provider connection.",
                 "Refresh") { refresh++ } }
-            itemsIndexed(filtered) { index, row ->
+            itemsIndexed(filtered, key = { index, row -> "${row.tag()}:$index" }) { index, row ->
                 val available = availability.options(row).available
                 val selected = staged.tag() == row.tag()
                 val shape = if (inline) {

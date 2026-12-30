@@ -1,8 +1,9 @@
 import { say } from '../dialogText'
-import { BrowserWindow, dialog, session } from 'electron'
+import { BrowserWindow, dialog } from 'electron'
 import { randomUUID } from 'node:crypto'
 import { record, string } from '../../src/shared/identity'
 import { allowGuardInPolicy, hardenFrameHtml, isolatedHeaders } from './isolation'
+import { clawWindowPool } from './partitionPool'
 import type { WidgetView } from './widget'
 
 const root = 'hq-plugin://widget/'
@@ -72,118 +73,156 @@ export async function widgetWindow(
   policy: string,
   windows: Set<BrowserWindow>,
 ) {
-  const site = session.fromPartition('hq-claw-widget-' + randomUUID(), { cache: false })
-  site.setPermissionCheckHandler(() => false)
-  site.setPermissionRequestHandler((_c, _p, done) => done(false))
-  site.setDevicePermissionHandler(() => false)
-  site.setDisplayMediaRequestHandler((_r, done) => done(null))
-  site.on('will-download', (event) => event.preventDefault())
-  const win = new BrowserWindow({
-    title: view.title + ' · Dashboard widget',
-    width: 900,
-    height: 670,
-    minWidth: 380,
-    minHeight: 350,
-    show: false,
-    webPreferences: {
-      session: site,
-      sandbox: true,
-      contextIsolation: true,
-      nodeIntegration: false,
-      webSecurity: true,
-      webviewTag: false,
-      devTools: false,
-      disableDialogs: true,
-      spellcheck: false,
-    },
-  })
-  windows.add(win)
-  const nonce = randomUUID()
-  const valid = () => !win.isDestroyed() && view.valid()
-  const deny = () => new Response(null, { status: 403 })
-  const confirm = async (title: string, detail: string) => {
-    if (!valid() || !win.isFocused()) throw Error()
-    const result = await dialog.showMessageBox(win, {
-      type: 'question',
-      message: title,
-      detail: view.title + '\n\n' + detail,
-      buttons: [say('Cancel'), say('Continue')],
-      defaultId: 0,
-      cancelId: 0,
-      noLink: true,
-    })
-    if (!valid() || !win.isFocused() || result.response !== 1) throw Error()
-  }
-  let count = 0,
-    asking = false
-  site.webRequest.onBeforeRequest((r, done) => {
-    const allow =
-      (r.resourceType === 'mainFrame' && r.url === root) ||
-      (r.resourceType === 'subFrame' && r.url === doc) ||
-      (r.url === api && r.method === 'POST') ||
-      (['image', 'font', 'media'].includes(r.resourceType) && /^(data:|blob:)/.test(r.url))
-    done({ cancel: !allow || !valid() })
-  })
-  site.protocol.handle('hq-plugin', async (r) => {
-    if (!valid()) return deny()
-    if (r.url === root && r.method === 'GET')
-      return page(shell(nonce), base + "connect-src 'self'; frame-src 'self'; frame-ancestors 'none'")
-    if (r.url === doc && r.method === 'GET')
-      return page(
-        hardenFrameHtml(content),
-        policy ? framePolicy + ', ' + allowGuardInPolicy(policy) : framePolicy,
-      )
-    if (r.url !== api || r.method !== 'POST' || r.headers.get('x-hq-widget') !== nonce || count >= 12)
-      return deny()
-    count++
+  const lease = await clawWindowPool.acquire(view.signal)
+  const { site } = lease
+  const onDownload = (event: Electron.Event) => event.preventDefault()
+  let cleaned = false
+  const cleanupSite = () => {
+    if (cleaned) return
+    cleaned = true
     try {
-      const raw = await r.text()
-      if (raw.length > 65536 || !valid()) return deny()
-      const input = record(JSON.parse(raw))
-      const result = await view.invoke(string(input.method), record(input.params), async (title, detail) => {
-        if (asking) throw Error()
-        asking = true
-        try {
-          await confirm(title, detail)
-        } finally {
-          asking = false
-        }
+      site.protocol.unhandle('hq-plugin')
+    } catch {}
+    try {
+      site.webRequest.onBeforeRequest(null)
+      site.off?.('will-download', onDownload)
+    } catch {}
+    void lease.release()
+  }
+  let win: BrowserWindow | undefined
+  let offInvalid: (() => void) | undefined
+  let closeIfInvalid: (() => void) | undefined
+  let valid = () => false
+  try {
+    site.setCertificateVerifyProc(null)
+    site.setPermissionCheckHandler(() => false)
+    site.setPermissionRequestHandler((_c, _p, done) => done(false))
+    site.setDevicePermissionHandler(() => false)
+    site.setDisplayMediaRequestHandler((_r, done) => done(null))
+    site.on('will-download', onDownload)
+    win = new BrowserWindow({
+      title: view.title + ' · Dashboard widget',
+      width: 900,
+      height: 670,
+      minWidth: 380,
+      minHeight: 350,
+      show: false,
+      webPreferences: {
+        session: site,
+        sandbox: true,
+        contextIsolation: true,
+        nodeIntegration: false,
+        webSecurity: true,
+        webviewTag: false,
+        devTools: false,
+        disableDialogs: true,
+        spellcheck: false,
+      },
+    })
+    const ownedWin = win
+    windows.add(ownedWin)
+    const nonce = randomUUID()
+    valid = () => !ownedWin.isDestroyed() && view.valid()
+    const deny = () => new Response(null, { status: 403 })
+    const confirm = async (title: string, detail: string) => {
+      if (!valid() || !ownedWin.isFocused()) throw Error()
+      const result = await dialog.showMessageBox(ownedWin, {
+        type: 'question',
+        message: title,
+        detail: view.title + '\n\n' + detail,
+        buttons: [say('Cancel'), say('Continue')],
+        defaultId: 0,
+        cancelId: 0,
+        noLink: true,
       })
-      return valid() ? Response.json(result ?? null) : deny()
-    } catch {
-      return deny()
-    } finally {
-      count--
+      if (!valid() || !ownedWin.isFocused() || result.response !== 1) throw Error()
     }
-  })
-  const web = win.webContents
-  web.setWebRTCIPHandlingPolicy('disable_non_proxied_udp')
-  win.on('page-title-updated', (e) => e.preventDefault())
-  web.setWindowOpenHandler(() => ({ action: 'deny' }))
-  web.on('will-attach-webview', (e) => e.preventDefault())
-  web.on('will-navigate', (e) => e.preventDefault())
-  web.on('will-redirect', (e) => e.preventDefault())
-  web.on('will-frame-navigate', (e) => {
-    if (e.isMainFrame || e.url !== doc) e.preventDefault()
-  })
-  const timer = setInterval(() => {
-    if (!valid() && !win.isDestroyed()) win.destroy()
-  }, 1500)
-  win.once('closed', () => {
-    view.close()
-    clearInterval(timer)
-    windows.delete(win)
-    site.protocol.unhandle('hq-plugin')
-    site.webRequest.onBeforeRequest(null)
-    void site.clearData().catch(() => {})
-    void site.closeAllConnections().catch(() => {})
-  })
+    let count = 0,
+      asking = false
+    site.webRequest.onBeforeRequest((r, done) => {
+      const allow =
+        (r.resourceType === 'mainFrame' && r.url === root) ||
+        (r.resourceType === 'subFrame' && r.url === doc) ||
+        (r.url === api && r.method === 'POST') ||
+        (['image', 'font', 'media'].includes(r.resourceType) && /^(data:|blob:)/.test(r.url))
+      done({ cancel: !allow || !valid() })
+    })
+    site.protocol.handle('hq-plugin', async (r) => {
+      if (!valid()) return deny()
+      if (r.url === root && r.method === 'GET')
+        return page(shell(nonce), base + "connect-src 'self'; frame-src 'self'; frame-ancestors 'none'")
+      if (r.url === doc && r.method === 'GET')
+        return page(
+          hardenFrameHtml(content),
+          policy ? framePolicy + ', ' + allowGuardInPolicy(policy) : framePolicy,
+        )
+      if (r.url !== api || r.method !== 'POST' || r.headers.get('x-hq-widget') !== nonce || count >= 12)
+        return deny()
+      count++
+      try {
+        const raw = await r.text()
+        if (raw.length > 65536 || !valid()) return deny()
+        const input = record(JSON.parse(raw))
+        const result = await view.invoke(string(input.method), record(input.params), async (title, detail) => {
+          if (asking) throw Error()
+          asking = true
+          try {
+            await confirm(title, detail)
+          } finally {
+            asking = false
+          }
+        })
+        return valid() ? Response.json(result ?? null) : deny()
+      } catch {
+        return deny()
+      } finally {
+        count--
+      }
+    })
+    const web = ownedWin.webContents
+    web.setWebRTCIPHandlingPolicy('disable_non_proxied_udp')
+    ownedWin.on('page-title-updated', (e) => e.preventDefault())
+    web.setWindowOpenHandler(() => ({ action: 'deny' }))
+    web.on('will-attach-webview', (e) => e.preventDefault())
+    web.on('will-navigate', (e) => e.preventDefault())
+    web.on('will-redirect', (e) => e.preventDefault())
+    web.on('will-frame-navigate', (e) => {
+      if (e.isMainFrame || e.url !== doc) e.preventDefault()
+    })
+    closeIfInvalid = () => {
+      if (!valid() && !ownedWin.isDestroyed()) ownedWin.destroy()
+    }
+    offInvalid = view.onInvalid?.(closeIfInvalid)
+    view.signal.addEventListener('abort', closeIfInvalid, { once: true })
+    ownedWin.once('closed', () => {
+      view.close()
+      offInvalid?.()
+      if (closeIfInvalid) view.signal.removeEventListener('abort', closeIfInvalid)
+      windows.delete(ownedWin)
+      cleanupSite()
+    })
+  } catch (error) {
+    offInvalid?.()
+    if (closeIfInvalid) view.signal.removeEventListener('abort', closeIfInvalid)
+    if (win) {
+      windows.delete(win)
+      if (!win.isDestroyed()) win.destroy()
+    }
+    cleanupSite()
+    throw error
+  }
+  if (!valid()) {
+    closeIfInvalid?.()
+    cleanupSite()
+    throw Error('Cannot open this widget. Refresh the dashboard.')
+  }
   try {
     await win.loadURL(root)
     if (!valid()) throw Error()
     win.show()
   } catch {
     if (!win.isDestroyed()) win.destroy()
+    cleanupSite()
     throw Error('Cannot open this widget. Refresh the dashboard.')
   }
 }

@@ -23,7 +23,7 @@ import {
 import { row, screen, type Choice, type Page } from './page'
 import { agentOf, isConversation, keyOf, openChat, sessionTitle } from './sessions'
 import { matches, readable, sameWidget, widgetView, type BoardRef } from './widget'
-import { progress, progressRows } from './progress'
+import { progress, progressRows, readProgressCard } from './progress'
 import { report } from './report'
 import { openLink } from './wizard'
 const read = 'board.get'
@@ -219,6 +219,7 @@ async function card(
   tab: string,
   rowsOfWidget: ClawRow[],
   latest: () => Promise<Board>,
+  loadProgress: (target: BoardRef) => Promise<Data>,
 ): Promise<ClawWidget> {
   const actions = rowsOfWidget.flatMap((r) => r.actions ?? [])
   const id = createHash('sha256')
@@ -253,7 +254,7 @@ async function card(
   if (w.pluginKind === 'session:progress') {
     if (p.can('progressCard.get')) {
       try {
-        const shown = await progressRows(p, linked ?? b.ref, !!linked, 'Session progress')
+        const shown = await progressRows(p, linked ?? b.ref, !!linked, 'Session progress', loadProgress)
         content.push(...shown.main, ...shown.checklist)
       } catch (e) {
         if (p.signal.aborted || !p.wire.valid()) throw e
@@ -377,7 +378,17 @@ function board(session: Data) {
     const tabFor = (w: Data) => (used.has(text(w.tabId)) ? text(w.tabId) : text(b.tabs[0]?.tabId))
     const current = b.tabs.find((t) => b.widgets.some((w) => tabFor(w) === t.tabId)) || b.tabs[0]
     const tab = text(current?.tabId)
-    p.watch('board.changed', 'progressCard.changed')
+    const watchedProgress = [ref]
+    for (const w of b.widgets) {
+      const linked = linkedProgress(b, w)
+      if (linked) watchedProgress.push(linked)
+    }
+    p.watchWhen((name, payload) => {
+      if (name === 'board.changed') return !payload.sessionKey || matches(ref, payload)
+      if (name === 'progressCard.changed')
+        return !payload.sessionKey || watchedProgress.some((target) => matches(target, payload))
+      return true
+    }, 'board.changed', 'progressCard.changed')
     const off = p.wire.listen?.((name, d) => {
       const command = record(d.command)
       if (
@@ -456,12 +467,31 @@ function board(session: Data) {
       }
       return read.board
     }
-    const drawn = await Promise.all(
-      b.widgets.map(async (w) => {
-        const rows = widget(p, b, w).filter((r): r is ClawRow => !!r)
-        return { title: widgetTitle(w), rows, widget: await card(p, b, w, tabFor(w), rows, latest) }
-      }),
-    )
+    const progressCards = new Map<string, Promise<Data>>()
+    const loadProgress = (target: BoardRef) => {
+      const key = target.agentId + '\0' + target.sessionKey
+      let pending = progressCards.get(key)
+      if (!pending) {
+        pending = readProgressCard(p, target)
+        progressCards.set(key, pending)
+      }
+      return pending
+    }
+    const drawn: Array<{ title: string; rows: ClawRow[]; widget: ClawWidget }> = new Array(b.widgets.length)
+    let cursor = 0
+    const workers = Array.from({ length: Math.min(4, b.widgets.length) }, async () => {
+      while (cursor < b.widgets.length) {
+        const idx = cursor++
+        const w = b.widgets[idx]
+        const widgetRows = widget(p, b, w).filter((r): r is ClawRow => !!r)
+        drawn[idx] = {
+          title: widgetTitle(w),
+          rows: widgetRows,
+          widget: await card(p, b, w, tabFor(w), widgetRows, latest, loadProgress),
+        }
+      }
+    })
+    await Promise.all(workers)
     for (const d of drawn) {
       p.group(d.title, d.rows)
       if (d.rows.length) p.groups.at(-1)!.widget = d.widget
@@ -469,7 +499,7 @@ function board(session: Data) {
     let beside: ClawRow[] | undefined
     if (p.can('progressCard.get'))
       try {
-        const shown = await progressRows(p, ref, false, 'Session progress')
+        const shown = await progressRows(p, ref, false, 'Session progress', loadProgress)
         beside = [...shown.main, ...shown.checklist]
       } catch (e) {
         if (p.signal.aborted || !p.wire.valid()) throw e

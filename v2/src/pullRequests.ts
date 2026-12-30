@@ -79,7 +79,7 @@ export function usePullReads(
         { opened: true },
       )
   }, [on, scope, opened])
-  const { revision } = usePulls()
+  const revision = usePulls((s) => s.revision)
   const seen = useRef(revision)
   useEffect(() => {
     if (!on) return

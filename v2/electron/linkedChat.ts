@@ -13,14 +13,22 @@ import {
   type LinkedTarget,
   type LinkedView,
 } from '../src/shared/linkedBots'
-import { cardsFor, type Card } from '../src/shared/chatCards'
+import { type Card } from '../src/shared/chatCards'
 import { editTools } from '../src/shared/changedFiles'
 import { quietStep } from '../src/shared/chat-steps'
 import { localPage, type OutputPage } from '../src/shared/toolOutput'
 import { transcript, transcriptFormats, wholeChat } from '../src/shared/transcript'
 import { slashTurn, turnBlocker } from '../src/shared/sessionTurns'
 import { cardDecision, checkoutURL, reviewedCard } from './cardAnswers'
-import { readingCards, readingStep, rowId, type CardRef } from './linkedReading'
+import {
+  cachedCardsFor,
+  createReadingContext,
+  readingCards,
+  readingStep,
+  rowId,
+  type CardRef,
+  type ReadingContext,
+} from './linkedReading'
 import { composerMessage } from '../src/shared/backgroundText'
 import { cardReceipt, decisionMark, requestText } from '../src/shared/conversationText'
 import {
@@ -151,6 +159,7 @@ type Link = {
   cards: Map<string, CardRef>
   photos: WeakMap<Card, Attachment>
   presentation?: Map<string, string>
+  readingCtx?: ReadingContext
   upload?: AbortController
   side?: LinkedView['side']
   /** What a reviewed /undo, /retry or /compress was shown for. */
@@ -171,6 +180,54 @@ type Link = {
   timer?: ReturnType<typeof setTimeout>
 }
 const changed = 'This link changed. Reopen the Bot from the list.'
+const MAX_FILE_DRAFTS = 16
+const MAX_PRESENTATION = 2000
+const MAX_UNSURE = 64
+const UNSURE_TTL_MS = 3_600_000
+
+const memoTextCache = new WeakMap<Message, ReturnType<typeof memoAsText>>()
+function cachedMemoAsText(message: Message) {
+  let hit = memoTextCache.get(message)
+  if (!hit) {
+    hit = memoAsText(message)
+    memoTextCache.set(message, hit)
+  }
+  return hit
+}
+
+type ProjectedCard = {
+  title: Card['title']
+  overline: Card['overline']
+  body: Card['body']
+  details: Card['details']
+  note: Card['note']
+  amount: Card['amount']
+  before: Card['before']
+  after: Card['after']
+  choices: Card['choices']
+}
+
+const projectedCardsCache = new WeakMap<Message, { raw: Card[]; display: ProjectedCard[] }>()
+function projectedCardsFor(message: Message) {
+  let hit = projectedCardsCache.get(message)
+  if (!hit) {
+    const raw = cachedCardsFor(message)
+    const display = raw.map(({ title, overline, body, details, note, amount, before, after, choices }) => ({
+      title,
+      overline,
+      body,
+      details,
+      note,
+      amount,
+      before,
+      after,
+      choices,
+    }))
+    hit = { raw, display }
+    projectedCardsCache.set(message, hit)
+  }
+  return hit
+}
 
 function checkChat(chat: Chat, profile: string) {
   if (
@@ -232,8 +289,28 @@ export class LinkedChats {
     private retireViewing?: (token: string) => Promise<void>,
   ) {}
 
-  private unsure = new Map<string, string>()
+  private unsure = new Map<string, { id: string; at: number }>()
   private offers = new Map<string, { ticket: string; keys: Set<string>; current: () => boolean }>()
+
+  private pruneUnsure(now = Date.now()) {
+    for (const [key, entry] of this.unsure) {
+      if (now - entry.at > UNSURE_TTL_MS) this.unsure.delete(key)
+    }
+    while (this.unsure.size > MAX_UNSURE) {
+      const oldest = this.unsure.keys().next().value
+      if (oldest !== undefined) this.unsure.delete(oldest)
+      else break
+    }
+  }
+
+  private pruneTravelling(link: Link) {
+    const active = new Set<string>()
+    for (const f of link.files) active.add(f.id)
+    for (const list of link.fileDrafts.values()) for (const f of list) active.add(f.id)
+    for (const id of link.travelling.keys()) {
+      if (!active.has(id)) link.travelling.delete(id)
+    }
+  }
 
   async sidebar({ id, choices }: Ops['linkedSidebar'][0]): Promise<Ops['linkedSidebar'][1]> {
     if (!this.sidebarReads || !Array.isArray(choices) || !choices.length || choices.length > 500)
@@ -468,17 +545,26 @@ export class LinkedChats {
       seen.set(message.id, count + 1)
       return rowId(thread.sid, message.id + (count ? ':' + count : ''))
     }
+    const readingCtx = reading ? createReadingContext(thread, link.readingCtx) : undefined
+    link.readingCtx = readingCtx
     const displayKey = (id: string) => {
-      const keys = link.presentation ??= new Map()
+      const keys = (link.presentation ??= new Map())
       const scoped = JSON.stringify([thread.sid, id])
-      if (!keys.has(scoped)) keys.set(scoped, randomUUID())
-      return keys.get(scoped)!
+      const existing = keys.get(scoped)
+      if (existing !== undefined) return existing
+      const created = randomUUID()
+      keys.set(scoped, created)
+      if (keys.size > MAX_PRESENTATION) {
+        const oldest = keys.keys().next().value
+        if (oldest !== undefined) keys.delete(oldest)
+      }
+      return created
     }
     let previous: Thread['rows'][number] | undefined
     const project = (messages: Thread['rows']): LinkedView['rows'] => {
     const rows: LinkedView['rows'] = []
     for (const message of messages) {
-      const { role, text, isVoiceMemo, files: visible } = memoAsText(message)
+      const { role, text, isVoiceMemo, files: visible } = cachedMemoAsText(message)
       let files = visible
       if (link.client.hermes && message.text.includes('](')) {
         const cache = (link.references ??= new WeakMap())
@@ -493,26 +579,20 @@ export class LinkedChats {
       }
       // Linked cards are read-only. Project display fields, never raw arguments,
       // action URLs, IDs or a local account's write handlers.
-      const cards =
-        (role === 'tool' || role === 'assistant') && !message.pending
-          ? cardsFor(message).map(
-              ({ title, overline, body, details, note, amount, before, after, choices }) => ({
-                title,
-                overline,
-                body,
-                details,
-                note,
-                amount,
-                before,
-                after,
-                choices,
-              }),
-            )
-          : []
+      const cardInfo = (role === 'tool' || role === 'assistant') && !message.pending ? projectedCardsFor(message) : undefined
+      const cards = cardInfo ? cardInfo.display : []
       const id = reading && identify(message)
       if (cards.length) {
         if (id) {
-          const full = readingCards(thread, message, id, answers, (key, ref) => link.cards.set(key, ref))
+          const full = readingCards(
+            thread,
+            message,
+            id,
+            answers,
+            (key, ref) => link.cards.set(key, ref),
+            readingCtx,
+            cardInfo?.raw,
+          )
           rows.push({
             key: displayKey('cards:' + message.id),
             role: 'assistant',
@@ -1408,10 +1488,23 @@ export class LinkedChats {
           link.directory = false
           // File grants live only on this isolated client, scoped by the
           // actual conversation even if the gateway replaces its main chat.
-          if (link.files.length) link.fileDrafts.set(previous, link.files)
+          if (link.files.length) {
+            link.fileDrafts.delete(previous)
+            link.fileDrafts.set(previous, link.files)
+            while (link.fileDrafts.size > MAX_FILE_DRAFTS) {
+              const oldest = link.fileDrafts.keys().next().value
+              if (oldest === undefined) break
+              const evicted = link.fileDrafts.get(oldest)
+              link.fileDrafts.delete(oldest)
+              if (evicted) for (const f of evicted) this.releaseMemo(link, f.id)
+            }
+          }
           const current = JSON.stringify([!!selected, chat.sid])
           link.files = link.fileDrafts.get(current) ?? []
           link.fileDrafts.delete(current)
+          link.presentation?.clear()
+          link.readingCtx = undefined
+          this.pruneTravelling(link)
           if (!selected) link.main = chat.sid
           link.thread = { ...emptyThread(profile), ...chat }
           link.queued.clear()
@@ -1717,8 +1810,11 @@ export class LinkedChats {
   private event(link: Link, event: DesktopEvent) {
     if (event.kind === 'draftUpload') {
       if (this.link !== link) return
-      if (event.state) link.travelling.set(event.file, { state: event.state, percent: event.percent })
-      else link.travelling.delete(event.file)
+      if (event.state) {
+        link.travelling.delete(event.file)
+        link.travelling.set(event.file, { state: event.state, percent: event.percent })
+        if (link.travelling.size > MAX_FILE_DRAFTS * 4) this.pruneTravelling(link)
+      } else link.travelling.delete(event.file)
       if (link.thread && link.files.some((file) => file.id === event.file)) this.publishSoon(link)
       return
     }
@@ -1930,10 +2026,15 @@ export class LinkedChats {
           throw Error(changed)
         // The same answer keeps its id, so trying it again is safe. A different
         // one could contradict an answer that arrived without a receipt.
+        const now = Date.now()
+        this.pruneUnsure(now)
         const sent = JSON.stringify([link.id, reviewed.sid, ref!.source])
-        if ((this.unsure.get(sent) ?? decision.id) !== decision.id)
+        const existingUnsure = this.unsure.get(sent)
+        if ((existingUnsure?.id ?? decision.id) !== decision.id)
           throw Error('A previous answer has unconfirmed delivery. Check the original chat first.')
-        this.unsure.set(sent, decision.id)
+        this.unsure.delete(sent)
+        this.unsure.set(sent, { id: decision.id, at: now })
+        this.pruneUnsure(now)
         settle = () => this.unsure.delete(sent)
         ;({ text, id } = decision)
       }
@@ -2168,8 +2269,14 @@ export class LinkedChats {
   }
 
   invalidate(source: string) {
-    if (source === this.owner) this.offers.clear()
-    else this.offers.delete(source)
+    if (source === this.owner) {
+      this.offers.clear()
+      this.unsure.clear()
+    } else {
+      this.offers.delete(source)
+      const prefix = JSON.stringify([source]).slice(0, -1) + ','
+      for (const key of this.unsure.keys()) if (key.startsWith(prefix)) this.unsure.delete(key)
+    }
     this.revision++
     this.reads.delete(source)
     this.choices = this.choices.filter((s) => s.id !== source)

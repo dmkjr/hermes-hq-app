@@ -4,6 +4,9 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
@@ -24,6 +27,13 @@ internal val JSONObject.usageDirection get() = UsageDirection.read(opt(USAGE_BAR
 
 private val LocalQuota = staticCompositionLocalOf<QuotaState?> { null }
 
+private data class UsageInputs(
+    val api: MobileGateway?,
+    val claw: Boolean,
+    val provider: String,
+    val sessionId: String,
+)
+
 /** Share one meter across tabs. The reader performs work only while an eligible header is visible. */
 @Composable
 internal fun WithUsage(m: HqModel, content: @Composable () -> Unit) {
@@ -31,13 +41,20 @@ internal fun WithUsage(m: HqModel, content: @Composable () -> Unit) {
         content()
         return
     }
-    val api = m.api?.takeIf { m.online && it.accountId == m.account?.key }
-    val claw = m.engine == Engine.OPENCLAW
-    val session = m.chat?.takeIf { it.thread.profile == api?.profile }
-    val provider = session?.model?.provider?.takeIf(String::isNotBlank)
-        ?: m.bots.singleOrNull { it.key == api?.profile }?.provider.orEmpty()
-    val sessionId = session?.thread?.sid?.ifBlank { session.runtime }.orEmpty()
-    val quota = rememberQuotaState(api, claw, provider, sessionId) {
+    val inputs by remember(m) {
+        derivedStateOf {
+            val api = m.api?.takeIf { m.online && it.accountId == m.account?.key }
+            val claw = m.engine == Engine.OPENCLAW
+            val session = m.chat?.takeIf { it.thread.profile == api?.profile }
+            val provider = session?.model?.provider?.takeIf(String::isNotBlank)
+                ?: m.bots.singleOrNull { it.key == api?.profile }?.provider.orEmpty()
+            val sessionId = session?.thread?.sid?.ifBlank { session.runtime }.orEmpty()
+            UsageInputs(api, claw, provider, sessionId)
+        }
+    }
+    val api = inputs.api
+    val claw = inputs.claw
+    val quota = rememberQuotaState(api, claw, inputs.provider, inputs.sessionId) {
         api != null && m.inForeground && !m.switching && m.api === api && m.currentGateway(api) &&
             (!claw || (api as? ClawGateway)?.can("usage.status") == true)
     }

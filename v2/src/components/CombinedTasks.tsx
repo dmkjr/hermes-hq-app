@@ -9,6 +9,7 @@ import { taskCalendar } from '../shared/taskSchedule'
 import { taskGroups, type TaskView } from '../shared/taskViews'
 import { errorText } from '../shared/identity'
 import { useHQ } from '../store'
+import { offVisibilityChange, onVisibilityChange, windowHidden } from '../windowVisibility'
 import { TaskNavigation, viewTitle } from './TaskNavigation'
 import { TaskRowCopy } from './TaskRowCopy'
 import { useToday } from './useToday'
@@ -35,30 +36,80 @@ export function CombinedTasks({ source, titleSlot }: { source: string; titleSlot
   const zone = useHQ(s => s.prefs.timezone)
   const today = useToday(zone)
   const dates = useMemo(() => taskCalendar(language, zone), [language, zone, today])
-  const read = useCallback(async (row: TaskSourceRow, tick: number) => {
-    setSnapshots(prior => { const next = { ...prior }; delete next[row.token]; return next })
+  const read = useCallback(async (row: TaskSourceRow, tick: number, clearExisting = false) => {
+    if (clearExisting) {
+      setSnapshots(prior => { const next = { ...prior }; delete next[row.token]; return next })
+    }
     const result = await window.hq.call('combinedTaskRead', { token: row.token }).catch(() => ({ state: 'unavailable' as const }))
     if (generation.current === tick) setSnapshots(prior => ({ ...prior, [row.token]: result }))
   }, [])
   const refresh = useCallback(async () => {
     const tick = ++generation.current
-    setSnapshots({}); fail('')
+    fail('')
     try {
       const rows = await window.hq.call('combinedTaskSources', undefined)
       if (tick !== generation.current) return
       const visible = source === 'combined' ? rows : rows.filter(row => row.id === source)
       setSources(visible)
+      const validTokens = new Set(visible.map(r => r.token))
+      // SWR: keep existing snapshots painted while revalidating; prune only removed sources.
+      setSnapshots(prior => {
+        let pruned = false
+        const next: Record<string, TaskSourceSnapshot> = {}
+        for (const [k, v] of Object.entries(prior)) {
+          if (validTokens.has(k)) next[k] = v
+          else pruned = true
+        }
+        return pruned ? next : prior
+      })
       if (!visible.length) fail('This gateway is no longer available. Choose another task source.')
-      await Promise.all(visible.map(row => read(row, tick)))
+      // Cap concurrent gateway reads to 3 workers.
+      const queue = [...visible]
+      const workers = Math.min(3, queue.length)
+      await Promise.all(
+        Array.from({ length: workers }, async () => {
+          while (queue.length && generation.current === tick) {
+            const row = queue.shift()!
+            await read(row, tick, false)
+          }
+        }),
+      )
     } catch (error) { if (tick === generation.current) fail(errorText(error)) }
   }, [source, read])
   useEffect(() => {
-    void refresh()
-    const stop = window.hq.listen(event => { if (event.kind === 'combinedTasksChanged') void refresh() })
-    const visible = () => { if (document.visibilityState === 'visible') void refresh() }
-    document.addEventListener('visibilitychange', visible)
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let dirty = false
+    const schedule = (delay = 300) => {
+      if (windowHidden()) {
+        dirty = true
+        return
+      }
+      dirty = false
+      clearTimeout(timer)
+      timer = setTimeout(() => {
+        timer = undefined
+        if (!windowHidden()) void refresh()
+        else dirty = true
+      }, delay)
+    }
+    if (!windowHidden()) void refresh()
+    else dirty = true
+    const stop = window.hq.listen(event => { if (event.kind === 'combinedTasksChanged') schedule(300) })
+    const onVisible = () => {
+      if (windowHidden()) {
+        clearTimeout(timer)
+        timer = undefined
+        return
+      }
+      if (dirty) schedule(150)
+      else schedule(300)
+    }
+    onVisibilityChange(onVisible)
     return () => {
-      generation.current++; stop(); document.removeEventListener('visibilitychange', visible)
+      generation.current++
+      clearTimeout(timer)
+      stop()
+      offVisibilityChange(onVisible)
       void window.hq.call('combinedTaskClose', undefined).catch(() => {})
     }
   }, [refresh])
@@ -96,7 +147,7 @@ export function CombinedTasks({ source, titleSlot }: { source: string; titleSlot
             <h3>{row.name}</h3>
             {!snapshot || snapshot.state !== 'online' ? <div className="combined-task-status" role="status">
               <span>{snapshot ? status[snapshot.state] : 'Loading tasks…'}</span>
-              {snapshot && <button onClick={() => void (snapshot.state === 'unavailable' ? refresh() : read(row, generation.current))}>{uiText("Retry")}</button>}
+              {snapshot && <button onClick={() => void (snapshot.state === 'unavailable' ? refresh() : read(row, generation.current, true))}>{uiText("Retry")}</button>}
             </div> : filteredOut ? null : groups.length ? groups.map((group, index) => <Section key={index} title={group.label}>
               {group.rows.map(task => <div key={task.id} className={'task-row' + (task.status === 'done' ? ' completed' : '')}>
                 <span className="combined-task-state" aria-label={task.status === 'done' ? uiText("Completed") : 'Not completed'}>

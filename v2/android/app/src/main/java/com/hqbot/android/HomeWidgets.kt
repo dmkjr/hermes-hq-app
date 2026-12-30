@@ -21,6 +21,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Date
@@ -138,38 +139,53 @@ internal object LauncherWidgets {
 
 @Composable internal fun PublishWidgetSummaries(m: HqModel) {
     val context = LocalContext.current.applicationContext
-    val api = m.api
+    val accountId = m.account?.key
     val library = m.prefs.child("library")
     for (kind in WidgetKind.entries) key(kind) {
         val choice = WidgetChoice.from(m.prefs, kind)
-        val active = m.online && api != null && m.engine == Engine.HERMES && !m.switching &&
+        val active = m.online && accountId != null && m.engine == Engine.HERMES && !m.switching &&
             m.pages.any { it.id == kind.route }
         val libraryState = if (kind == WidgetKind.Tile) m.prefs.optJSONObject("library") else null
-        val dirty = if (kind == WidgetKind.Tasks) m.deadlineRevision else m.widgetRevision
-        LaunchedEffect(choice, m.account, active, libraryState) {
+        LaunchedEffect(choice, accountId, active, libraryState) {
             // Replace any image from the old scope before waiting for the new request.
             LauncherWidgets.clear(context, kind)
         }
         val atHome = m.nav.page == kind.route
-        LaunchedEffect(choice, api, m.account, active, m.inForeground, dirty, libraryState, atHome, m.chat?.running) {
-            if (!active || choice == null || api == null || !m.inForeground) return@LaunchedEffect
-            if (m.chat?.running == true && kind == WidgetKind.Tile) return@LaunchedEffect
-            while (m.currentGateway(api) && m.api === api && m.inForeground) {
+        val pauseForTileRun = kind == WidgetKind.Tile && m.chat?.running == true
+        LaunchedEffect(choice, accountId, m.workEpoch, active, m.inForeground, libraryState, atHome, pauseForTileRun) {
+            if (!active || choice == null || !m.inForeground || pauseForTileRun) return@LaunchedEffect
+            if (!atHome) delay(450)
+            while (m.account?.key == accountId && m.online && m.inForeground) {
+                val transport = m.workspaceApi() ?: break
+                val version = if (kind == WidgetKind.Tasks) m.deadlineRevision else m.widgetRevision.toLong()
                 val result = try {
                     withTimeoutOrNull(15_000) {
-                        withContext(Dispatchers.IO) {
-                            val frame = widgetFrame(api, library, choice)
-                            frame to frame.art()
+                        if (kind == WidgetKind.Tasks) {
+                            val snap = m.planHub.read(transport, minRevision = version)
+                            withContext(Dispatchers.Default) {
+                                val frame = snap.taskFrame(transport.accountId, choice)
+                                frame to frame.art()
+                            }
+                        } else {
+                            withContext(Dispatchers.IO) {
+                                val frame = widgetFrame(transport, library, choice)
+                                frame to frame.art()
+                            }
                         }
                     }
                 } catch (e: CancellationException) { throw e }
                 catch (_: Exception) { null }
                 currentCoroutineContext().ensureActive()
-                if (m.api !== api || !m.currentGateway(api) || m.switching || !m.inForeground ||
+                if (!m.currentGateway(transport) || m.switching || !m.inForeground ||
                     WidgetChoice.from(m.prefs, kind) != choice || m.pages.none { it.id == kind.route }) return@LaunchedEffect
                 if (result == null || result.first.image != null && result.second == null) LauncherWidgets.clear(context, kind)
                 else LauncherWidgets.display(context, result.first, result.second)
-                delay(60_000)
+                val settled = if (kind == WidgetKind.Tasks) maxOf(version, m.planHub.cachedRevision(transport.accountId)) else version
+                withTimeoutOrNull(60_000) {
+                    snapshotFlow {
+                        if (kind == WidgetKind.Tasks) m.deadlineRevision else m.widgetRevision.toLong()
+                    }.first { it != settled }
+                }
             }
         }
     }

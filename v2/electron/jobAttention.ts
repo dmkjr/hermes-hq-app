@@ -5,6 +5,7 @@ import { taskRunner } from '../src/shared/taskRunner'
 import type { ClawWire } from './claw/page'
 import { jobID, jobList, jobOwner } from './claw/cron'
 import type { Hermes } from './gateway'
+import { ReadCache } from './readCache'
 
 const invalid = 'Choose the Bots to check for job problems.'
 export function checkedProfiles(value: unknown) {
@@ -13,42 +14,127 @@ export function checkedProfiles(value: unknown) {
   return [...new Set(value as string[])]
 }
 
+const JOBS_TTL_MS = 5000
+const JOBS_CONCURRENCY = 3
+const PROBE_WAIT_MS = 250
+
+type JobsState = {
+  cache: ReadCache
+  connection?: number
+  older: boolean
+  probing?: Promise<void>
+  active: number
+  waiters: (() => void)[]
+}
+
+const jobsStates = new WeakMap<object, JobsState>()
+
+function stateFor(hermes: Pick<Hermes, 'client' | 'profiles'> & Partial<Pick<Hermes, 'readCache' | 'connectionId'>>): JobsState {
+  const key = hermes.readCache ?? hermes
+  let state = jobsStates.get(key)
+  if (!state) {
+    state = { cache: hermes.readCache ?? new ReadCache(), older: false, active: 0, waiters: [] }
+    jobsStates.set(key, state)
+  }
+  const conn = hermes.connectionId?.('default')
+  if (conn !== state.connection) {
+    state.connection = conn
+    state.older = false
+    state.probing = undefined
+  }
+  return state
+}
+
+async function withLimit<T>(state: JobsState, fn: () => Promise<T>): Promise<T> {
+  if (state.active >= JOBS_CONCURRENCY) {
+    await new Promise<void>((resolve) => state.waiters.push(resolve))
+  }
+  state.active++
+  try {
+    return await fn()
+  } finally {
+    state.active--
+    state.waiters.shift()?.()
+  }
+}
+
 /** Reads every Bot's jobs over the primary connection, so counting problems never opens a connection per Bot. */
 export async function hermesJobs(
-  hermes: Pick<Hermes, 'client' | 'profiles'>,
+  hermes: Pick<Hermes, 'client' | 'profiles'> & Partial<Pick<Hermes, 'readCache' | 'connectionId'>>,
   value: unknown,
 ): Promise<JobRead[]> {
   const pending = checkedProfiles(value).filter((profile) => hermes.profiles.rows.has(profile))
+  if (!pending.length) return []
+  const state = stateFor(hermes)
   const list = { action: 'list', include_disabled: true }
-  const results: JobRead[] = []
-  let older = false
-  async function read(profile: string) {
-    const own = () => hermes.client(profile).request<CronManageResult>('cron.manage', list)
-    const direct = profile === 'default' || older
-    let reply = direct
-      ? await own()
-      : await hermes.client('default').request<CronManageResult>('cron.manage', { ...list, profile })
-    // Older gateways ignore the profile and answer for the primary Bot, so the rest skip that question.
-    if (!direct && reply.scoped !== profile) {
-      if (reply.success && !reply.scoped) older = true
-      reply = await own()
+  const read = (profile: string): Promise<JobFacts[]> =>
+    state.cache.get('jobs', profile, 'cron.attention', JOBS_TTL_MS, () =>
+      withLimit(state, async () => {
+        const own = () => hermes.client(profile).request<CronManageResult>('cron.manage', list)
+        const direct = profile === 'default' || state.older
+        let reply = direct
+          ? await own()
+          : await hermes.client('default').request<CronManageResult>('cron.manage', { ...list, profile })
+        // Older gateways ignore the profile and answer for the primary Bot, so the rest skip that question.
+        if (!direct && reply.scoped !== profile) {
+          if (reply.success && !reply.scoped) state.older = true
+          reply = await own()
+        }
+        if (reply.error || reply.success === false || !Array.isArray(reply.jobs)) throw Error()
+        return reply.jobs.filter((job) => string(job?.job_id) && !taskRunner(job)).map(jobFacts)
+      }),
+    )
+
+  const readSafe = async (profile: string): Promise<JobRead> => {
+    // One Bot that can't answer keeps its last count without hiding the others.
+    try {
+      return { profile, jobs: await read(profile) }
+    } catch {
+      return { profile }
     }
-    if (reply.error || reply.success === false || !Array.isArray(reply.jobs)) throw Error()
-    return reply.jobs.filter((job) => string(job?.job_id) && !taskRunner(job)).map(jobFacts)
   }
-  async function work() {
-    for (let profile = pending.shift(); profile; profile = pending.shift()) {
-      // One Bot that can't answer keeps its last count without hiding the others.
-      try {
-        results.push({ profile, jobs: await read(profile) })
-      } catch {
-        results.push({ profile })
-      }
+
+  const results = new Map<string, JobRead>()
+  const hasDefault = pending.includes('default')
+  const firstOther = pending.find((profile) => profile !== 'default')
+  let defaultTask: Promise<JobRead> | undefined
+  let probeTask: Promise<JobRead> | undefined
+  if (hasDefault) {
+    defaultTask = readSafe('default')
+  }
+  if (firstOther && !state.older) {
+    if (!state.probing) {
+      probeTask = readSafe(firstOther)
+      const probe = probeTask.then(
+        () => {},
+        () => {},
+      )
+      state.probing = probe.finally(() => {
+        if (state.probing === probe) state.probing = undefined
+      })
     }
+    const waitProbe = state.probing
+    let timer: ReturnType<typeof setTimeout> | undefined
+    await Promise.race([
+      waitProbe,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, PROBE_WAIT_MS)
+        timer.unref?.()
+      }),
+    ])
+    if (timer) clearTimeout(timer)
   }
-  // Two at a time leaves the shared connection free for chats, and one slow Bot can't hold up all the others.
-  await Promise.all([work(), work()])
-  return results
+
+  const rest = pending.filter(
+    (profile) => !(defaultTask && profile === 'default') && !(probeTask && profile === firstOther),
+  )
+  const settled = await Promise.all([
+    ...(defaultTask ? [defaultTask] : []),
+    ...(probeTask ? [probeTask] : []),
+    ...rest.map((profile) => readSafe(profile)),
+  ])
+  for (const item of settled) results.set(item.profile, item)
+  return pending.map((profile) => results.get(profile) ?? { profile })
 }
 
 const iso = (value: unknown) => {

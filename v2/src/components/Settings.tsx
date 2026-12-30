@@ -43,6 +43,7 @@ import { AudioCheck } from './AudioCheck'
 import { VoiceDiagnostics } from './VoiceDiagnostics'
 import { VoiceHelp } from './VoiceHelp'
 import { Fragment, useEffect, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import {
   ArrowUpRight,
   Boxes,
@@ -181,10 +182,24 @@ const launchOptions: [NonNullable<Preferences['launchPage']>, string][] = [
   ['last', 'Last page'],
 ]
 const hermesOnlyAlerts = new Set<Category>(['groups', 'computer', 'tasks', 'inbox'])
+let cachedTimeZones: string[] | undefined
+function timeZones() {
+  return (cachedTimeZones ??= Intl.supportedValuesOf('timeZone'))
+}
 
 function General({ leave, bot, go }: PageProps) {
   const notices = usePluginNotices()
-  const p = useHQ((s) => s.prefs),
+  const p = useHQ(
+      useShallow((s) => ({
+        launchPage: s.prefs.launchPage,
+        avatar: s.prefs.avatar,
+        displayName: s.prefs.displayName,
+        skipIntroSplash: s.prefs.skipIntroSplash,
+        checkPlugins: s.prefs.checkPlugins,
+        language: s.prefs.language,
+        timezone: s.prefs.timezone,
+      })),
+    ),
     host = useHQ((s) => s.host)
   const restart = host && host.hardware !== host.startupHardware
   const [busy, wait] = useState(false)
@@ -198,7 +213,7 @@ function General({ leave, bot, go }: PageProps) {
       wait(false)
     }
   }
-  const zones = Intl.supportedValuesOf('timeZone')
+  const zones = timeZones()
   const allowedLaunch = launchOptions.filter(
     ([id]) => id === 'chat' || id === 'last' || canOpenWork(host, id),
   )
@@ -385,7 +400,20 @@ function Voice({ bot, focus, go, preferences }: PageProps) {
   const phone = focus === 'Phone calls'
   const showPhone = (open: boolean) => preferences('Voice & microphone', open ? 'Phone calls' : undefined)
   const useMacKeys = useHQ((s) => s.host?.platform === 'darwin')
-  const p = useHQ((s) => s.prefs)
+  const p = useHQ(
+    useShallow((s) => ({
+      microphone: s.prefs.microphone,
+      gatewayTranscription: s.prefs.gatewayTranscription,
+      recognition: s.prefs.recognition,
+      micMode: s.prefs.appearance[micKey],
+      memoOnRelease: s.prefs.memoOnRelease,
+      memoTranscription: s.prefs.memoTranscription,
+      memoSpeed: memoSpeed(s.prefs.appearance[memoSpeedKey]),
+      readsAloud: readsAloud(s.prefs),
+      gatewayVoice: gatewayVoiceEnabled(s.prefs),
+      recoverSpeech: s.prefs.recoverSpeech,
+    })),
+  )
   const remote = useHQ((s) => isRemote(s.host))
   const [devices, load] = useState<MediaDeviceInfo[]>([])
   const readOnly = useHQ((s) => s.host?.readOnly)
@@ -471,7 +499,7 @@ function Voice({ bot, focus, go, preferences }: PageProps) {
                     ...(!gatewayTranscription && p.recognition === 'gateway'
                       ? {
                           recognition: 'clip' as const,
-                          appearance: { ...p.appearance, 'hq.voice.liveWords': false },
+                          appearance: { ...get().prefs.appearance, 'hq.voice.liveWords': false },
                         }
                       : {}),
                   })
@@ -554,12 +582,12 @@ function Voice({ bot, focus, go, preferences }: PageProps) {
             right={
               <Select
                 label={uiText('Microphone button')}
-                value={p.appearance[micKey] === 'memo' ? 'memo' : 'dictate'}
+                value={p.micMode === 'memo' ? 'memo' : 'dictate'}
                 options={[
                   ['dictate', uiText('Dictate')],
                   ['memo', uiText('Voice memo')],
                 ]}
-                change={(mode) => pref({ appearance: { ...p.appearance, [micKey]: mode } })}
+                change={(mode) => pref({ appearance: { ...get().prefs.appearance, [micKey]: mode } })}
               />
             }
           >
@@ -613,8 +641,8 @@ function Voice({ bot, focus, go, preferences }: PageProps) {
           right={
             <Toggle
               label={uiText('Read replies aloud')}
-              on={readsAloud(p)}
-              change={(on) => pref({ appearance: { ...p.appearance, [autoReadKey]: on } })}
+              on={p.readsAloud}
+              change={(on) => pref({ appearance: { ...get().prefs.appearance, [autoReadKey]: on } })}
             />
           }
         >
@@ -624,9 +652,11 @@ function Voice({ bot, focus, go, preferences }: PageProps) {
           right={
             <Select
               label={uiText('Memo playback speed')}
-              value={String(memoSpeed(p.appearance[memoSpeedKey]))}
+              value={String(p.memoSpeed)}
               options={[0.75, 1, 1.5, 2].map((n) => [String(n), n + '×'])}
-              change={(value) => pref({ appearance: { ...p.appearance, [memoSpeedKey]: Number(value) } })}
+              change={(value) =>
+                pref({ appearance: { ...get().prefs.appearance, [memoSpeedKey]: Number(value) } })
+              }
             />
           }
         >
@@ -640,11 +670,11 @@ function Voice({ bot, focus, go, preferences }: PageProps) {
             right={
               <Toggle
                 label={uiText('Gateway speech')}
-                on={gatewayVoiceEnabled(p)}
+                on={p.gatewayVoice}
                 change={(gatewaySpeech) =>
                   pref({
                     gatewaySpeech,
-                    appearance: { ...p.appearance, [replyKey]: gatewaySpeech ? 'computer' : 'iphone' },
+                    appearance: { ...get().prefs.appearance, [replyKey]: gatewaySpeech ? 'computer' : 'iphone' },
                   })
                 }
               />
@@ -653,7 +683,7 @@ function Voice({ bot, focus, go, preferences }: PageProps) {
             {uiText('Gateway speech')}
           </Row>
         )}
-        {gatewayVoiceEnabled(p) && !claw && !readOnly && (
+        {p.gatewayVoice && !claw && !readOnly && (
           <Row
             detail={uiText(
               'Request one sentence at a time. If gateway playback fails, continue from that sentence with a local voice.',
@@ -698,31 +728,32 @@ function Voice({ bot, focus, go, preferences }: PageProps) {
     </>
   )
 }
-export function SettingsContent(props: PageProps) {
-  const { tab, leave } = props
-  const p = useHQ((s) => s.prefs)
-  const jobsBadge = jobsBadgeClear(p.appearance[jobsBadgeKey])
+function AppearanceTab(props: PageProps) {
+  const p = useHQ(
+    useShallow((s) => ({
+      theme: s.prefs.theme,
+      accent: s.prefs.accent,
+      highContrastPref: s.prefs.appearance['hqn.theme.highContrast'],
+      chatStyle: s.prefs.chatStyle,
+      interfaceStyle: s.prefs.interfaceStyle,
+      jobsBadge: jobsBadgeClear(s.prefs.appearance[jobsBadgeKey]),
+      kanban: kanbanMode(s.prefs),
+      sessionStrip: s.prefs.appearance['hqn.sessionStrip'],
+      fileBrowser: s.prefs.appearance['hqn.fileBrowser'],
+      hideChatIntro: s.prefs.hideChatIntro,
+      hideChatTips: s.prefs.hideChatTips,
+      toolbar: s.prefs.toolbar,
+      usageDir: usageDirection(s.prefs.appearance[usageBarsKey]),
+    })),
+  )
   const claw = useHQ((s) => isOpenClaw(s.host))
   const hasThemes = useHQ((s) => s.host?.clawCatalogs?.themes)
-  const scheduled = useHQ((s) => s.host?.quitReminders)
-  const push = useHQ((s) => s.host?.macPush)
   const systemContrast = useMedia('(prefers-contrast: more)')
   const boardAvailable = useHQ((s) => railAvailable('board', s.host))
-  const highContrast =
-    systemContrast || (p.appearance['hqn.theme.highContrast'] ?? p.chatStyle?.contrast) === true
   const macAppearance = useHQ((s) => s.host?.platform === 'darwin')
-  const blocked = useNotificationAccess(tab === 'Notifications' && macAppearance)
-  const browsers = useResource(
-    async () => (props.tab === 'Chat & browser' ? window.hq.call('linkBrowsers', undefined) : []),
-    [props.tab],
-  )
-  // A browser that was removed counts as the default one, and is taken up again if it comes back.
-  const browser = browsers.value?.find((row) => row.id === p.linkBrowser)
-  switch (tab) {
-    case 'General':
-      return <General {...props} />
-    case 'Appearance':
-      return (
+  const highContrast = systemContrast || (p.highContrastPref ?? p.chatStyle?.contrast) === true
+  const { jobsBadge } = p
+  return (
         <>
           <Section title={uiText('Theme and color')}>
             <Row
@@ -771,7 +802,7 @@ export function SettingsContent(props: PageProps) {
                   disabled={systemContrast}
                   change={(contrast) =>
                     pref({
-                      appearance: { ...p.appearance, 'hqn.theme.highContrast': contrast },
+                      appearance: { ...get().prefs.appearance, 'hqn.theme.highContrast': contrast },
                       chatStyle: { ...p.chatStyle, contrast: undefined },
                     })
                   }
@@ -845,7 +876,7 @@ export function SettingsContent(props: PageProps) {
                     ['whenFixed', uiText('When Fixed')],
                     ['whenSeen', uiText('When Seen')],
                   ]}
-                  change={(value) => pref({ appearance: { ...p.appearance, [jobsBadgeKey]: value } })}
+                  change={(value) => pref({ appearance: { ...get().prefs.appearance, [jobsBadgeKey]: value } })}
                 />
               }
             >
@@ -861,13 +892,13 @@ export function SettingsContent(props: PageProps) {
                 right={
                   <Select
                     label={uiText('Kanban in sidebar')}
-                    value={kanbanMode(p)}
+                    value={p.kanban}
                     options={[
                       ['auto', uiText('Automatic')],
                       ['on', uiText('Always show')],
                       ['off', uiText('Hide')],
                     ]}
-                    change={(value) => pref({ appearance: { ...p.appearance, [kanbanKey]: value } })}
+                    change={(value) => pref({ appearance: { ...get().prefs.appearance, [kanbanKey]: value } })}
                   />
                 }
               >
@@ -883,8 +914,8 @@ export function SettingsContent(props: PageProps) {
               right={
                 <Toggle
                   label={uiText('Other chats at the top')}
-                  on={p.appearance['hqn.sessionStrip'] !== false}
-                  change={(on) => pref({ appearance: { ...p.appearance, 'hqn.sessionStrip': on } })}
+                  on={p.sessionStrip !== false}
+                  change={(on) => pref({ appearance: { ...get().prefs.appearance, 'hqn.sessionStrip': on } })}
                 />
               }
             >
@@ -896,8 +927,8 @@ export function SettingsContent(props: PageProps) {
                 right={
                   <Toggle
                     label={uiText('Files in chat')}
-                    on={p.appearance['hqn.fileBrowser'] === true}
-                    change={(on) => pref({ appearance: { ...p.appearance, 'hqn.fileBrowser': on } })}
+                    on={p.fileBrowser === true}
+                    change={(on) => pref({ appearance: { ...get().prefs.appearance, 'hqn.fileBrowser': on } })}
                   />
                 }
               >
@@ -1021,12 +1052,12 @@ export function SettingsContent(props: PageProps) {
               right={
                 <Select
                   label={uiText('Usage Bars')}
-                  value={usageDirection(p.appearance[usageBarsKey])}
+                  value={p.usageDir}
                   options={[
                     ['left', uiText('Show Left')],
                     ['used', uiText('Show Used')],
                   ]}
-                  change={(value) => pref({ appearance: { ...p.appearance, [usageBarsKey]: value } })}
+                  change={(value) => pref({ appearance: { ...get().prefs.appearance, [usageBarsKey]: value } })}
                 />
               }
             >
@@ -1040,10 +1071,11 @@ export function SettingsContent(props: PageProps) {
               label={uiText('Reset chat appearance')}
               action={() => {
                 forgetPicture('chat')
+                const current = get().prefs
                 pref({
                   chatStyle: {},
-                  wallpapers: clearBackgrounds(false, p.wallpapers),
-                  appearance: resetTheme(p.appearance, claw),
+                  wallpapers: clearBackgrounds(false, current.wallpapers),
+                  appearance: resetTheme(current.appearance, claw),
                 })
               }}
               right={<RotateCcw size={16} />}
@@ -1067,7 +1099,7 @@ export function SettingsContent(props: PageProps) {
                   theme: 'system',
                   accent: 'bot',
                   toolbar: {},
-                  appearance: resetTheme(p.appearance, claw, true),
+                  appearance: resetTheme(get().prefs.appearance, claw, true),
                 })
               }}
               right={<RotateCcw size={16} />}
@@ -1076,9 +1108,26 @@ export function SettingsContent(props: PageProps) {
             </Row>
           </Section>
         </>
-      )
-    case 'Chat & browser':
-      return (
+  )
+}
+
+function ChatBrowserTab() {
+  const p = useHQ(
+    useShallow((s) => ({
+      reactions: s.prefs.appearance['hqn.reactions'] === true,
+      fileChanges: s.prefs.fileChanges,
+      showTaskProgress: s.prefs.showTaskProgress,
+      showSteps: s.prefs.showSteps,
+      toolLayout: s.prefs.toolLayout,
+      openLinksIn: s.prefs.openLinksIn,
+      linkBrowser: s.prefs.linkBrowser,
+    })),
+  )
+  const claw = useHQ((s) => isOpenClaw(s.host))
+  const browsers = useResource(async () => window.hq.call('linkBrowsers', undefined), [])
+  // A browser that was removed counts as the default one, and is taken up again if it comes back.
+  const browser = browsers.value?.find((row) => row.id === p.linkBrowser)
+  return (
         <>
           <Section title={uiText('Conversation')}>
             {!claw && (
@@ -1087,10 +1136,14 @@ export function SettingsContent(props: PageProps) {
                 right={
                   <Toggle
                     label={uiText('Message reactions')}
-                    on={p.appearance['hqn.reactions'] === true}
+                    on={p.reactions}
                     change={(on) =>
                       pref({
-                        appearance: { ...p.appearance, 'hqn.reactions': on, 'hqn.reactions.touched': true },
+                        appearance: {
+                          ...get().prefs.appearance,
+                          'hqn.reactions': on,
+                          'hqn.reactions.touched': true,
+                        },
                       })
                     }
                   />
@@ -1234,9 +1287,19 @@ export function SettingsContent(props: PageProps) {
             />
           </Section>
         </>
-      )
-    case 'Typing & shortcuts':
-      return (
+  )
+}
+
+function TypingShortcutsTab({ bot, leave }: PageProps) {
+  const p = useHQ(
+    useShallow((s) => ({
+      suggestMessage: s.prefs.appearance[suggestMessageKey] === true,
+      commandSend: s.prefs.commandSend,
+      busyMode: sendMode(s.prefs),
+    })),
+  )
+  const claw = useHQ((s) => isOpenClaw(s.host))
+  return (
         <>
           <Section title={uiText('Typing and sending')}>
             <Switch title={uiText('Check spelling in messages')} field="spellcheck" />
@@ -1253,8 +1316,10 @@ export function SettingsContent(props: PageProps) {
                 right={
                   <Toggle
                     label={uiText('Suggest next message')}
-                    on={p.appearance[suggestMessageKey] === true}
-                    change={(on) => pref({ appearance: { ...p.appearance, [suggestMessageKey]: on } })}
+                    on={p.suggestMessage}
+                    change={(on) =>
+                      pref({ appearance: { ...get().prefs.appearance, [suggestMessageKey]: on } })
+                    }
                   />
                 }
               >
@@ -1270,29 +1335,44 @@ export function SettingsContent(props: PageProps) {
               right={
                 <Select
                   label={uiText('Send while replying')}
-                  value={availableMode(sendMode(p), claw)}
+                  value={availableMode(p.busyMode, claw)}
                   options={[
                     ...(claw ? [] : [['auto', uiText('Auto')] as [string, string]]),
                     ['steer', uiText('Steer')],
                     ['queue', uiText('Queue')],
                   ]}
-                  change={(mode) => pref({ appearance: { ...p.appearance, 'hqn.sendWhileBusy': mode } })}
+                  change={(mode) => pref({ appearance: { ...get().prefs.appearance, 'hqn.sendWhileBusy': mode } })}
                 />
               }
             >
               {uiText('Send while replying')}
             </Row>
           </Section>
-          <NewChatKeys bot={props.bot} showShortcuts={() => leave(() => modal('shortcuts'))} />
+          <NewChatKeys bot={bot} showShortcuts={() => leave(() => modal('shortcuts'))} />
         </>
-      )
+  )
+}
 
-    case 'Notifications': {
-      const notify = p.notifications
-      const alerting = notify && !blocked
-      const cue = completionSound(p)
-      const volume = cueVolume(p.completionVolume)
-      return (
+function NotificationsTab(props: PageProps) {
+  const p = useHQ(
+    useShallow((s) => ({
+      notifications: s.prefs.notifications,
+      cue: completionSound(s.prefs),
+      completionVolume: s.prefs.completionVolume,
+      outsideEnabled: s.prefs.sessionSources?.outside !== false,
+      disabledAlerts: s.prefs.disabledAlerts,
+    })),
+  )
+  const claw = useHQ((s) => isOpenClaw(s.host))
+  const scheduled = useHQ((s) => s.host?.quitReminders)
+  const push = useHQ((s) => s.host?.macPush)
+  const macAppearance = useHQ((s) => s.host?.platform === 'darwin')
+  const blocked = useNotificationAccess(macAppearance)
+  const notify = p.notifications
+  const alerting = notify && !blocked
+  const cue = p.cue
+  const volume = cueVolume(p.completionVolume)
+  return (
         <>
           {blocked && <NotificationsBlocked app={blocked.app} />}
           <Section title={uiText('In the active chat')}>
@@ -1304,7 +1384,7 @@ export function SettingsContent(props: PageProps) {
                   value={cue}
                   options={completionChoices}
                   change={(choice) => {
-                    pref(changeCue(p, choice))
+                    pref(changeCue(get().prefs, choice))
                     void playCompletionSound(choice, volume).catch(toast)
                   }}
                 />
@@ -1370,7 +1450,7 @@ export function SettingsContent(props: PageProps) {
                 'Show replies from other chats inside the active window. Preview settings still apply.',
               )}
             />
-            {!claw && p.sessionSources?.outside !== false && (
+            {!claw && p.outsideEnabled && (
               <Switch
                 field="outsideAlerts"
                 title={uiText('Outside Chats')}
@@ -1443,8 +1523,24 @@ export function SettingsContent(props: PageProps) {
               ))}
           </Section>
         </>
-      )
-    }
+  )
+}
+
+export function SettingsContent(props: PageProps) {
+  const { tab, leave } = props
+  const claw = useHQ((s) => isOpenClaw(s.host))
+  const macAppearance = useHQ((s) => s.host?.platform === 'darwin')
+  switch (tab) {
+    case 'General':
+      return <General {...props} />
+    case 'Appearance':
+      return <AppearanceTab {...props} />
+    case 'Chat & browser':
+      return <ChatBrowserTab />
+    case 'Typing & shortcuts':
+      return <TypingShortcutsTab {...props} />
+    case 'Notifications':
+      return <NotificationsTab {...props} />
     case 'Device Access':
       return <MacAccessSettings key={props.focus} focus={props.focus} protect={props.protect} />
     case 'Voice & microphone':

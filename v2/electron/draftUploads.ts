@@ -145,17 +145,20 @@ export class DraftUploads {
     const batch = this.orphans.filter(
       (row) => row.folder !== this.current?.folder && this.options.home(row.profile) === row.home,
     )
-    void Promise.all(
-      batch.map(async (row) => {
+    let next = 0
+    const worker = async () => {
+      while (next < batch.length) {
+        const row = batch[next++]
         try {
           await this.options.release(row.profile, row.folder)
         } catch (error) {
           // Already gone, or not ours to delete any more. Anything else is tried again later.
-          if (!(error instanceof GatewayHttpError && [400, 403, 404].includes(error.status ?? 0))) return
+          if (!(error instanceof GatewayHttpError && [400, 403, 404].includes(error.status ?? 0))) continue
         }
         this.orphans = this.orphans.filter((item) => item !== row)
-      }),
-    ).finally(() => {
+      }
+    }
+    void Promise.all(Array.from({ length: Math.min(4, batch.length) }, worker)).finally(() => {
       this.sweeping = false
       this.save()
       // A closed chat has nothing to remember its copies in, so it asks again for a while.

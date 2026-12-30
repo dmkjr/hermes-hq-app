@@ -32,10 +32,11 @@ import {
   jsonRpcErrorReason,
   type ServerRequest,
 } from '../vendor/hermes/json-rpc-channel'
-import { reachability, wakeRemote } from './gatewayReachability'
+import { forgetRemoteProfile, reachability, remoteProfileTarget, wakeRemote } from './gatewayReachability'
 import { bootstrap, clientFor, validProfile } from './connection'
 import type { DeviceLink } from './userDevice/service'
 import { ReadCache } from './readCache'
+import { revalidation } from './revalidation'
 import type { AuthenticatedFetch } from './remoteTransport'
 import { GatewayHttpError, responseJSON } from './gatewayHttp'
 import { skillInstallError } from './skillReview'
@@ -77,7 +78,7 @@ import { lastShownMessage, unreadTime, replyForPerson, withheldTurn } from '../s
 import { displayText, hiddenBody, hiddenMessage } from '../src/shared/displayContent'
 import { visibleLinkedChat } from './linkedHistory'
 import { botDeliveryCommand } from '../src/shared/backgroundText'
-import { phoneNoteFor } from '../src/shared/phoneNote'
+import { mentionsCalling, phoneNoteFor } from '../src/shared/phoneNote'
 import { phoneResultHeader } from '../src/shared/phone'
 import { visibleRow } from '../src/shared/timeline'
 import { checkpoint, DisplayHistory } from './displayHistory'
@@ -105,19 +106,29 @@ function previewStamp(row: W.CanonicalSessionListRow) {
   ])
 }
 const CACHED_RPC_TTL: Partial<Record<RpcName, { domain: string; ttl: number }>> = {
-  // Lists only join reads under way, so Refresh and Try again always show the gateway as it is.
-  'projects.list': { domain: 'projects', ttl: 0 },
-  'projects.tree': { domain: 'projects', ttl: 0 },
-  'projects.project_sessions': { domain: 'projects', ttl: 0 },
+  'projects.list': { domain: 'projects-meta', ttl: 30000 },
+  'projects.tree': { domain: 'project-sessions', ttl: 3000 },
+  'projects.project_sessions': { domain: 'project-sessions', ttl: 3000 },
   'profiles.describe': { domain: 'profiles', ttl: 10000 },
-  'profiles.get_asset': { domain: 'profiles', ttl: 30000 },
+  'profiles.get_asset': { domain: 'profiles', ttl: 300000 },
   // Join concurrent reads, but never reuse a receipt after another device may have read it.
   'inbox.list': { domain: 'sessions', ttl: 0 },
   'commands.catalog': { domain: 'misc', ttl: 15000 },
-  'model.options': { domain: 'misc', ttl: 0 },
+  'model.options': { domain: 'misc', ttl: 10000 },
   'usage.bars': { domain: 'misc', ttl: 0 },
   'provider.auth.status': { domain: 'misc', ttl: 15000 },
 }
+const MAX_SUBSCRIPTIONS = 256
+const MAX_WORKSPACES = 256
+const MAX_REQUESTS = 512
+const MAX_SENT_APPROVALS = 512
+const MAX_APPROVAL_FRAMES = 512
+const MAX_PROMPT_DEADLINES = 512
+const MAX_SESSION_HISTORY_VERSIONS = 512
+const MAX_VISIBLE_UNREAD_CACHE = 512
+const MAX_VISIBLE_UNREAD_PAGES = 3
+const MAX_PREPARED_DELETES = 64
+const PREPARED_DELETE_TTL_MS = 30_000
 const PROJECT_WRITES = new Set<RpcName>([
   'projects.create',
   'projects.update',
@@ -295,8 +306,11 @@ export class Hermes {
     list: (profile) => this.readSessions({ profile, scope: 'live' }, false),
   })
   private remoteSessionsMissing = false
-  // Set once the shared list is cut short. Every later read would download it only to discard it.
+  private remoteProfileSessionsMissing = false
+  // Set once the shared list is cut short. Individual profiles continue over per-profile HTTP,
+  // while any single profile that itself hits the 200-row cap falls back to its gateway picker.
   private remoteSessionsPartial = false
+  private remoteProfilePartial = new Set<string>()
   invalidateProfiles(profile?: string) {
     this.readCache.invalidateDomain('profiles', profile)
   }
@@ -446,24 +460,93 @@ export class Hermes {
   private editCache = new EditCache()
   readonly displayHistory = new DisplayHistory(HISTORY_PAGE_SIZE)
   private workspaces = new Map<string, string>()
+  private setWorkspace(key: string, cwd: string) {
+    this.workspaces.delete(key)
+    this.workspaces.set(key, cwd)
+    while (this.workspaces.size > MAX_WORKSPACES) this.workspaces.delete(this.workspaces.keys().next().value!)
+  }
   private compressions = new Set<string>()
   private compressionPlans = new Map<
     string,
     { focus: string; revision: number; generation: number; current: () => boolean }
   >()
   private subscriptions = new Map<string, string>()
+  private setSubscription(key: string, subId: string) {
+    this.subscriptions.delete(key)
+    this.subscriptions.set(key, subId)
+    while (this.subscriptions.size > MAX_SUBSCRIPTIONS)
+      this.subscriptions.delete(this.subscriptions.keys().next().value!)
+  }
   private historyChecks = new Map<
     string,
     { token: string; stamp: string; until: number; current: () => boolean }
   >()
-  private historyVersion = new Map<string, number>()
+  private profileHistoryEpoch = new Map<string, number>()
+  private sessionHistoryVersion = new Map<string, number>()
+  private historyStamp(profile: string, sid: string) {
+    return `${this.profileHistoryEpoch.get(profile) ?? 0}:${this.sessionHistoryVersion.get(keyFor(profile, sid)) ?? 0}`
+  }
+  private bumpSessionHistory(profile: string, sid: string) {
+    const key = keyFor(profile, sid)
+    const next = (this.sessionHistoryVersion.get(key) ?? 0) + 1
+    this.sessionHistoryVersion.delete(key)
+    this.sessionHistoryVersion.set(key, next)
+    while (this.sessionHistoryVersion.size > MAX_SESSION_HISTORY_VERSIONS)
+      this.sessionHistoryVersion.delete(this.sessionHistoryVersion.keys().next().value!)
+  }
+  private visibleUnreadCache = new Map<string, { quiet: boolean; profile: string }>()
+  private visibleUnreadFlights = new Map<string, Promise<boolean>>()
+  private visibleUnreadEpoch = new Map<string, number>()
+  private globalVisibleUnreadEpoch = 0
+  private invalidateVisibleUnread(profile?: string) {
+    if (profile === undefined) {
+      this.globalVisibleUnreadEpoch++
+      this.visibleUnreadCache.clear()
+      this.visibleUnreadFlights.clear()
+      this.visibleUnreadEpoch.clear()
+      return
+    }
+    this.visibleUnreadEpoch.set(profile, (this.visibleUnreadEpoch.get(profile) ?? 0) + 1)
+    for (const [key, entry] of this.visibleUnreadCache) {
+      if (entry.profile === profile) this.visibleUnreadCache.delete(key)
+    }
+    const prefix = JSON.stringify([profile]).slice(0, -1) + ','
+    for (const key of this.visibleUnreadFlights.keys()) {
+      if (key.startsWith(prefix)) this.visibleUnreadFlights.delete(key)
+    }
+  }
+  private preparedDeletes = new Map<
+    string,
+    { connection: number | undefined; revision: number; generation: number; archived: boolean; until: number }
+  >()
+  private invalidatePreparedDeletes(profile?: string) {
+    if (profile === undefined) {
+      this.preparedDeletes.clear()
+      return
+    }
+    for (const key of this.preparedDeletes.keys()) {
+      if (key.startsWith(profile + '::')) this.preparedDeletes.delete(key)
+    }
+  }
   private invalidateHistory(profile: string) {
-    this.historyVersion.set(profile, (this.historyVersion.get(profile) ?? 0) + 1)
+    this.profileHistoryEpoch.set(profile, (this.profileHistoryEpoch.get(profile) ?? 0) + 1)
+    for (const key of this.sessionHistoryVersion.keys())
+      if (key.startsWith(profile + '::')) this.sessionHistoryVersion.delete(key)
     this.previewCache.delete(profile)
     for (const key of this.historyChecks.keys())
       if (key.startsWith(profile + '::')) this.historyChecks.delete(key)
+    this.invalidateVisibleUnread(profile)
   }
   private requests = new Map<string, { frame: ServerRequest; question: Question }>()
+  private setRequest(key: string, entry: { frame: ServerRequest; question: Question }) {
+    const now = Date.now()
+    for (const [k, existing] of this.requests) {
+      if (existing.question.expiresAt && existing.question.expiresAt <= now) this.requests.delete(k)
+    }
+    this.requests.delete(key)
+    this.requests.set(key, entry)
+    while (this.requests.size > MAX_REQUESTS) this.requests.delete(this.requests.keys().next().value!)
+  }
   private cards = new ConnectionCards()
   // A transport frame can be replaced or replayed. Reserve the underlying
   // request before writing and keep it reserved if the receipt is lost.
@@ -474,8 +557,12 @@ export class Hermes {
     let frame = this.approvalFrames.get(key)
     if (!frame) {
       frame = crypto.randomUUID()
-      this.approvalFrames.set(key, frame)
+    } else {
+      this.approvalFrames.delete(key)
     }
+    this.approvalFrames.set(key, frame)
+    while (this.approvalFrames.size > MAX_APPROVAL_FRAMES)
+      this.approvalFrames.delete(this.approvalFrames.keys().next().value!)
     return this.connectionId(profile) + ':' + frame
   }
   private approvalKey(profile: string, sid: string, q: Question) {
@@ -486,14 +573,21 @@ export class Hermes {
     if (this.sentApprovals.has(key))
       throw Error('A response was already sent. Check the chat for confirmation.')
     this.sentApprovals.add(key)
+    while (this.sentApprovals.size > MAX_SENT_APPROVALS)
+      this.sentApprovals.delete(this.sentApprovals.values().next().value!)
     return key
   }
   private promptDeadlines = new Map<string, number>()
   private deadline(profile: string, sid: string, id: string, p: Record<string, unknown>) {
+    const now = Date.now()
+    for (const [k, expires] of this.promptDeadlines) if (expires <= now) this.promptDeadlines.delete(k)
     const key = ref(profile, sid, id)
     const at = Math.min(this.promptDeadlines.get(key) ?? Infinity, promptDeadline(p) ?? Infinity)
     if (!Number.isFinite(at)) return
+    this.promptDeadlines.delete(key)
     this.promptDeadlines.set(key, at)
+    while (this.promptDeadlines.size > MAX_PROMPT_DEADLINES)
+      this.promptDeadlines.delete(this.promptDeadlines.keys().next().value!)
     return at
   }
   private pendingQuestion(profile: string, sid: string, p: W.CanonicalPendingPrompt) {
@@ -505,16 +599,14 @@ export class Hermes {
     return { ...q, expiresAt: this.deadline(profile, sid, p.prompt_id, record(p)) }
   }
   private creating = new Map<string, Promise<string>>()
-  private visibleUnreadCache = new Map<string, { stamp: string; quiet: boolean }>()
   private mixedPreviewCache = new Map<string, { stamp: string; preview: string | null | undefined }>()
-  private preparedDeletes = new Map<string, number>()
   private sessionsChangedCooldown = new Map<string, { until: number; timer?: ReturnType<typeof setTimeout> }>()
   private previewCache = new Map<
     string,
     {
       stamp: string
       preview: Partial<Bot>
-      opening?: { rows: Message[]; version?: number; until: number }
+      opening?: { rows: Message[]; version?: string; until: number }
     }
   >()
   private finishedProcesses = new Map<string, string>()
@@ -546,7 +638,7 @@ export class Hermes {
       choices: ['deny', 'allow'],
       expiresAt: Date.now() + lifetime,
     }
-    this.requests.set(key, { frame, question })
+    this.setRequest(key, { frame, question })
     this.emit({ kind: 'request', profile, sid, request: question })
     setTimeout(() => {
       if (this.requests.get(key)?.frame !== frame) return
@@ -597,11 +689,19 @@ export class Hermes {
       this.previewVersion.delete(renamedTo)
     }
     this.invalidateHistory(profile)
+    this.profileHistoryEpoch.delete(profile)
+    this.visibleUnreadEpoch.delete(profile)
+    this.invalidatePreparedDeletes(profile)
+    this.replies.reset(profile)
+    this.waiting.invalidate()
+    if (this.remote) forgetRemoteProfile(this.remote, profile)
     this.commandHistory.disconnect(profile)
     this.creating.delete(profile)
     this.commands.clear(profile)
     this.displayHistory.forget(profile)
     for (const key of this.workspaces.keys()) if (key.startsWith(profile + '::')) this.workspaces.delete(key)
+    for (const key of this.compressionPlans.keys())
+      if (key.startsWith(profile + '::')) this.compressionPlans.delete(key)
     for (const [key, owner] of this.finishedProcesses)
       if (owner === profile) this.finishedProcesses.delete(key)
     this.files.forget(profile)
@@ -616,14 +716,16 @@ export class Hermes {
       if (key.startsWith(profile + '::')) this.subscriptions.delete(key)
     for (const key of this.requests.keys()) if (JSON.parse(key)[0] === profile) this.requests.delete(key)
     this.cards.forget(profile)
+    for (const key of this.sentApprovals) if (JSON.parse(key)[0] === profile) this.sentApprovals.delete(key)
+    for (const key of this.approvalFrames.keys())
+      if (JSON.parse(key)[0] === profile) this.approvalFrames.delete(key)
     for (const key of this.promptDeadlines.keys())
       if (JSON.parse(key)[0] === profile) this.promptDeadlines.delete(key)
     this.previewCache.delete(profile)
+    this.remoteProfilePartial.delete(profile)
     const cool = this.sessionsChangedCooldown.get(profile)
     if (cool?.timer) clearTimeout(cool.timer)
     this.sessionsChangedCooldown.delete(profile)
-    for (const key of this.visibleUnreadCache.keys())
-      if (key.startsWith(profile + '\0')) this.visibleUnreadCache.delete(key)
     for (const key of this.mixedPreviewCache.keys())
       if (key.startsWith(profile + '\0')) this.mixedPreviewCache.delete(key)
     this.projectRoots.delete(profile)
@@ -638,7 +740,10 @@ export class Hermes {
     this.projectRoots.clear()
     this.previewVersion.clear()
     this.remoteSessionsMissing = false
+    this.remoteProfileSessionsMissing = false
     this.remoteSessionsPartial = false
+    this.remoteProfilePartial.clear()
+    if (this.remote) forgetRemoteProfile(this.remote)
     this.commands.clear()
     this.commandHistory.disconnect()
     this.finishedProcesses.clear()
@@ -653,7 +758,12 @@ export class Hermes {
     this.clients.clear()
     this.subscriptions.clear()
     this.historyChecks.clear()
-    this.historyVersion.clear()
+    this.profileHistoryEpoch.clear()
+    this.sessionHistoryVersion.clear()
+    this.invalidateVisibleUnread()
+    this.invalidatePreparedDeletes()
+    this.replies.reset()
+    this.threadSeeds.forget()
     this.renamed = undefined
     this.displayHistory.forget()
     this.workspaces.clear()
@@ -667,9 +777,7 @@ export class Hermes {
     this.promptDeadlines.clear()
     this.creating.clear()
     this.previewCache.clear()
-    this.visibleUnreadCache.clear()
     this.mixedPreviewCache.clear()
-    this.preparedDeletes.clear()
     for (const cool of this.sessionsChangedCooldown.values()) if (cool.timer) clearTimeout(cool.timer)
     this.sessionsChangedCooldown.clear()
   }
@@ -743,11 +851,13 @@ export class Hermes {
   private offline(profile: string, c: GatewayClient, reconnecting = false) {
     if (this.clients.get(profile) !== c) return
     this.replies.reset(profile)
+    this.waiting.invalidate()
     this.connections.set(c, ++this.nextConnection)
     this.readCache.invalidateProfile(profile)
     this.readCache.invalidateDomain('sessions', '*')
     this.previewVersion.set(profile, (this.previewVersion.get(profile) ?? 0) + 1)
     this.invalidateHistory(profile)
+    this.invalidatePreparedDeletes(profile)
     this.creating.delete(profile)
     this.commandHistory.disconnect(profile)
     this.commands.clear(profile)
@@ -755,7 +865,14 @@ export class Hermes {
     reachability(c).socket(false)
     this.conversation.detach(profile)
     for (const k of this.subscriptions.keys()) if (k.startsWith(profile + '::')) this.subscriptions.delete(k)
+    for (const k of this.compressionPlans.keys())
+      if (k.startsWith(profile + '::')) this.compressionPlans.delete(k)
     for (const k of this.requests.keys()) if (JSON.parse(k)[0] === profile) this.requests.delete(k)
+    for (const k of this.sentApprovals) if (JSON.parse(k)[0] === profile) this.sentApprovals.delete(k)
+    for (const k of this.approvalFrames.keys())
+      if (JSON.parse(k)[0] === profile) this.approvalFrames.delete(k)
+    for (const k of this.promptDeadlines.keys())
+      if (JSON.parse(k)[0] === profile) this.promptDeadlines.delete(k)
     this.cards.forget(profile)
     this.browser?.revoke(profile)
     // A transport exit follows gateway.reconnecting synchronously. Preserve
@@ -797,11 +914,13 @@ export class Hermes {
     }
   }
   private noteSessionsChanged(profile: string) {
-    // Drop what is now old at once, so opening a chat never shows it. Only the
-    // refresh that makes every list read again waits for a burst to settle.
+    // Drop what is now old at once, so opening a chat never shows it. Keep
+    // projects-meta (projects.list) and deep older unread pages intact; only
+    // coalesce the outgoing refresh event while a burst settles.
     this.readCache.invalidateDomain('sessions', profile)
     this.readCache.invalidateDomain('sessions', '*')
-    this.readCache.invalidateDomain('projects', profile)
+    this.readCache.invalidateDomain('project-sessions', profile)
+    this.waiting.invalidate()
     this.previewVersion.set(profile, (this.previewVersion.get(profile) ?? 0) + 1)
     this.invalidateHistory(profile)
     const apply = () => this.emit({ kind: 'refresh', profile, rooms: false })
@@ -834,12 +953,13 @@ export class Hermes {
       if (!initialReady) {
         this.readCache.invalidateProfile(profile)
         this.readCache.invalidateDomain('sessions', '*')
+        this.waiting.invalidate()
         this.previewVersion.set(profile, (this.previewVersion.get(profile) ?? 0) + 1)
       }
       this.invalidateHistory(profile)
     } else if (sid && chatEvents.has(type)) {
       this.historyChecks.delete(keyFor(profile, sid))
-      this.historyVersion.set(profile, (this.historyVersion.get(profile) ?? 0) + 1)
+      this.bumpSessionHistory(profile, sid)
     }
     if (type === 'gateway.ready') this.outputs.ready(profile, record(e.payload).performance)
     if (type === 'gateway.ready' || type === 'gateway.reconnecting' || type === 'gateway.start_timeout') {
@@ -847,6 +967,7 @@ export class Hermes {
         const client = this.clients.get(profile)
         if (client) this.connections.set(client, ++this.nextConnection)
         this.creating.delete(profile)
+        this.invalidatePreparedDeletes(profile)
         this.commandHistory.disconnect(profile)
         this.commands.clear(profile)
         this.displayHistory.forget(profile)
@@ -854,6 +975,8 @@ export class Hermes {
         // A server request belongs to the socket that delivered it. The next
         // connection will issue fresh frames for any still-open requests.
         for (const key of this.requests.keys()) if (JSON.parse(key)[0] === profile) this.requests.delete(key)
+        for (const key of this.promptDeadlines.keys())
+          if (JSON.parse(key)[0] === profile) this.promptDeadlines.delete(key)
       }
       if (type === 'gateway.start_timeout' && wasReconnecting) return
       this.emit({
@@ -917,17 +1040,23 @@ export class Hermes {
     if (catalogEvent === 'provider.auth.changed') {
       const auth = providerAuth(p)
       const owner = string(p.profile)
-      if (auth)
-        this.emit({ kind: 'providerAuth', profile: owner && validProfile(owner) ? owner : profile, auth })
+      const target = owner && validProfile(owner) ? owner : profile
+      this.readCache.invalidateDomain('misc', target)
+      if (auth) this.emit({ kind: 'providerAuth', profile: target, auth })
       return
     }
     if (catalogEvent === 'projects.changed') {
       const affected = record(e.payload).profiles
       if (Array.isArray(affected) && affected.length) {
         for (const item of affected)
-          if (typeof item === 'string' && validProfile(item))
-            this.readCache.invalidateDomain('projects', item)
-      } else this.readCache.invalidateDomain('projects')
+          if (typeof item === 'string' && validProfile(item)) {
+            this.readCache.invalidateDomain('projects-meta', item)
+            this.readCache.invalidateDomain('project-sessions', item)
+          }
+      } else {
+        this.readCache.invalidateDomain('projects-meta')
+        this.readCache.invalidateDomain('project-sessions')
+      }
       this.emit({ kind: 'refresh', profile, projects: true })
       return
     }
@@ -955,6 +1084,7 @@ export class Hermes {
       return this.emit({ kind: 'refresh', profile, tasks: true })
     if (type === 'cron.changed') {
       this.readCache.invalidateDomain('misc', profile)
+      this.readCache.invalidateDomain('jobs', profile)
       return this.emit({ kind: 'refresh', profile, jobs: true })
     }
     if (type === 'groups.changed') {
@@ -1008,11 +1138,14 @@ export class Hermes {
       }
     }
     if (type === 'approval.request' || type === 'clarify.request') {
+      this.waiting.invalidate()
       const at = this.deadline(profile, sid, string(p.prompt_id || p.request_id), p)
       if (at) p.deadline_at = at
     }
-    if (type === 'approval.settled' || type === 'clarify.settled' || type === 'request.cancel')
+    if (type === 'approval.settled' || type === 'clarify.settled' || type === 'request.cancel') {
+      this.waiting.invalidate()
       this.promptDeadlines.delete(ref(profile, sid, string(p.prompt_id ?? p.request_id ?? p.id)))
+    }
     if (type === 'request.cancel') {
       const key = ref(profile, sid, string(p.id))
       this.expiredRules.remember(profile, sid, this.requests.get(key)?.question, p.reason)
@@ -1023,6 +1156,8 @@ export class Hermes {
       this.previewVersion.set(profile, (this.previewVersion.get(profile) ?? 0) + 1)
       this.readCache.invalidateDomain('sessions', profile)
       this.readCache.invalidateDomain('sessions', '*')
+      this.waiting.invalidate()
+      this.invalidateVisibleUnread(profile)
     }
     let resolved: Record<string, string> | undefined
     if (
@@ -1180,7 +1315,8 @@ export class Hermes {
     // Every resume delivers what is still open again. In a list it stays the same request
     // until it is settled, its words change or the connection does.
     if (this.onlooker && again && promptReview(again) === promptReview(question)) question.frame = again.frame
-    this.requests.set(ref(profile, sid, id), { frame, question })
+    this.setRequest(ref(profile, sid, id), { frame, question })
+    this.waiting.invalidate()
     this.emit({ kind: 'request', profile, sid, request: question })
   }
   async connectionCard(q: Ops['connectionCard'][0]) {
@@ -1337,6 +1473,7 @@ export class Hermes {
         if (!remaining.length) {
           this.requests.delete(key)
           this.promptDeadlines.delete(key)
+          this.waiting.invalidate()
         }
         return { question: q, remaining }
       }
@@ -1354,6 +1491,7 @@ export class Hermes {
           throw Error('Choose an available decision.')
         this.device.answer(target.frame, a.value === 'allow')
         this.requests.delete(key)
+        this.waiting.invalidate()
         return { question: q }
       }
       // A closing frame without answers cancels only the remaining questions.
@@ -1393,6 +1531,7 @@ export class Hermes {
       }
       this.requests.delete(key)
       this.promptDeadlines.delete(key)
+      this.waiting.invalidate()
       return { question: q }
     }
     // The canonical wire accepts four fields, and the kept jobs only for a card that lists some. Verify the full displayed
@@ -1436,6 +1575,7 @@ export class Hermes {
       throw new Error('This request was already resolved or expired.')
     if (a.type === 'approval') this.approvalFrames.delete(ref(a.profile, a.sid, a.id))
     this.promptDeadlines.delete(ref(a.profile, a.sid, a.id))
+    this.waiting.invalidate()
     return { question }
   }
   // The folder each listed project had, for a rename after another device removed it. Never taken from the window.
@@ -1582,14 +1722,16 @@ export class Hermes {
           (change, target) => this.client(profile).request(change, target, 30000),
         )
       } finally {
-        this.readCache.invalidateDomain('projects')
+        this.readCache.invalidateDomain('projects-meta')
+        this.readCache.invalidateDomain('project-sessions')
       }
     }
     if (method === 'projects.delete') {
       try {
         return await deleteProject(params.id, (target) => this.client(profile).request(method, target, 30000))
       } finally {
-        this.readCache.invalidateDomain('projects')
+        this.readCache.invalidateDomain('projects-meta')
+        this.readCache.invalidateDomain('project-sessions')
       }
     }
     if (method === 'projects.add_folder') this.files.chosenDirectory(params.path)
@@ -1681,15 +1823,19 @@ export class Hermes {
           }
         }
         if (taskRunner({ name, prompt })) throw new Error('This routine is managed by Hermes HQ.')
-        return this.client(profile).request(method, {
-          action: 'add',
-          schedule,
-          prompt,
-          ...(name !== undefined ? { name } : {}),
-          ...(deliver !== undefined ? { deliver } : {}),
-          ...(repeat !== undefined ? { repeat } : {}),
-          ...(continuity !== undefined ? { continuity } : {}),
-        })
+        try {
+          return await this.client(profile).request(method, {
+            action: 'add',
+            schedule,
+            prompt,
+            ...(name !== undefined ? { name } : {}),
+            ...(deliver !== undefined ? { deliver } : {}),
+            ...(repeat !== undefined ? { repeat } : {}),
+            ...(continuity !== undefined ? { continuity } : {}),
+          })
+        } finally {
+          this.readCache.invalidateDomain('jobs', profile)
+        }
       }
       for (const key of Object.keys(params)) {
         if (key !== 'action' && key !== 'name') throw new Error('Select a valid job for this Bot.')
@@ -1714,42 +1860,62 @@ export class Hermes {
       ) {
         throw new Error('This routine is managed by Hermes HQ.')
       }
-      return this.client(profile).request(method, { action, name })
+      try {
+        return await this.client(profile).request(method, { action, name })
+      } finally {
+        this.readCache.invalidateDomain('jobs', profile)
+      }
     }
     if (method === 'profiles.get_asset' && params.asset !== 'avatar')
       throw new Error('Only profile images are supported.')
     if (method === 'profiles.describe' || method === 'profiles.get_asset') {
       if (params.name !== profile) throw new Error('Profile mismatch.')
-      if (method === 'profiles.describe') {
-        // Returning from Tools or Apps needs a new snapshot, including any change made elsewhere.
-        if (params.refresh === true) this.invalidateProfiles(profile)
-        params = { name: profile }
-      }
+      const refresh = params.refresh === true
+      // Returning from Tools or Apps needs a new snapshot, including any change made elsewhere.
+      if (refresh) this.invalidateProfiles(profile)
+      params = method === 'profiles.describe' ? { name: profile } : { name: profile, asset: 'avatar' }
       const policy = CACHED_RPC_TTL[method]!
-      return this.readCache.get(policy.domain, profile, JSON.stringify([method, params]), policy.ttl, () =>
+      const ttl = method === 'profiles.get_asset' && refresh ? 0 : policy.ttl
+      return this.readCache.get(policy.domain, profile, JSON.stringify([method, params]), ttl, () =>
         this.client('default').request(method, params),
       )
     }
     const cachePolicy = CACHED_RPC_TTL[method]
     if (cachePolicy) {
+      const refresh = params.refresh === true
+      let requestParams = params
+      if ('refresh' in params && method !== 'model.options') {
+        const { refresh: _refresh, ...rest } = params
+        requestParams = rest
+      }
+      const ttl = refresh || (method === 'model.options' && params.picker_usage === true) ? 0 : cachePolicy.ttl
+      if (refresh) this.readCache.invalidateDomain(cachePolicy.domain, profile)
       return this.readCache.get(
         cachePolicy.domain,
         profile,
-        JSON.stringify([method, params]),
-        cachePolicy.ttl,
+        JSON.stringify([method, requestParams]),
+        ttl,
         () => {
-          if (method === 'model.options') return this.modelOptions(profile, params)
-          if (method === 'projects.tree') return this.projectTree(profile, params)
-          const answer = this.client(profile).request(method, params)
+          if (method === 'model.options') return this.modelOptions(profile, requestParams)
+          if (method === 'projects.tree') return this.projectTree(profile, requestParams)
+          const answer = this.client(profile).request(method, requestParams)
           return method === 'projects.list' ? answer.then((list) => this.noteProjects(profile, list)) : answer
         },
       )
+    }
+    if (method === 'provider.auth.refresh') {
+      try {
+        return await this.client(profile).request(method, params)
+      } finally {
+        this.readCache.invalidateDomain('misc', profile)
+      }
     }
     if (PROJECT_WRITES.has(method)) {
       try {
         return await this.client(profile).request(method, params)
       } finally {
-        this.readCache.invalidateDomain('projects')
+        this.readCache.invalidateDomain('projects-meta')
+        this.readCache.invalidateDomain('project-sessions')
       }
     }
     if (method === 'inbox.read') {
@@ -1783,6 +1949,25 @@ export class Hermes {
     return storedId(await this.registry(profile, linked))
   }
   async mainChatFolder(profile: string) {
+    const canonical = this.profiles.rows.get(profile)?.canonical_session
+    const metaCwd = string(record(canonical).cwd)
+    if (metaCwd) return metaCwd
+    const canonicalId = canonical?.resolved_id || canonical?.id
+    if (canonicalId) {
+      const openCwd = this.workspaces.get(keyFor(profile, canonicalId))
+      if (openCwd) return openCwd
+    }
+    if (!this.peekClient(profile) && this.remote) {
+      const listed = await this.remoteSessions(profile, 'stored')
+      if (listed) {
+        const match = listed.sessions.find(
+          (row) => primaryChat(row) && primaryChat(row, canonical?.id, canonical?.resolved_id),
+        )
+        const remoteCwd = string(match?.cwd)
+        if (remoteCwd) return remoteCwd
+        if (match) return undefined
+      }
+    }
     return string((await this.registry(profile, false, false))?.cwd) || undefined
   }
   private async registry(
@@ -1791,7 +1976,7 @@ export class Hermes {
     fresh = true,
   ): Promise<W.CanonicalSessionListRow | undefined> {
     if (!fresh && !linked) {
-      return this.readCache.get('sessions', profile, 'registry', 0, () => this.registry(profile, false, true))
+      return this.readCache.get('sessions', profile, 'registry', 5000, () => this.registry(profile, false, true))
     }
     const client = this.client(profile)
     const current = this.currentConnection(profile, client)
@@ -1822,7 +2007,7 @@ export class Hermes {
     const remote = this.remote
     const gate = reachability(this.peekClient('default') ?? remote)
     try {
-      return await this.readCache.get('sessions', '*', 'profiles-all', 0, async () => {
+      return await this.readCache.get('sessions', '*', 'profiles-all', 3000, async () => {
         const note = gate.admit()
         if (note === 'offline' || note === 'stall') throw new GatewayHttpError(0)
         const signal = AbortSignal.timeout(15000)
@@ -1874,22 +2059,111 @@ export class Hermes {
       return
     }
   }
-  private async remoteSessions(
+  private async remoteProfileSessions(
     profile: string,
     scope: 'stored' | 'live',
   ): Promise<W.CanonicalListResult | undefined> {
-    const data = await this.remoteAllSessions()
+    if (!this.remote || this.remoteProfileSessionsMissing || this.remoteProfilePartial.has(profile)) return
+    const remote = this.remote
+    const gate = reachability(this.peekClient(profile) ?? remoteProfileTarget(remote, profile))
+    let data: Record<string, unknown>
+    try {
+      data = await this.readCache.get('sessions', profile, 'remote-profile-sessions', 3000, async () => {
+        const note = gate.admit()
+        if (note === 'offline' || note === 'stall') throw new GatewayHttpError(0)
+        const signal = AbortSignal.timeout(15000)
+        let noted = false
+        try {
+          const route =
+            '/api/sessions?limit=200&offset=0&min_messages=0&archived=exclude&order=recent&profile=' +
+            encodeURIComponent(profile)
+          const headers: Record<string, string> = { accept: 'application/json' }
+          const saved = revalidation(remote, route)
+          const kept = saved?.kept(route)
+          if (kept) headers['if-none-match'] = kept.tag
+          const res = await remote(route, {
+            method: 'GET',
+            headers,
+            credentials: 'omit',
+            redirect: 'error',
+            signal,
+          })
+          if (saved && [401, 403].includes(res.status)) saved.clear()
+          if (kept && res.status === 304) {
+            await res.body?.cancel().catch(() => {})
+            noted = true
+            note?.(200)
+            return JSON.parse(kept.text) as Record<string, unknown>
+          }
+          if (res.status === 404 || res.status === 405) {
+            await res.body?.cancel().catch(() => {})
+            this.remoteProfileSessionsMissing = true
+            noted = true
+            note?.(res.status)
+            throw new GatewayHttpError(res.status)
+          }
+          try {
+            const parsed = await responseJSON(res)
+            saved?.save(route, res.headers.get('etag'), parsed)
+            noted = true
+            note?.(res.status)
+            return parsed
+          } catch (err) {
+            if (err instanceof GatewayHttpError && err.status) {
+              noted = true
+              note?.(err.status)
+            }
+            throw err
+          }
+        } catch (err) {
+          if (!noted) {
+            if (err instanceof GatewayHttpError && err.status) note?.(err.status)
+            else
+              note?.(
+                signal.aborted || (err instanceof Error && err.name === 'TimeoutError')
+                  ? 'timeout'
+                  : 'unreachable',
+              )
+          }
+          throw err
+        }
+      })
+    } catch {
+      return
+    }
     if (!data || !Array.isArray(data.sessions)) return
     if (record(data.storage)[profile] === 'corrupt') return
     if (Array.isArray(data.errors) && data.errors.some((e) => string(record(e).profile) === profile)) return
+    const topProfile = string(data.profile)
+    const topProfileName = string(data.profile_name)
+    if ((topProfile && topProfile !== profile) || (topProfileName && topProfileName !== profile)) return
     const rawRows = data.sessions
     const hasTotal = Number.isSafeInteger(data.total)
     if (data.has_more === true || (hasTotal ? Number(data.total) > rawRows.length : rawRows.length >= 200)) {
-      this.remoteSessionsPartial = true
+      this.remoteProfilePartial.add(profile)
       return
     }
-    // Refuse unscoped responses when rows exist so we never bleed across profiles.
+    const requireOwner = profile !== 'default' && topProfile !== profile && topProfileName !== profile
     if (
+      requireOwner &&
+      rawRows.length > 0 &&
+      !rawRows.some((raw) => {
+        const r = record(raw)
+        return (string(r.profile) || string(r.profile_name)) === profile
+      })
+    )
+      return
+    return this.mapRemoteSessions(rawRows, profile, scope, requireOwner)
+  }
+  private mapRemoteSessions(
+    rawRows: unknown[],
+    profile: string,
+    scope: 'stored' | 'live',
+    requireOwner: boolean,
+  ): W.CanonicalListResult | undefined {
+    // Refuse unscoped responses when rows exist in cross-profile batches so we never bleed across profiles.
+    if (
+      requireOwner &&
       rawRows.length &&
       rawRows.every((raw) => {
         const r = record(raw)
@@ -1903,8 +2177,7 @@ export class Hermes {
       const r = record(raw)
       const owner = string(r.profile) || string(r.profile_name)
       if (
-        !owner ||
-        owner !== profile ||
+        (requireOwner && (!owner || owner !== profile)) ||
         (r.profile && r.profile !== profile) ||
         (r.profile_name && r.profile_name !== profile)
       )
@@ -1943,81 +2216,130 @@ export class Hermes {
     // A complete HTTP batch can include pins beyond the RPC picker's first 50 rows.
     return { scope, sessions, next_cursor: null }
   }
+  private async remoteSessions(
+    profile: string,
+    scope: 'stored' | 'live',
+  ): Promise<W.CanonicalListResult | undefined> {
+    if (!this.remoteSessionsMissing && !this.remoteSessionsPartial) {
+      const data = await this.remoteAllSessions()
+      if (data && Array.isArray(data.sessions)) {
+        if (record(data.storage)[profile] === 'corrupt') return
+        if (Array.isArray(data.errors) && data.errors.some((e) => string(record(e).profile) === profile)) return
+        const rawRows = data.sessions
+        const hasTotal = Number.isSafeInteger(data.total)
+        if (data.has_more === true || (hasTotal ? Number(data.total) > rawRows.length : rawRows.length >= 200)) {
+          this.remoteSessionsPartial = true
+          // If one profile alone already filled the 200-row batch, its per-profile HTTP
+          // list is also cut short, so skip downloading it again only to discard it.
+          const counts = new Map<string, number>()
+          for (const raw of rawRows) {
+            const r = record(raw)
+            const owner = string(r.profile) || string(r.profile_name)
+            if (owner) counts.set(owner, (counts.get(owner) ?? 0) + 1)
+          }
+          for (const [owner, n] of counts) if (n >= 200) this.remoteProfilePartial.add(owner)
+        } else {
+          return this.mapRemoteSessions(rawRows, profile, scope, true)
+        }
+      }
+    }
+    if (this.remoteSessionsPartial || this.remoteSessionsMissing) {
+      return this.remoteProfileSessions(profile, scope)
+    }
+    return
+  }
   // Read only for a verifiable unread boundary. A zero mark is intentional,
   // and a missing one gives us no way to separate a new reply from old text.
   async visibleSessions(profile: string, list: W.CanonicalListResult, unreadOnly = true) {
-    const queue = list.sessions.filter((row) => record(row).unread && millis(record(row).last_read_at) > 0)
+    const candidates = list.sessions.filter((row) => record(row).unread && millis(record(row).last_read_at) > 0)
     const quiet = new Set<string>()
-    const pending: { row: W.CanonicalSessionListRow; sid: string; since: number; cacheKey: string; stamp: string }[] = []
-    for (const row of queue) {
-      const since = millis(record(row).last_read_at)
+    const queue: { sid: string; since: number; stampKey: string }[] = []
+    for (const row of candidates) {
       const sid = storedId(row)
       if (!sid) continue
-      const cacheKey = profile + '\0' + sid
-      const stamp = JSON.stringify([row.message_count ?? null, millis(row.last_active_at), since, !!row.running])
-      const cached = this.visibleUnreadCache.get(cacheKey)
-      if (cached && cached.stamp === stamp) {
-        // Refresh LRU order.
-        this.visibleUnreadCache.delete(cacheKey)
-        this.visibleUnreadCache.set(cacheKey, cached)
+      const since = millis(record(row).last_read_at)
+      const stampKey = JSON.stringify([
+        profile,
+        sid,
+        since,
+        row.message_count ?? null,
+        millis(row.last_active_at),
+        !!row.running,
+        hash(string(row.preview)),
+      ])
+      const cached = this.visibleUnreadCache.get(stampKey)
+      if (cached) {
+        this.visibleUnreadCache.delete(stampKey)
+        this.visibleUnreadCache.set(stampKey, cached)
         if (cached.quiet) quiet.add(sid)
         continue
       }
-      pending.push({ row, sid, since, cacheKey, stamp })
+      // Every dot is verified once and cached until its chat changes (singleflighted & page-bounded).
+      queue.push({ sid, since, stampKey })
     }
-    // Every dot is checked before the list is shown. An answer is kept until its chat changes.
-    const maxPages = 10
-    const work = pending
-    const remember = (cacheKey: string, stamp: string, isQuiet: boolean) => {
-      this.visibleUnreadCache.delete(cacheKey)
-      this.visibleUnreadCache.set(cacheKey, { stamp, quiet: isQuiet })
-      while (this.visibleUnreadCache.size > 500) {
-        const oldest = this.visibleUnreadCache.keys().next().value
-        if (oldest === undefined) break
-        this.visibleUnreadCache.delete(oldest)
-      }
-    }
-    await Promise.all(
-      Array.from({ length: Math.min(3, work.length) }, async () => {
-        while (work.length) {
-          const { sid, since, cacheKey, stamp } = work.shift()!
-          try {
-            let cursor: string | undefined
-            const history: W.StoredTranscriptRow[] = []
-            const seen = new Set<string>()
-            let verified = false
-            let isQuiet = false
-            for (;;) {
-              const { source: page } = await this.storedPage(profile, sid, 200, cursor)
-              if (page.reset || !page.rows.length) break
-              history.unshift(...page.rows)
-              cursor = page.next_cursor ?? undefined
-              // Include the start of the turn, even when its trigger is older than the read mark.
-              if (
-                !cursor ||
-                page.rows.some(
-                  (r) => r.role === 'user' && millis(r.timestamp) > 0 && millis(r.timestamp) <= since,
-                )
-              ) {
-                const at = unreadTime(toMessages(history), false)
-                verified = true
-                if (at !== undefined && at <= since) {
-                  isQuiet = true
-                  quiet.add(sid)
-                }
-                break
-              }
-              // Preserve the dot if pagination stalls or history is very deep.
-              if (seen.has(cursor) || seen.size >= maxPages) {
-                verified = true
-                break
-              }
-              seen.add(cursor)
+
+    const verify = ({ sid, since, stampKey }: { sid: string; since: number; stampKey: string }) => {
+      const active = this.visibleUnreadFlights.get(stampKey)
+      if (active) return active
+      const gEpoch = this.globalVisibleUnreadEpoch
+      const pEpoch = this.visibleUnreadEpoch.get(profile) ?? 0
+      const task = (async () => {
+        try {
+          let cursor: string | undefined
+          const history: W.StoredTranscriptRow[] = []
+          const seen = new Set<string>()
+          let isQuiet = false
+          let cacheable = true
+          for (let pages = 0; pages < MAX_VISIBLE_UNREAD_PAGES; pages++) {
+            const { source: page } = await this.storedPage(profile, sid, 200, cursor)
+            if (page.reset) {
+              cacheable = false
+              break
             }
-            if (verified) remember(cacheKey, stamp, isQuiet)
-          } catch {
-            /* Keep the server dot when history cannot be verified. */
+            if (!page.rows.length) break
+            history.unshift(...page.rows)
+            cursor = page.next_cursor ?? undefined
+            // Include the start of the turn, even when its trigger is older than the read mark.
+            if (
+              !cursor ||
+              page.rows.some(
+                (r) => r.role === 'user' && millis(r.timestamp) > 0 && millis(r.timestamp) <= since,
+              )
+            ) {
+              const at = unreadTime(toMessages(history), false)
+              if (at !== undefined && at <= since) isQuiet = true
+              break
+            }
+            if (seen.has(cursor)) break
+            seen.add(cursor)
           }
+          if (
+            cacheable &&
+            this.globalVisibleUnreadEpoch === gEpoch &&
+            (this.visibleUnreadEpoch.get(profile) ?? 0) === pEpoch
+          ) {
+            this.visibleUnreadCache.delete(stampKey)
+            this.visibleUnreadCache.set(stampKey, { quiet: isQuiet, profile })
+            while (this.visibleUnreadCache.size > MAX_VISIBLE_UNREAD_CACHE)
+              this.visibleUnreadCache.delete(this.visibleUnreadCache.keys().next().value!)
+          }
+          return isQuiet
+        } catch {
+          /* Keep the server dot when history cannot be verified. */
+          return false
+        }
+      })().finally(() => {
+        if (this.visibleUnreadFlights.get(stampKey) === task) this.visibleUnreadFlights.delete(stampKey)
+      })
+      this.visibleUnreadFlights.set(stampKey, task)
+      return task
+    }
+
+    await Promise.all(
+      Array.from({ length: Math.min(3, queue.length) }, async () => {
+        while (queue.length) {
+          const item = queue.shift()!
+          if (await verify(item)) quiet.add(item.sid)
         }
       }),
     )
@@ -2130,7 +2452,7 @@ export class Hermes {
       'sessions',
       profile,
       JSON.stringify([target, query ?? '', target === 'stored' ? (cursor ?? '') : '']),
-      0,
+      3000,
       load,
     )
   }
@@ -2179,6 +2501,7 @@ export class Hermes {
       if (match((await this.readSessions({ profile, scope: 'live' }, true)).sessions)) return
       if (this.remote) {
         this.readCache.invalidateDomain('sessions', '*')
+        this.readCache.invalidateDomain('sessions', profile)
         if (match((await this.remoteSessions(profile, 'stored'))?.sessions)) return
       }
       throw first
@@ -2193,20 +2516,31 @@ export class Hermes {
     const current = this.currentConnection(profile, client)
     if (action === 'rewind' && !this.subscriptions.has(key))
       throw new Error('Open the matching conversation first.')
-    const primary = action === 'rewind' ? undefined : await this.registry(profile)
+    const prepared = action === 'delete' ? this.preparedDeletes.get(key) : undefined
+    const preparedValid =
+      action === 'delete' &&
+      !q.listed &&
+      !!prepared &&
+      prepared.until > Date.now() &&
+      prepared.connection === this.connections.get(client) &&
+      prepared.revision === q.revision &&
+      prepared.generation === q.generation &&
+      prepared.archived === !!q.archived
+    if (prepared && !preparedValid) this.preparedDeletes.delete(key)
+
+    const primaryPromise = action === 'rewind' ? Promise.resolve(undefined) : this.registry(profile, false, false)
+    let primary: W.CanonicalSessionListRow | undefined
     let unlisted = false
     const matchesSid = (row: W.CanonicalSessionListRow) =>
       storedId(row) === sid || row.id === sid || row.session_id === sid || row.resolved_id === sid
-    const deleteToken =
-      action === 'delete' && q.revision !== undefined && q.generation !== undefined
-        ? JSON.stringify([profile, sid, q.revision, q.generation])
-        : undefined
-    const preparedAt = deleteToken ? this.preparedDeletes.get(deleteToken) : undefined
-    const preparedValid = preparedAt !== undefined && Date.now() - preparedAt < 30_000
-    if (action !== 'rewind' && action !== 'restore') {
+    if (action !== 'rewind' && action !== 'restore' && !preparedValid) {
       // Never promote a hidden task-owned chat to an ordinary side chat. Check
       // visibility again after the Undo interval, even for a cached picker row.
-      const candidates = await this.readSessions({ profile, query: sid }, true)
+      const [resolvedPrimary, candidates] = await Promise.all([
+        primaryPromise,
+        this.readSessions({ profile, query: sid }, true),
+      ])
+      primary = resolvedPrimary
       let listed = candidates.sessions.find(matchesSid)
       if (!listed) {
         const live = await this.readSessions({ profile, scope: 'live' }, true)
@@ -2222,24 +2556,32 @@ export class Hermes {
       if (found === 'unlisted') unlisted = true
       else if (found) await this.checkShown(profile, sid, found, q.listed, action)
     }
-    const snap = await this.subscribe(profile, sid, action === 'rewind' && !!q.replay)
+    const [resolvedPrimary, snap] = await Promise.all([
+      primary === undefined ? primaryPromise : Promise.resolve(primary),
+      this.subscribe(profile, sid, action === 'rewind' && !!q.replay),
+    ])
+    primary = resolvedPrimary
     if (unlisted && !snap.info.archived)
       throw new Error('This chat is hidden or no longer available. Refresh the list.')
     const change = actionPayload(q, snap, primary)
     if (!current()) throw new Error('The gateway changed. Refresh the conversation.')
     if (!change) {
       if (action === 'prepareDelete') {
-        const token = JSON.stringify([profile, sid, snap.revision, snap.execution_generation])
-        this.preparedDeletes.set(token, Date.now())
-        while (this.preparedDeletes.size > 100) {
-          const oldest = this.preparedDeletes.keys().next().value
-          if (oldest === undefined) break
-          this.preparedDeletes.delete(oldest)
-        }
+        const now = Date.now()
+        for (const [k, item] of this.preparedDeletes) if (item.until <= now) this.preparedDeletes.delete(k)
+        this.preparedDeletes.delete(key)
+        this.preparedDeletes.set(key, {
+          connection: this.connections.get(client),
+          revision: snap.revision,
+          generation: snap.execution_generation,
+          archived: !!snap.info.archived,
+          until: now + PREPARED_DELETE_TTL_MS,
+        })
+        while (this.preparedDeletes.size > MAX_PREPARED_DELETES)
+          this.preparedDeletes.delete(this.preparedDeletes.keys().next().value!)
       }
       return { revision: snap.revision, generation: snap.execution_generation }
     }
-    if (deleteToken) this.preparedDeletes.delete(deleteToken)
     const result = await client.request<W.SessionMutateResult>('session.mutate', {
       session_id: sid,
       request_id: crypto.randomUUID(),
@@ -2255,6 +2597,7 @@ export class Hermes {
     )
       throw new Error('Hermes could not confirm this change. Refresh the conversation.')
     if (action === 'delete') {
+      this.preparedDeletes.delete(key)
       this.commandHistory.forget(profile, sid)
       this.displayHistory.forget(profile, sid)
       this.subscriptions.delete(key)
@@ -2266,8 +2609,12 @@ export class Hermes {
     this.readCache.invalidateDomain('older', profile)
     this.readCache.invalidateDomain('sessions', profile)
     this.readCache.invalidateDomain('sessions', '*')
-    if (['delete', 'archive', 'restore'].includes(action))
-      this.readCache.invalidateDomain('projects', profile)
+    this.invalidateVisibleUnread(profile)
+    this.waiting.invalidate()
+    if (['delete', 'archive', 'restore'].includes(action)) {
+      this.readCache.invalidateDomain('project-sessions', profile)
+      this.remoteProfilePartial.delete(profile)
+    }
     if (['delete', 'archive', 'restore', 'rewind'].includes(action))
       this.previewVersion.set(profile, (this.previewVersion.get(profile) ?? 0) + 1)
     const generation = result.execution_generation
@@ -2280,7 +2627,7 @@ export class Hermes {
     }
   }
   preview(profile: string): Promise<Partial<Bot>> {
-    return this.readCache.get('sessions', profile, 'preview', 0, async () => {
+    return this.readCache.get('sessions', profile, 'preview', 4000, async () => {
       const version = this.previewVersion.get(profile) ?? 0
       const row = await this.registry(profile, false, false),
         sid = storedId(row)
@@ -2288,7 +2635,7 @@ export class Hermes {
       const stamp = previewStamp(row)
       const saved = this.previewCache.get(profile)
       if (saved?.stamp === stamp) return saved.preview
-      const historyVersion = this.historyVersion.get(profile)
+      const historyVersion = this.historyStamp(profile, sid)
       // Fold the raw pages together. A silent answer can sit on a different
       // page from the routine that woke the Bot. No extra reads for unread state.
       const history: W.StoredTranscriptRow[] = []
@@ -2323,7 +2670,7 @@ export class Hermes {
         lastActive: Math.max(rows.at(-1)?.time ?? 0, millis(row.last_active_at)),
       }
       if (
-        historyVersion === this.historyVersion.get(profile) &&
+        historyVersion === this.historyStamp(profile, sid) &&
         version === (this.previewVersion.get(profile) ?? 0)
       ) {
         // Keep only inert text from the already fetched sidebar preview. This
@@ -2375,7 +2722,7 @@ export class Hermes {
     sid: string,
     cursor?: string,
     limit = HISTORY_PAGE_SIZE,
-    verified?: (page: Page) => void,
+    verified?: (page: Page, rawCount: number) => void,
     sideThread = false,
   ): Promise<Page> {
     const { source, current } = await this.storedPage(profile, sid, limit, cursor)
@@ -2390,7 +2737,7 @@ export class Hermes {
     )
     this.editCache.apply(profile, sid, rows)
     this.files.track(rows, this.workspaces.get(keyFor(profile, sid)), profile, sid)
-    if (source.session_id === sid) verified?.({ rows, next: source.next_cursor ?? undefined })
+    if (source.session_id === sid) verified?.({ rows, next: source.next_cursor ?? undefined }, source.rows.length)
     if (limit === HISTORY_PAGE_SIZE && this.files.thumbnails) {
       const home = this.profiles.rows.get(profile)?.path
       this.files.thumbnails.offer(
@@ -2446,7 +2793,7 @@ export class Hermes {
       this.clients.get(profile) !== client
     )
       throw Error('This member session changed. Reopen the group.')
-    this.subscriptions.set(keyFor(profile, sid), snap.subscription_id)
+    this.setSubscription(keyFor(profile, sid), snap.subscription_id)
     const open = snap.open_requests ? new Set(snap.open_requests.map((r) => r.id)) : undefined
     const live = [...this.requests].flatMap(([key, r]) =>
       key === ref(profile, sid, r.frame.id) && (!open || r.question.type === 'device' || open.has(r.frame.id))
@@ -2467,8 +2814,8 @@ export class Hermes {
     const key = keyFor(profile, sid)
     this.conversation.attach(profile, snap)
     this.commandHistory.attach(profile, sid, snap.stored_session_id)
-    this.subscriptions.set(key, snap.subscription_id)
-    if (snap.info?.cwd) this.workspaces.set(key, snap.info.cwd)
+    this.setSubscription(key, snap.subscription_id)
+    if (snap.info?.cwd) this.setWorkspace(key, snap.info.cwd)
     else this.workspaces.delete(key)
   }
   private async subscribe(profile: string, sid: string, full = false) {
@@ -2532,7 +2879,7 @@ export class Hermes {
     let snapshot: W.CanonicalSnapshot | undefined
     let timer: ReturnType<typeof setTimeout> | undefined
     const key = keyFor(profile, sid)
-    const version = this.historyVersion.get(profile)
+    const version = this.historyStamp(profile, sid)
     // Wait for the canonical lookup before painting anything. In particular,
     // a renamed Bot, changed conversation or linked account cannot reuse it.
     const cached = opening && main && !linked && !background ? this.previewCache.get(profile) : undefined
@@ -2561,21 +2908,23 @@ export class Hermes {
     const scoped = !explicit || this.hasChat(profile, sid)
     let attached = false,
       ahead = false,
-      exact = false
+      exact = false,
+      rawCount = -1
     const page = () =>
       this.page(
         profile,
         sid,
         undefined,
         HISTORY_PAGE_SIZE,
-        (first) => {
+        (first, count) => {
           exact = true
           ahead = !attached
+          rawCount = count
           if (!opening || (!scoped && !attached) || timer) return
           // Publish only inert, public text from the requested profile and exact
           // session. Fast opens avoid a second IPC and render altogether.
           timer = setTimeout(() => {
-            if (!current() || version !== this.historyVersion.get(profile)) return
+            if (!current() || version !== this.historyStamp(profile, sid)) return
             const rows = publicRows(first.rows).filter((row) => row.text)
             if (rows.length) this.emit({ kind: 'openingHistory', id: opening, profile, sid, rows })
           }, 100)
@@ -2611,6 +2960,15 @@ export class Hermes {
           }
         }
       }
+      const fallbackPage = (reason: unknown) => {
+        if (!current()) throw Error('The connection changed. Reopen the chat.')
+        if (reason instanceof SessionChanged || ownerRestarting(reason)) throw reason
+        return page()
+      }
+      // Start transcript in parallel with session.resume on interactive scoped opens
+      // so delayed resumes still paint inert preview rows immediately. For non-opening
+      // or unscoped side opens (which cannot emit progressive previews before attach),
+      // wait for the resume replay fence to avoid a wasted pre-fence read.
       const history = check
         ? resume.then(
             (snap) => {
@@ -2627,9 +2985,14 @@ export class Hermes {
               }
               return page()
             },
-            () => page(),
+            fallbackPage,
           )
-        : page()
+        : opening && scoped
+          ? page()
+          : resume.then(() => {
+              if (!current()) throw Error('The connection changed. Reopen the chat.')
+              return page()
+            }, fallbackPage)
       const [read, attach] = await Promise.allSettled([history, resume])
       if (!current()) throw Error('The connection changed. Reopen the chat.')
       if (read.status === 'rejected') throw read.reason
@@ -2651,10 +3014,23 @@ export class Hermes {
           readonly: 'This conversation is available to read only. ' + (attach.reason as Error).message,
         }
       snapshot = attach.value
-      // A compact page has no revision. If it won the race with resume,
-      // fetch the authoritative page again behind the new replay fence.
+      // A compact page has no revision. Keep a parallel progressive read only when
+      // the session is idle, unchanged, single-page, and matches snapshot.message_count;
+      // otherwise fetch the authoritative page behind the new replay fence.
       const reuse = read.value === undefined && check && this.historyChecks.get(key) === check
-      const result = reuse ? { rows: [] } : !read.value || ahead ? await page() : read.value
+      const steadyAhead =
+        ahead &&
+        !!read.value &&
+        !read.value.reset &&
+        !read.value.next &&
+        !snapshot.running &&
+        !snapshot.prompts?.length &&
+        !snapshot.pending?.length &&
+        !snapshot.open_requests?.length &&
+        version === this.historyStamp(profile, sid) &&
+        rawCount >= 0 &&
+        rawCount === snapshot.message_count
+      const result = reuse ? { rows: [] } : !read.value || (ahead && !steadyAhead) ? await page() : read.value
       const { session_id, info, prompts = [], pending = [] } = snapshot
       if (linked && !visibleLinkedChat(record(info), profile))
         throw Error('This chat is no longer available.')
@@ -2682,7 +3058,7 @@ export class Hermes {
         .map(([, r]) => r.question)
       const eligible =
         (reuse || exact) &&
-        version === this.historyVersion.get(profile) &&
+        version === this.historyStamp(profile, sid) &&
         info.profile_name === profile &&
         Number.isSafeInteger(snapshot.authority_epoch) &&
         !snapshot.running &&
@@ -2887,7 +3263,11 @@ export class Hermes {
     }
     const snapshot = await this.subscribe(q.profile, q.sid)
     if (this.clients.get(q.profile) !== client) throw Error('The connection changed. Review the chat again.')
-    return changeModel(client, snapshot, q)
+    try {
+      return await changeModel(client, snapshot, q)
+    } finally {
+      this.readCache.invalidateDomain('misc', q.profile)
+    }
   }
   async moveProjectChat(q: Ops['moveProjectChat'][0]) {
     const { profile, sid, project, name, directory, generation, revision, archived } = q
@@ -2900,7 +3280,7 @@ export class Hermes {
       typeof directory !== 'string'
     )
       throw Error('Review the project and chat first.')
-    const item = await this.project(profile, project, name)
+    const item = await this.project(profile, project, name, true)
     if (item.primary_path !== directory || client !== this.clients.get(profile))
       throw Error('This project folder changed. Review the project again.')
     await this.sessionChange(
@@ -3055,8 +3435,8 @@ export class Hermes {
       throw error
     }
     if (action === 'workspace') {
-      this.workspaces.set(keyFor(profile, sid), q.directory)
-      this.readCache.invalidateDomain('projects', profile)
+      this.setWorkspace(keyFor(profile, sid), q.directory)
+      this.readCache.invalidateDomain('project-sessions', profile)
     }
     this.readCache.invalidateDomain('sessions', profile)
     this.readCache.invalidateDomain('sessions', '*')
@@ -3108,17 +3488,22 @@ export class Hermes {
     const tail = await this.page(profile, sid, undefined, 12).catch(() => null)
     this.readCache.invalidateDomain('sessions', profile)
     this.readCache.invalidateDomain('sessions', '*')
-    this.readCache.invalidateDomain('projects', profile)
+    this.readCache.invalidateDomain('project-sessions', profile)
     return { sid, cut: tail?.rows.at(-1)?.id }
   }
   async rename({ profile, sid, title, listed, archived }: Ops['rename'][0]) {
     title = chatTitle(title)
     const client = this.client(profile)
     const current = this.currentConnection(profile, client)
-    const primary = await this.registry(profile)
+    const primaryPromise = this.registry(profile, false, false)
+    let primary: W.CanonicalSessionListRow | undefined
     let unlisted = false
     if (listed) {
-      const page = await this.readSessions({ profile, query: sid }, true)
+      const [resolvedPrimary, page] = await Promise.all([
+        primaryPromise,
+        this.readSessions({ profile, query: sid }, true),
+      ])
+      primary = resolvedPrimary
       const row =
         page.sessions.find((item) => storedId(item) === sid) ??
         (await this.readSessions({ profile, scope: 'live' }, true)).sessions.find(
@@ -3129,7 +3514,11 @@ export class Hermes {
       if (row !== 'unlisted') await this.checkShown(profile, sid, row, listed)
       else unlisted = true
     }
-    const snapshot = await this.subscribe(profile, sid)
+    const [resolvedPrimary, snapshot] = await Promise.all([
+      primary === undefined ? primaryPromise : Promise.resolve(primary),
+      this.subscribe(profile, sid),
+    ])
+    primary = resolvedPrimary
     checkSessionEdit({ profile, sid, listed }, snapshot)
     if ([primary?.id, primary?.session_id, storedId(primary)].includes(sid) || snapshot.info.title === TITLE)
       throw new Error('Rename the Bot to change its main chat title.')
@@ -3169,8 +3558,9 @@ export class Hermes {
       (result.operation && result.operation !== 'rename')
     )
       throw Error('Hermes could not confirm the new chat title. Refresh the conversation.')
-    this.readCache.invalidateDomain('sessions')
-    this.readCache.invalidateDomain('projects')
+    this.readCache.invalidateDomain('sessions', profile)
+    this.readCache.invalidateDomain('sessions', '*')
+    this.readCache.invalidateDomain('project-sessions', profile)
     return string(result.title) || title
   }
   private async renameFailure(
@@ -3220,23 +3610,19 @@ export class Hermes {
         sanitizeChatTitle(string(row.title)) === title || sanitizeChatTitle(string(row.root_title)) === title
       )
     }
-    try {
-      const exact = await client.request<W.CanonicalListResult>('session.list', { title })
-      if (exact?.sessions?.some((row) => matchesOther(record(row)))) return true
-    } catch {
-      // Best-effort lookup only.
-    }
-    try {
-      const stored = await client.request<W.CanonicalListResult>('session.list', {
-        scope: 'stored',
-        query: title,
-        include_hidden: true,
-        limit: 200,
-      })
-      if (stored?.sessions?.some((row) => matchesOther(record(row)))) return true
-    } catch {
-      // Best-effort lookup only.
-    }
+    const [exact, stored] = await Promise.all([
+      client.request<W.CanonicalListResult>('session.list', { title }).catch(() => undefined),
+      client
+        .request<W.CanonicalListResult>('session.list', {
+          scope: 'stored',
+          query: title,
+          include_hidden: true,
+          limit: 200,
+        })
+        .catch(() => undefined),
+    ])
+    if (exact?.sessions?.some((row) => matchesOther(record(row)))) return true
+    if (stored?.sessions?.some((row) => matchesOther(record(row)))) return true
     if (!this.remote) {
       try {
         const archived = await filteredSessions(this.profiles, { profile, scope: 'archived', query: title })
@@ -3380,7 +3766,7 @@ export class Hermes {
       if (folder === '') throw Error('This project folder changed. Review the project first.')
       const project =
         q.project && folder === undefined
-          ? await this.project(profile, q.project.id, q.project.name)
+          ? await this.project(profile, q.project.id, q.project.name, true)
           : undefined
       if (project && q.project?.key !== undefined && q.project.key !== projectKey(project, profile))
         throw Error('This project folder changed. Review the project first.')
@@ -3388,7 +3774,7 @@ export class Hermes {
       sid = await this.createFresh(q, project, directory, folder, client, current, (snapshot) =>
         checkFolder(snapshot, project, directory, folder),
       )
-      this.readCache.invalidateDomain('projects', profile)
+      this.readCache.invalidateDomain('project-sessions', profile)
     } else sid = await this.ensure(profile)
     const snap = await this.subscribe(profile, sid)
     if (!current()) throw Error('The gateway changed. Reopen this chat.')
@@ -3403,10 +3789,11 @@ export class Hermes {
       autoGuidance: this.conversation.supportsAuto(profile, sid),
     }
   }
-  async project(profile: string, id: string, name?: string) {
+  async project(profile: string, id: string, name?: string, fresh = false) {
     if (!id || typeof id !== 'string' || id.length > 512)
       throw Error('Choose a project before starting the chat.')
-    const list = await this.client(profile).request<{ projects: W.ProjectInfo[] }>('projects.list', {})
+    if (fresh) this.readCache.invalidateDomain('projects-meta', profile)
+    const list = (await this.rpc(profile, 'projects.list', {})) as { projects: W.ProjectInfo[] }
     const matches = list.projects.filter((p) => p.id === id && !p.archived)
     const item = matches[0]
     if (matches.length !== 1 || !item || (name !== undefined && item.name !== name))
@@ -3449,7 +3836,7 @@ export class Hermes {
       throw Error('This project folder changed. Review the project before sending.')
     const project =
       input.project && folder === undefined
-        ? await this.project(profile, input.project.id, input.project.name)
+        ? await this.project(profile, input.project.id, input.project.name, true)
         : undefined
     const root = project && projectKey(project, profile)
     if (
@@ -3570,6 +3957,7 @@ export class Hermes {
       !note &&
       !profile.startsWith('room:') &&
       !text.startsWith(phoneResultHeader) &&
+      mentionsCalling(text) &&
       phoneNoteFor(text, this.phoneReady(profile))
     const aboutCalls = (request: string) => (calls ? request + '\n\n' + calls : request)
     const auto = typed && input.mode === 'auto' ? this.conversation.prompt(profile, sid, visible) : undefined
@@ -3657,7 +4045,9 @@ export class Hermes {
     if (seed && receipt.status !== 'unknown') this.threadSeeds.clear(profile, sid)
     this.readCache.invalidateDomain('sessions', profile)
     this.readCache.invalidateDomain('sessions', '*')
-    if (project || input.fresh) this.readCache.invalidateDomain('projects', profile)
+    this.invalidateVisibleUnread(profile)
+    this.waiting.invalidate()
+    if (project || input.fresh) this.readCache.invalidateDomain('project-sessions', profile)
     this.previewVersion.set(profile, (this.previewVersion.get(profile) ?? 0) + 1)
     return {
       sid,

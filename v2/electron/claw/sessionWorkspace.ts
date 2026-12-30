@@ -39,6 +39,24 @@ import { sessionFiles } from './sessionFiles'
 import { companion, sessionHistory, sessionStorage } from './sessionHistory'
 import { publish, sessionDiff } from './sessionGit'
 
+const workspaceViewCache = new WeakMap<object, Record<string, Values> | undefined>()
+
+function readWorkspacePrefs(store: NonNullable<Page['host']['workspace']>) {
+  if (workspaceViewCache.has(store)) {
+    const cached = workspaceViewCache.get(store)
+    if (cached !== undefined) store.assertUnlocked?.()
+    return structuredClone(cached)
+  }
+  const value = store.read()
+  workspaceViewCache.set(store, structuredClone(value))
+  return value
+}
+
+function saveWorkspacePrefs(store: NonNullable<Page['host']['workspace']>, next: Record<string, Values>) {
+  store.save(next)
+  workspaceViewCache.set(store, structuredClone(next))
+}
+
 const defaults: Values = {
   status: 'active',
   group: 'custom',
@@ -332,7 +350,7 @@ async function directory(p: Page, v: Values, offset = 0) {
                 .filter((k) => k !== 'query')
                 .map((k) => [k, values[k]]),
             )
-            local.save({ ...local.read(), [p.profile]: saved })
+            saveWorkspacePrefs(local, { ...readWorkspacePrefs(local), [p.profile]: saved })
           }
           return sessionList(values)
         },
@@ -413,7 +431,7 @@ export async function sessionWorkspace(p: Page, sessionKey?: string) {
   }
   let saved: Values | undefined
   await p.part('Workspace preferences', async () => {
-    saved = p.host.workspace?.read()?.[p.profile]
+    saved = p.host.workspace ? readWorkspacePrefs(p.host.workspace)?.[p.profile] : undefined
   })
   return directory(p, { ...defaults, ...saved })
 }

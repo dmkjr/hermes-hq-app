@@ -7,6 +7,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
@@ -182,7 +183,10 @@ internal fun KanbanPage(host: WorkHost) {
                                 }
                             }
                             state.compact -> CompactBoard(state, board, filtered)
-                            else -> BoardLanes(state, board, filtered.groupBy { it.status }, board.lanes)
+                            else -> {
+                                val grouped = remember(filtered) { filtered.groupBy { it.status } }
+                                BoardLanes(state, board, grouped, board.lanes)
+                            }
                         }
                     }
                     Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
@@ -211,14 +215,14 @@ private fun BoardLanes(state: BoardView, board: BoardSnapshot, groups: Map<Strin
             large -> (maxWidth * .85f).coerceAtMost(340.dp)
             else -> (maxWidth * .625f).coerceIn(212.dp, 320.dp).coerceAtMost(maxWidth)
         }
-        val order = lanes.filter { !groups[it].isNullOrEmpty() }
+        val order = remember(lanes, groups) { lanes.filter { !groups[it].isNullOrEmpty() } }
         LazyRow(Modifier.fillMaxSize().testTag("kanban.board.columns"), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             items(order, key = { it }) { lane ->
                 val rows = groups[lane].orEmpty()
                 Column(Modifier.width(width).fillMaxHeight()) {
                     LaneHeader(lane, rows.size)
                     WorkList(Modifier.weight(1f)) {
-                        items(rows) { card ->
+                        items(rows, key = { card -> card.id }) { card ->
                             CardRow(state, board, card, false,
                                 if (state.factory) factoryLines(card, board.unattended) else emptyList())
                         }
@@ -231,7 +235,7 @@ private fun BoardLanes(state: BoardView, board: BoardSnapshot, groups: Map<Strin
 
 @Composable
 private fun CompactBoard(state: BoardView, board: BoardSnapshot, filtered: List<JSONObject>) {
-    val groups = filtered.groupBy { it.status }
+    val groups = remember(filtered) { filtered.groupBy { it.status } }
     Column {
         Chips(listOf("all" to "All ${filtered.size}") + board.lanes.map { it to "${it.human()} ${groups[it]?.size ?: 0}" },
             state.lane) { state.lane = it }
@@ -243,8 +247,8 @@ private fun CompactBoard(state: BoardView, board: BoardSnapshot, filtered: List<
                 board.lanes.filter { it == state.lane || state.lane == "all" }.forEach { lane ->
                     val cards = groups[lane].orEmpty()
                     if (cards.isNotEmpty()) {
-                        item { Heading(parts(lane.human(), "${cards.size} tasks")) }
-                        items(cards) { card -> CardRow(state, board, card, true) }
+                        item(key = "lane:$lane") { Heading(parts(lane.human(), "${cards.size} tasks")) }
+                        items(cards, key = { card -> "$lane:${card.id}" }) { card -> CardRow(state, board, card, true) }
                     }
                 }
             }
@@ -410,12 +414,14 @@ private fun BoardHelp() {
 @Composable
 private fun BoardList(state: BoardView, board: BoardSnapshot) {
     val finder = remember { Finder() }
+    val choices = remember(board.choices, finder.query) {
+        board.choices.filter { it.boardName.contains(finder.query, true) || it.str("slug").contains(finder.query, true) }
+    }
     Column {
         DetailTop("Boards") { WorkIcon(Icons.Outlined.Search, "Search boards") { finder.open = true } }
         SearchBox(finder, "Search boards")
         WorkList {
-            val choices = board.choices.filter { it.boardName.contains(finder.query, true) || it.str("slug").contains(finder.query, true) }
-            items(choices) { item ->
+            items(choices, key = { item -> item.str("slug") }) { item ->
                 WorkRow(item.boardName, parts(item.str("slug"), if (item.has("total")) "${item.optInt("total")} tasks" else null,
                     if (board.slug == item.str("slug")) "Selected" else null),
                     onClick = { state.host.pop(); state.pick(item.str("slug")) })
@@ -490,6 +496,14 @@ private fun ManageBoard(state: BoardView, board: BoardSnapshot) {
     }
 }
 
+private data class CardBoardSummary(
+    val status: String,
+    val title: String,
+    val assignee: String,
+    val priority: Int,
+    val summary: String,
+)
+
 @Composable
 private fun CardDetails(state: BoardView, board: BoardSnapshot, id: String, load: WorkLoad<JSONObject>) {
     val host = state.host
@@ -503,6 +517,17 @@ private fun CardDetails(state: BoardView, board: BoardSnapshot, id: String, load
     var log by remember { mutableStateOf<String?>(null) }
     val panel = remember { host.stack.lastOrNull() }
     val estimates = state.estimates
+    var lastBoardSummary by remember(slug, id) { mutableStateOf<CardBoardSummary?>(null) }
+    LaunchedEffect(card) {
+        val next = card?.let {
+            CardBoardSummary(it.status, it.title, it.str("assignee"), it.optInt("priority"), it.cardSummary())
+        } ?: return@LaunchedEffect
+        val prev = lastBoardSummary
+        lastBoardSummary = next
+        if (prev != null && prev != next) {
+            state.load.refresh()
+        }
+    }
     fun refresh() {
         load.refresh()
         state.load.refresh()
@@ -522,7 +547,6 @@ private fun CardDetails(state: BoardView, board: BoardSnapshot, id: String, load
         if (card == null) return@Column
         RefreshRunning(card.status in setOf("running", "review") && !load.loading && load.error == null) {
             load.refresh()
-            state.load.refresh()
         }
         // Opening a log opts into its updates while this tab is visible. A final
         // status refresh also reads the last output when the worker completes.
@@ -534,6 +558,10 @@ private fun CardDetails(state: BoardView, board: BoardSnapshot, id: String, load
                 catch (_: Exception) { host.problem("Couldn’t refresh the worker log. Showing the last reading.") }
             }
         }
+        val comments = remember(detail) { detail.rows("comments") }
+        val events = remember(detail) { detail.rows("events").asReversed() }
+        val runs = remember(detail) { detail.rows("runs").asReversed() }
+        val attachments = remember(detail) { detail.rows("attachments") }
         val tabs = listOf("Details", "Comments", "Activity", "Runs", "Files")
         Chips(tabs.map { label ->
             val count = detail.rows(when (label) {
@@ -662,17 +690,20 @@ private fun CardDetails(state: BoardView, board: BoardSnapshot, id: String, load
                         }
                     }
                     "Comments" -> {
-                        val comments = detail.rows("comments")
                         if (comments.isEmpty()) item { Hint("No comments yet.") }
-                        items(comments) { comment -> WorkGroup {
+                        itemsIndexed(comments, key = { i, comment ->
+                            comment.id.ifEmpty { "comment:$i:${comment.str("created_at")}" }
+                        }) { _, comment -> WorkGroup {
                             Hint(parts(if (comment.str("author") == "desktop") "You" else comment.str("author"),
                                 dateLabel(comment.str("created_at"))))
                             SelectionContainer { Text(masked(comment.str("body"))) }
                         } }
                     }
                     "Activity" -> {
-                        if (detail.rows("events").isEmpty()) item { Hint("No activity yet.") }
-                        items(detail.rows("events").asReversed()) { event ->
+                        if (events.isEmpty()) item { Hint("No activity yet.") }
+                        itemsIndexed(events, key = { i, event ->
+                            event.id.ifEmpty { "event:$i:${event.str("kind")}:${event.str("created_at")}" }
+                        }) { _, event ->
                             val payload = event.optJSONObject("payload") ?: runCatching { JSONObject(event.str("payload")) }.getOrNull()
                             WorkGroup {
                                 Text(parts(event.str("kind").human(), dateLabel(event.str("created_at"))), style = MaterialTheme.typography.titleSmall)
@@ -687,9 +718,11 @@ private fun CardDetails(state: BoardView, board: BoardSnapshot, id: String, load
                                 host.submit({ repo.log(slug, id) }) { log = it }
                             }
                             log?.let { WorkGroup { SelectionContainer { Text(it, style = MaterialTheme.typography.bodySmall) } } }
-                            if (detail.rows("runs").isEmpty()) Hint("No runs yet.")
+                            if (runs.isEmpty()) Hint("No runs yet.")
                         }
-                        items(detail.rows("runs").asReversed()) { run ->
+                        itemsIndexed(runs, key = { i, run ->
+                            run.id.ifEmpty { "run:$i:${run.str("started_at")}:${run.str("outcome")}" }
+                        }) { _, run ->
                             WorkGroup {
                                 Text(parts(run.str("outcome").human(), run.status.human(), run.str("profile")), style = MaterialTheme.typography.titleMedium)
                                 Hint(parts(dateLabel(run.str("started_at")), dateLabel(run.str("ended_at"))))
@@ -702,10 +735,12 @@ private fun CardDetails(state: BoardView, board: BoardSnapshot, id: String, load
                             if (detail.optJSONArray("attachments") == null) Hint("This gateway doesn’t report card attachments.")
                             else {
                                 if (editable) ChooseWorkFile(card.title, 25, { repo.attach(slug, card, it) }, ::refresh)
-                                if (detail.rows("attachments").isEmpty()) Hint("No files attached.")
+                                if (attachments.isEmpty()) Hint("No files attached.")
                             }
                         }
-                        items(detail.rows("attachments")) { item ->
+                        itemsIndexed(attachments, key = { i, item ->
+                            item.id.ifEmpty { "file:$i:${item.str("filename")}" }
+                        }) { _, item ->
                             val name = item.str("filename", "Attachment")
                             WorkGroup {
                                 Text(name, style = MaterialTheme.typography.titleSmall)

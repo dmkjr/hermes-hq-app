@@ -35,6 +35,15 @@ internal fun JSONArray.objects() = (0 until length()).mapNotNull(::optJSONObject
 internal fun JSONArray.strings() = (0 until length()).mapNotNull { opt(it) as? String }
 internal fun JSONObject.namesOf(key: String) = optJSONArray(key)?.strings().orEmpty()
 internal fun JSONObject.copyObject() = JSONObject(toString())
+internal fun JSONObject.shallowCopyObject(): JSONObject {
+    val out = JSONObject()
+    val keys = keys()
+    while (keys.hasNext()) {
+        val key = keys.next()
+        out.put(key, opt(key))
+    }
+    return out
+}
 internal fun id() = UUID.randomUUID().toString()
 internal fun encode(s: String) = URLEncoder.encode(s, "UTF-8").replace("+", "%20")
 internal fun parseObject(raw: String): JSONObject = try {

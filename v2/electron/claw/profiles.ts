@@ -35,11 +35,16 @@ async function assertUser(p: Page, id: string) {
   if (!id || text((await identity(p)).id) !== id)
     throw Error('Your profile changed. Refresh before continuing.')
 }
-async function personal(p: Page, profileId: string) {
+type Settled<T> = { ok: true; value: T } | { ok: false; error: unknown }
+const settle = <T,>(fn: () => Promise<T>): Promise<Settled<T>> =>
+  fn().then(
+    (value) => ({ ok: true as const, value }),
+    (error: unknown) => ({ ok: false as const, error }),
+  )
+async function personal(p: Page, profileId: string, prefetched?: Settled<Data | undefined>) {
   const agentId = p.profile
   if (!p.can('users.personalFile.get')) return
-  const load = async () => {
-    const file = await p.call('users.personalFile.get', { agentId })
+  const check = (file: Data) => {
     if (
       (file.agentId !== undefined && file.agentId !== agentId) ||
       (file.profileId !== undefined && file.profileId !== profileId)
@@ -47,9 +52,15 @@ async function personal(p: Page, profileId: string) {
       throw Error('Your profile or agent changed. Refresh before continuing.')
     return file
   }
+  const load = async () => check(await p.call('users.personalFile.get', { agentId }))
   let file: Data
   try {
-    file = await load()
+    if (prefetched) {
+      if (!prefetched.ok) throw prefetched.error
+      file = check(prefetched.value!)
+    } else {
+      file = await load()
+    }
   } catch (e) {
     if (record(e).code !== 'FORBIDDEN') throw e
     p.group('Personal instructions', [
@@ -111,8 +122,13 @@ async function personal(p: Page, profileId: string) {
       row('Editing unavailable', 'These instructions contain protected text or exceed the gateway limit.'),
   ])
 }
-async function modelAccounts(p: Page, profileId: string) {
-  const result = await p.optional('users.listModelAccounts')
+async function modelAccounts(p: Page, profileId: string, prefetched?: Settled<Data | undefined>) {
+  const result = prefetched
+    ? (() => {
+        if (!prefetched.ok) throw prefetched.error
+        return prefetched.value
+      })()
+    : await p.optional('users.listModelAccounts')
   if (!result) return
   p.group('Model accounts', [
     !!profileId &&
@@ -238,13 +254,18 @@ const gitDetails = (account: Data) =>
     at(account, 'gitAuthor', 'name'),
     at(account, 'gitAuthor', 'email'),
   )
-async function github(p: Page, scope: Scope) {
+async function github(p: Page, scope: Scope, prefetched?: Settled<Data | undefined>) {
   const personal = scope === 'personal'
   const agentId = p.profile
   const grant = personal ? 'write' : 'admin'
-  const d = personal
-    ? await p.optional('users.github.status')
-    : await p.optional('tools.github.status', { agentId, selectedScope: scope }, 'admin')
+  const d = prefetched
+    ? (() => {
+        if (!prefetched.ok) throw prefetched.error
+        return prefetched.value
+      })()
+    : personal
+      ? await p.optional('users.github.status')
+      : await p.optional('tools.github.status', { agentId, selectedScope: scope }, 'admin')
   if (!d) return
   const account = record(personal ? d.personal : d.effective)
   const pending = record(account.pending ?? d.pending)
@@ -330,10 +351,26 @@ async function github(p: Page, scope: Scope) {
   ])
 }
 export async function profile(p: Page) {
+  const canSelf = p.can('users.self')
+  const canPersonal = p.can('users.personalFile.get')
+  const scopes = ['personal', 'agent', 'system'] as const
+  const [selfRes, prefsRes, personalRes, modelsRes, ghPersonal, ghAgent, ghSystem] = await Promise.all([
+    canSelf ? settle(() => identity(p)) : Promise.resolve<Settled<Data | undefined>>({ ok: true, value: undefined }),
+    settle(() => p.optional('users.prefs.get', { keys: [author] })),
+    canPersonal
+      ? settle(() => p.call('users.personalFile.get', { agentId: p.profile }))
+      : Promise.resolve<Settled<Data | undefined>>({ ok: true, value: undefined }),
+    settle(() => p.optional('users.listModelAccounts')),
+    settle(() => p.optional('users.github.status')),
+    settle(() => p.optional('tools.github.status', { agentId: p.profile, selectedScope: 'agent' }, 'admin')),
+    settle(() => p.optional('tools.github.status', { agentId: p.profile, selectedScope: 'system' }, 'admin')),
+  ])
+  const ghResults = { personal: ghPersonal, agent: ghAgent, system: ghSystem }
   let id = ''
   await p.part('Your profile', async () => {
-    if (!p.can('users.self')) return
-    const me = await identity(p)
+    if (!canSelf) return
+    if (!selfRes.ok) throw selfRes.error
+    const me = selfRes.value!
     const profileId = (id = text(me.id))
     p.group('Your profile', [
       row(
@@ -380,7 +417,8 @@ export async function profile(p: Page) {
     ])
   })
   await p.part('Git preferences', async () => {
-    const prefs = await p.optional('users.prefs.get', { keys: [author] })
+    if (!prefsRes.ok) throw prefsRes.error
+    const prefs = prefsRes.value
     if (!prefs || prefs.status === 'no_durable_identity') return
     const choice = record(prefs.entries)[author]
     const enabled = choice === undefined || choice === true
@@ -399,10 +437,9 @@ export async function profile(p: Page) {
       ), status: chip(enabled ? 'on' : 'off') },
     ])
   })
-  await p.part('Personal instructions', () => personal(p, id))
-  await p.part('Model accounts', () => modelAccounts(p, id))
-  for (const scope of ['personal', 'agent', 'system'] as const)
-    await p.part('GitHub · ' + scope, () => github(p, scope))
+  await p.part('Personal instructions', () => personal(p, id, personalRes))
+  await p.part('Model accounts', () => modelAccounts(p, id, modelsRes))
+  for (const scope of scopes) await p.part('GitHub · ' + scope, () => github(p, scope, ghResults[scope]))
 }
 
 const list = async (p: Page) =>

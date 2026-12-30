@@ -26,6 +26,11 @@ export function formatLog(line: string) {
     return safe(line, 4096)
   }
 }
+const settle = <T,>(fn: () => Promise<T>) =>
+  fn().then(
+    (value) => ({ ok: true as const, value }),
+    (error: unknown) => ({ ok: false as const, error }),
+  )
 export async function diagnostics(p: Page) {
   advanced(p)
   if (p.can('logs.tail'))
@@ -36,9 +41,18 @@ export async function diagnostics(p: Page) {
         p.link('Follow logs', () => screen('Live logs', gatewayLog())),
       )),
     ])
-  if (p.can('status'))
+  const canStatus = p.can('status')
+  const canHealth = p.can('health')
+  const [statusRes, healthRes, systemRes, presenceRes] = await Promise.all([
+    canStatus ? settle(() => p.call('status', { includeChannelSummary: true })) : Promise.resolve(undefined),
+    canHealth ? settle(() => p.call('health', { probe: false })) : Promise.resolve(undefined),
+    settle(() => p.optional('system.info')),
+    settle(() => p.optional('system-presence')),
+  ])
+  if (canStatus && statusRes)
     await p.part('Status', async () => {
-      const status = await p.call('status', { includeChannelSummary: true })
+      if (!statusRes.ok) throw statusRes.error
+      const status = statusRes.value
       p.group('Gateway', [
         row(
           'Runtime',
@@ -53,9 +67,10 @@ export async function diagnostics(p: Page) {
         folded('Gateway details', pretty(status)),
       ])
     })
-  if (p.can('health'))
+  if (canHealth && healthRes)
     await p.part('Health', async () => {
-      const health = await p.call('health', { probe: false })
+      if (!healthRes.ok) throw healthRes.error
+      const health = healthRes.value
       p.group('Health', [
         folded(
           'Last health check',
@@ -81,11 +96,13 @@ export async function diagnostics(p: Page) {
       ])
     })
   await p.part('System information', async () => {
-    const system = await p.optional('system.info')
+    if (!systemRes.ok) throw systemRes.error
+    const system = systemRes.value
     if (system) p.group('System information', [folded('Gateway host', pretty(system))])
   })
   await p.part('Presence', async () => {
-    const current = await p.optional('system-presence')
+    if (!presenceRes.ok) throw presenceRes.error
+    const current = presenceRes.value
     p.group(
       'Active clients',
       rows(current?.items ?? current?.presence).map((u) =>

@@ -43,8 +43,8 @@ export function deliveryWord(status: unknown) {
   if (['not-requested', 'not_requested'].includes(word)) return 'Not requested'
   return capital(text(status))
 }
-const compact = (n: number) =>
-  new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 }).format(n)
+const compactFormat = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 })
+const compact = (n: number) => compactFormat.format(n)
 function tokens(run: Data, cache = false) {
   const usage = record(run.usage)
   if (typeof usage.total_tokens !== 'number') return ''

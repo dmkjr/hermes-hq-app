@@ -72,7 +72,8 @@ fun GroupsPage(
             val recordings = if (sample == null) audio else RoomAudio(api, samples = sample.audio) {
                 client === api && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
             }
-            GroupHub(gateway, scope, storage, profile, demo, recordings) { text -> insert(text) }
+            GroupHub(gateway, scope, storage, profile, demo, recordings,
+                onRoomsChanged = { com.hqbot.android.invalidateGatewayRooms(api.accountId) }) { text -> insert(text) }
         }
         val clock = com.hqbot.android.LocalMuteClock.current
         com.hqbot.android.LocalHostedInbox.current?.Attach(api.accountId, h)
@@ -126,14 +127,29 @@ fun GroupsPage(
             else h.notice = "That room is no longer available on this gateway."
             handled()
         }
-        LaunchedEffect(h, h.foreground, h.room?.key) {
-            while (isActive && h.foreground) {
-                delay(when {
-                    !h.hasRoom -> 30_000L
-                    h.current?.working == true || h.current?.pending == true -> 2_000L
-                    else -> 6_000L
-                })
-                if (!h.stale && !h.busy && !h.reading && h.panel == null) h.refresh(silent = true)
+        LaunchedEffect(h, h.foreground, h.room?.key, h.panel == null) {
+            if (!h.foreground || h.panel != null) return@LaunchedEffect
+            var idlePolls = 0
+            var lastVersion = h.current?.let { it.room.updated to it.entries.size }
+            while (isActive && h.foreground && h.panel == null) {
+                val active = h.current?.working == true || h.current?.pending == true
+                val version = h.current?.let { it.room.updated to it.entries.size }
+                if (active || version != lastVersion) {
+                    idlePolls = 0
+                    lastVersion = version
+                }
+                val intervalMs = when {
+                    !h.hasRoom -> 60_000L
+                    active -> 4_000L
+                    idlePolls == 0 -> 15_000L
+                    idlePolls == 1 -> 30_000L
+                    else -> 60_000L
+                }
+                delay(intervalMs)
+                if (!h.stale && !h.busy && !h.reading && h.panel == null) {
+                    h.refresh(silent = true)
+                    if (!active && h.hasRoom) idlePolls++
+                }
             }
         }
 

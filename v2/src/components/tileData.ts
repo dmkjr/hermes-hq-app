@@ -106,26 +106,46 @@ async function liveData(profile: string, data: Dashboard, usage?: TileUsage): Pr
 }
 
 // Combine simultaneous grid/dialog reads and limit load when revealing a page.
+const TILE_READ_CONCURRENCY = 3
 const queue: (() => void)[] = []
 let running = 0
 const pending = new Map<string, { task: Promise<ReadResult>; waiting: Set<() => boolean> }>()
 function drain() {
-  while (running < 3 && queue.length) queue.shift()!()
+  while (running < TILE_READ_CONCURRENCY && queue.length) queue.shift()!()
 }
-export async function readTile(pin: Tile, wanted: () => boolean, quiet = false) {
-  const file = await window.hq.call('tilePreview', { ...tileReference(pin), ...(quiet && { quiet }) })
-  if (!wanted()) throw Error('Preview closed.')
-  let data: Dashboard | undefined
-  if (file.type === 'text' && /\.html?$/i.test(file.name)) {
-    const template = document.createElement('template')
-    template.innerHTML = file.data || ''
-    data = embeddedData(template.content, pin.label)
-  } else if (file.type === 'text' && /\.tile\.json$/i.test(file.name)) data = parseDashboard(file.data || '')
-  if (data?.live) {
-    if (!file.managedTile) throw Error('Choose Add Tile and select a live data source to connect a local Bot or gateway.')
-    data = await liveData(pin.profile, data, file.usage)
-  }
-  return { file, data, checked: Date.now() }
+function withTileSlot<T>(task: () => Promise<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const start = () => {
+      running++
+      Promise.resolve()
+        .then(task)
+        .then(resolve, reject)
+        .finally(() => {
+          running--
+          drain()
+        })
+    }
+    if (running < TILE_READ_CONCURRENCY) start()
+    else queue.push(start)
+  })
+}
+export function readTile(pin: Tile, wanted: () => boolean, quiet = false) {
+  return withTileSlot(async () => {
+    if (!wanted()) throw Error('Preview closed.')
+    const file = await window.hq.call('tilePreview', { ...tileReference(pin), ...(quiet && { quiet }) })
+    if (!wanted()) throw Error('Preview closed.')
+    let data: Dashboard | undefined
+    if (file.type === 'text' && /\.html?$/i.test(file.name)) {
+      const template = document.createElement('template')
+      template.innerHTML = file.data || ''
+      data = embeddedData(template.content, pin.label)
+    } else if (file.type === 'text' && /\.tile\.json$/i.test(file.name)) data = parseDashboard(file.data || '')
+    if (data?.live) {
+      if (!file.managedTile) throw Error('Choose Add Tile and select a live data source to connect a local Bot or gateway.')
+      data = await liveData(pin.profile, data, file.usage)
+    }
+    return { file, data, checked: Date.now() }
+  })
 }
 type ReadResult = Awaited<ReturnType<typeof readTile>>
 function queued(key: string, pin: Tile, active: () => boolean) {
@@ -135,20 +155,11 @@ function queued(key: string, pin: Tile, active: () => boolean) {
     return current.task
   }
   const waiting = new Set([active])
-  const task = new Promise<ReadResult>((resolve, reject) => {
-    queue.push(() => {
-      running++
-      const wanted = () => [...waiting].some((visible) => visible())
-      if (!wanted()) reject(Error('Preview closed.'))
-      else readTile(pin, wanted).then(resolve, reject)
-    })
-  }).finally(() => {
-    running--
+  const wanted = () => [...waiting].some((visible) => visible())
+  const task = readTile(pin, wanted).finally(() => {
     pending.delete(key)
-    drain()
   })
   pending.set(key, { task, waiting })
-  drain()
   return task
 }
 type Reading = { key: string; result?: ReadResult; loading: boolean; error?: string; failures: number }

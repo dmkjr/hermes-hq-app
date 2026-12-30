@@ -44,14 +44,17 @@ export function gatewayLog() {
     warning: ClawWord | undefined,
     cursor: number | undefined,
     next = 0,
-    entries: ClawLogEntry[] = []
+    entries: ClawLogEntry[] = [],
+    sentStamp = ''
   return async (p: Page) => {
-    if (p.wire.epoch !== epoch) {
+    const epochChanged = p.wire.epoch !== epoch
+    if (epochChanged) {
       epoch = p.wire.epoch
       file = ''
       warning = undefined
       cursor = undefined
       entries = []
+      sentStamp = ''
     }
     const result = await p.call('logs.tail', {
       limit: 500,
@@ -69,9 +72,19 @@ export function gatewayLog() {
     else if (result.truncated === true) warning = ['Log response truncated; showing newest lines.']
     file = name
     cursor = typeof result.cursor === 'number' ? result.cursor : undefined
-    entries = entries.concat(strings(result.lines).map((line) => parseLog(line, next++))).slice(-logBuffer)
+    const added = strings(result.lines)
+    if (added.length) {
+      entries = entries.concat(added.map((line) => parseLog(line, next++))).slice(-logBuffer)
+    }
     // The iPhone's live tail.
     p.refreshAfter = 2000
+    const warningText = warning ? (Array.isArray(warning) ? warning.join('\x1f') : warning) : ''
+    const stamp = `${epoch}\0${file}\0${next}\0${entries.length}\0${warningText}`
+    if (p.canSkipUnchanged && !fresh && !epochChanged && !added.length && stamp === sentStamp) {
+      p.unchanged = true
+      return
+    }
+    sentStamp = stamp
     const held = entries
     const chosen = (v: Values) => matchingLog(held, v.query, chosenLevels(v))
     p.log = {
@@ -121,23 +134,35 @@ export function gatewayLog() {
     }
   }
 }
+const formattedEventEntries = new WeakMap<object, ClawLogEntry>()
 export function eventLog(p: Page) {
   p.refreshAfter = 5000
   const events = p.wire.recentEvents?.() ?? []
+  const stamp = `${p.wire.epoch}:${events.length}:${events[0]?.id ?? -1}:${events.at(-1)?.id ?? -1}`
+  if (p.canSkipUnchanged && p.visit.get('eventLogStamp') === stamp) {
+    p.unchanged = true
+    return
+  }
+  p.visit.set('eventLogStamp', stamp)
   p.log = {
     // Event numbers start over with a new connection, and so does what was cleared.
     key: 'events:' + p.wire.epoch,
     kind: 'events',
     entries: events
       .map((e): ClawLogEntry => {
-        const compact = JSON.stringify(e.payload ?? {})
-        return {
-          id: e.id,
-          at: new Date(e.at).toISOString(),
-          source: safe(e.name),
-          text: safe(compact.length > 220 ? compact.slice(0, 220) + '…' : compact),
-          raw: pretty(e.payload ?? {}).slice(0, 32000),
+        let entry = formattedEventEntries.get(e)
+        if (!entry) {
+          const compact = JSON.stringify(e.payload ?? {})
+          entry = {
+            id: e.id,
+            at: new Date(e.at).toISOString(),
+            source: safe(e.name),
+            text: safe(compact.length > 220 ? compact.slice(0, 220) + '…' : compact),
+            raw: pretty(e.payload ?? {}).slice(0, 32000),
+          }
+          formattedEventEntries.set(e, entry)
         }
+        return entry
       })
       .reverse(),
   }

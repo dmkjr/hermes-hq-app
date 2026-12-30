@@ -1,5 +1,5 @@
 import type { ClawJobRequest, ClawJobResult, ClawJobRun } from '../../src/shared/clawTools'
-import { jobID, jobList, jobOwner, jobTitle } from './cron'
+import { cronContext, invalidateJobList, jobID, jobList, jobOwner, jobTitle } from './cron'
 import { at, label, rows, safe, text, validKey, type Data } from './fields'
 import type { Page } from './page'
 
@@ -16,7 +16,7 @@ async function owners(p: Page, jobs: Data[]) {
 }
 async function choices(p: Page) {
   if (!p.can('cron.list')) return []
-  const jobs = await jobList(p.call.bind(p))
+  const jobs = await jobList(p.call.bind(p), undefined, cronContext(p))
   const owner = await owners(p, jobs)
   return jobs.flatMap((job) => {
     const id = jobID(job),
@@ -88,6 +88,7 @@ async function run(p: Page, id: string, wait: boolean): Promise<ClawJobResult> {
     !(answer.ran === true || answer.queued === true || answer.ok === true)
   )
     throw Error(refused)
+  invalidateJobList(p.wire.scope ?? p.scope ?? p.wire)
   const runId = text(answer.runId) || undefined
   return {
     name: safe(jobTitle(job), 160) || id,

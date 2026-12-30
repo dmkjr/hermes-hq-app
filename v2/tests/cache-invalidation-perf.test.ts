@@ -128,6 +128,11 @@ test('sidebar discovery opt-out falls back once per legacy connection and leaves
   const read = (profile: string) => service.rpc(profile, 'projects.tree', params)
   const requests = (profile: string) => latestClient(profile).calls.map(c => c.params)
   await Promise.all([read('jasper'), read('jasper')])
+  // Immediate follow-up hits short-TTL project-sessions ReadCache with zero extra RPCs.
+  await read('jasper')
+  assert.deepEqual(requests('jasper'), [params, { preview_limit: 1 }])
+  // After invalidation, legacy fallback still remembers the rejected param for this connection.
+  latestClient('jasper').emit('event', { type: 'sessions.changed', session_id: 's1', payload: {} })
   await read('jasper')
   assert.deepEqual(requests('jasper'), [params, { preview_limit: 1 }, { preview_limit: 1 }])
   await read('atlas')

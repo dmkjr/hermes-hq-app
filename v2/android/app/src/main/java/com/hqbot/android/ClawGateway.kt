@@ -12,6 +12,11 @@ import com.hqbot.android.claw.ClawUsage
 import com.hqbot.android.claw.isAccountError
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import org.json.JSONObject
 import java.io.Closeable
 import java.util.concurrent.ConcurrentHashMap
@@ -214,68 +219,105 @@ internal class ClawGateway(override val accountId: String, override val profile:
         }
     }
 
-    override suspend fun sessions(): List<ThreadRef> {
-        val all = mutableListOf<ThreadRef>()
-        for (bot in account.agents) {
-            val sessions = chat.sessions(bot).sessions
-            all += sessions.map { it.thread() }
-            if (sessions.none { it.key == bot.mainKey }) all += ThreadRef(bot.id, bot.mainKey, "Bot Chat", bot.preview, bot.lastActiveMs)
-        }
-        return all.distinctBy { it.key }.sortedByDescending { it.updated }
+    override suspend fun sessions(): List<ThreadRef> = coroutineScope {
+        val gate = Semaphore(3)
+        val perBot = account.agents.map { bot ->
+            async {
+                gate.withPermit {
+                    val sessions = chat.sessions(bot).sessions
+                    buildList {
+                        addAll(sessions.map { it.thread() })
+                        if (sessions.none { it.key == bot.mainKey }) {
+                            add(ThreadRef(bot.id, bot.mainKey, "Bot Chat", bot.preview, bot.lastActiveMs))
+                        }
+                    }
+                }
+            }
+        }.awaitAll()
+        perBot.flatten().distinctBy { it.key }.sortedByDescending { it.updated }
     }
-    suspend fun syncSessions(previous: List<ThreadRef>): Pair<List<ThreadRef>, List<String>> {
+    suspend fun syncSessions(previous: List<ThreadRef>): Pair<List<ThreadRef>, List<String>> = coroutineScope {
+        val gate = Semaphore(3)
+        data class SyncOutcome(val bot: ClawBot, val threads: List<ThreadRef>, val error: Exception?)
+        val outcomes = account.agents.map { bot ->
+            async {
+                gate.withPermit {
+                    try {
+                        val sessions = chat.sessions(bot, filter = ClawFilter.DIRECTORY).sessions
+                        val rows = buildList {
+                            addAll(sessions.map { it.thread() })
+                            if (sessions.none { it.key == bot.mainKey }) {
+                                add(ThreadRef(bot.id, bot.mainKey, "Bot Chat", bot.preview, bot.lastActiveMs))
+                            }
+                        }
+                        SyncOutcome(bot, rows, null)
+                    } catch (e: TimeoutCancellationException) {
+                        val kept = previous.filter { it.profile == bot.id }.map { it.copy(activity = "") }
+                        val fallback = kept.ifEmpty { listOf(ThreadRef(bot.id, bot.mainKey, "Bot Chat", bot.preview, bot.lastActiveMs)) }
+                        SyncOutcome(bot, fallback, e)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: ClawException) {
+                        if (e.isAccountError()) throw e
+                        val kept = previous.filter { it.profile == bot.id }.map { it.copy(activity = "") }
+                        val fallback = kept.ifEmpty { listOf(ThreadRef(bot.id, bot.mainKey, "Bot Chat", bot.preview, bot.lastActiveMs)) }
+                        SyncOutcome(bot, fallback, e)
+                    }
+                }
+            }
+        }.awaitAll()
         val all = mutableListOf<ThreadRef>()
         val failed = mutableListOf<String>()
         var anySucceeded = false
         var firstError: Exception? = null
-        for (bot in account.agents) {
-            val sessions = try {
-                chat.sessions(bot, filter = ClawFilter.DIRECTORY).sessions.also { anySucceeded = true }
-            } catch (e: TimeoutCancellationException) {
-                if (firstError == null) firstError = e
-                failed += bot.name.ifBlank { bot.id }
-                val kept = previous.filter { it.profile == bot.id }.map { it.copy(activity = "") }
-                all += kept.ifEmpty { listOf(ThreadRef(bot.id, bot.mainKey, "Bot Chat", bot.preview, bot.lastActiveMs)) }
-                continue
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: ClawException) {
-                if (e.isAccountError()) throw e
-                if (firstError == null) firstError = e
-                failed += bot.name.ifBlank { bot.id }
-                val kept = previous.filter { it.profile == bot.id }.map { it.copy(activity = "") }
-                all += kept.ifEmpty { listOf(ThreadRef(bot.id, bot.mainKey, "Bot Chat", bot.preview, bot.lastActiveMs)) }
-                continue
+        for (outcome in outcomes) {
+            if (outcome.error != null) {
+                if (firstError == null) firstError = outcome.error
+                failed += outcome.bot.name.ifBlank { outcome.bot.id }
+            } else {
+                anySucceeded = true
             }
-            all += sessions.map { it.thread() }
-            if (sessions.none { it.key == bot.mainKey }) all += ThreadRef(bot.id, bot.mainKey, "Bot Chat", bot.preview, bot.lastActiveMs)
+            all += outcome.threads
         }
         if (!anySucceeded && firstError != null) throw firstError
-        return all.distinctBy { it.key }.sortedByDescending { it.updated } to failed
+        all.distinctBy { it.key }.sortedByDescending { it.updated } to failed
     }
-    suspend fun archivedSessions(offsets: Map<String, Int> = emptyMap()): Pair<List<ThreadRef>, Map<String, Int>> {
+    suspend fun archivedSessions(offsets: Map<String, Int> = emptyMap()): Pair<List<ThreadRef>, Map<String, Int>> = coroutineScope {
+        val gate = Semaphore(3)
+        val targets = account.agents.mapNotNull { bot ->
+            val offset = offsets[bot.id] ?: if (offsets.isEmpty()) 0 else return@mapNotNull null
+            bot to offset
+        }
+        val pages = targets.map { (bot, offset) ->
+            async {
+                gate.withPermit {
+                    bot.id to chat.sessions(bot, offset = offset, filter = ClawFilter.ARCHIVED)
+                }
+            }
+        }.awaitAll()
         val rows = mutableListOf<ThreadRef>()
         val nextOffsets = linkedMapOf<String, Int>()
-        for (bot in account.agents) {
-            val offset = offsets[bot.id] ?: if (offsets.isEmpty()) 0 else continue
-            val page = chat.sessions(bot, offset = offset, filter = ClawFilter.ARCHIVED)
+        for ((botId, page) in pages) {
             rows += page.sessions.map { it.thread().copy(archived = true) }
-            page.nextOffset?.let { nextOffsets[bot.id] = it }
+            page.nextOffset?.let { nextOffsets[botId] = it }
         }
-        return rows.distinctBy { it.key }.sortedByDescending { it.updated } to nextOffsets
+        rows.distinctBy { it.key }.sortedByDescending { it.updated } to nextOffsets
     }
-    suspend fun search(query: String): List<ThreadRef> {
-        val hits = mutableListOf<ThreadRef>()
-        for (bot in account.agents) {
-            val page = try {
-                chat.sessions(bot, offset = 0, query = query, filter = ClawFilter.STORED)
-            } catch (e: ClawException) {
-                if (e.isAccountError() || e.code == "TIMEOUT") throw e
-                continue
+    suspend fun search(query: String): List<ThreadRef> = coroutineScope {
+        val gate = Semaphore(3)
+        val perBot = account.agents.map { bot ->
+            async {
+                gate.withPermit {
+                    try {
+                        chat.sessions(bot, offset = 0, query = query, filter = ClawFilter.STORED).sessions.map { it.thread() }
+                    } catch (e: ClawException) {
+                        if (e.isAccountError() || e.code == "TIMEOUT") throw e
+                        emptyList()
+                    }
+                }
             }
-            hits += page.sessions.map { it.thread() }
-        }
-        return hits.distinctBy { it.key }
+        }.awaitAll()
+        perBot.flatten().distinctBy { it.key }
     }
     private fun ClawHistory.rows() = toBubbles()
     override suspend fun open(thread: ThreadRef, draft: Draft): ChatSnapshot {

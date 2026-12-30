@@ -26,6 +26,7 @@ import type { Message, Receipt } from './shared/types'
 import { finishFavorite, rememberFavorite } from './favoriteTiles'
 import { keepAfter, keepMade, makerFinished } from './tileVersions'
 import { get, interrupt, pref, send, set, toast, useHQ } from './store'
+import { startVisibleInterval } from './useVisibleInterval'
 import {
   dropTile,
   forgetTile,
@@ -361,22 +362,23 @@ async function settle(id: string, live: boolean) {
   }
 }
 
-let timer: ReturnType<typeof setInterval> | undefined
+let stopTimer: (() => void) | undefined
+function pollMakers() {
+  if (get().status !== 'online' || get().host?.readOnly) return
+  for (const req of pendingTiles())
+    if (req.maker && req.sid && !working(req) && (req.maker.gateway || '') === gateway()) {
+      const held = get().threads[makerThread(req) ?? '']
+      void settle(req.id, !!held && !held.cachedAt && tileTurn(held.rows, req.id).found)
+    }
+}
 function watch() {
   const makers = pendingTiles().some((req) => req.maker && !useTileMakers.getState().outcomes[req.id])
   if (!makers) {
-    clearInterval(timer)
-    timer = undefined
+    stopTimer?.()
+    stopTimer = undefined
     return
   }
-  timer ??= setInterval(() => {
-    if (get().status !== 'online' || get().host?.readOnly) return
-    for (const req of pendingTiles())
-      if (req.maker && req.sid && !working(req) && (req.maker.gateway || '') === gateway()) {
-        const held = get().threads[makerThread(req) ?? '']
-        void settle(req.id, !!held && !held.cachedAt && tileTurn(held.rows, req.id).found)
-      }
-  }, 12_000)
+  stopTimer ??= startVisibleInterval(pollMakers, 12_000, { runOnVisible: true })
 }
 if (typeof window !== 'undefined') {
   subscribeTiles(watch)

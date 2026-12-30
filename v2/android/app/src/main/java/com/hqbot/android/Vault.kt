@@ -4,6 +4,8 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.AtomicFile
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.io.File
 import java.io.FileNotFoundException
@@ -106,5 +108,73 @@ internal class Vault(context: Context) : LocalStore {
     @Synchronized override fun removeAccount(account: String) {
         require(account != "directory" && '/' !in account && account.isNotBlank())
         File(root, digest(account)).deleteRecursively()
+    }
+}
+
+/** Coalesces redundant pending writes per key on the ordered store dispatcher while building JSON
+ * off the main thread and honoring explicit delete / account-removal barriers. */
+internal class CoalescedStoreWriter(
+    private val scope: CoroutineScope,
+    private val disk: LocalStore,
+    private val onError: (String, Exception) -> Unit = { _, _ -> },
+) {
+    private class Entry(var build: () -> JSONObject?, var cancelled: Boolean = false)
+
+    private val lock = Any()
+    private val pending = LinkedHashMap<String, Entry>()
+
+    fun enqueue(key: String, build: () -> JSONObject?) {
+        val launched = synchronized(lock) {
+            val existing = pending[key]
+            if (existing != null) {
+                existing.build = build
+                null
+            } else {
+                Entry(build).also { pending[key] = it }
+            }
+        }
+        if (launched != null) {
+            scope.launch { drain(key, launched) }
+        }
+    }
+
+    /** Cancel any pending queued write for [key] before a direct full-overwrite write on `storeDispatcher`. */
+    fun drop(key: String) {
+        synchronized(lock) {
+            pending.remove(key)?.cancelled = true
+        }
+    }
+
+    /** Stop coalescing future writes into an existing queued write before a direct read-modify-write on `storeDispatcher`. */
+    fun barrier(key: String) {
+        synchronized(lock) {
+            pending.remove(key)
+        }
+    }
+
+    fun dropPrefix(prefix: String) {
+        synchronized(lock) {
+            val it = pending.entries.iterator()
+            while (it.hasNext()) {
+                val entry = it.next()
+                if (entry.key.startsWith(prefix)) {
+                    entry.value.cancelled = true
+                    it.remove()
+                }
+            }
+        }
+    }
+
+    private fun drain(key: String, entry: Entry) {
+        val build = synchronized(lock) {
+            if (entry.cancelled) return
+            if (pending[key] === entry) pending.remove(key)
+            entry.build
+        }
+        try {
+            disk.saveChatRecord(key, build())
+        } catch (e: Exception) {
+            onError(key, e)
+        }
     }
 }

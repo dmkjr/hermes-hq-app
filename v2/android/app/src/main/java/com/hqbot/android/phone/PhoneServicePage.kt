@@ -17,6 +17,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.paneTitle
@@ -204,9 +205,15 @@ internal fun PhoneServicePage(
             is PhoneEntry.NewCall -> if (page.proposal != null) "Proposed call" else "New phone call"
             is PhoneEntry.Detail -> "Phone call"
         }
+        val windowFocused = LocalWindowInfo.current.isWindowFocused
+        LaunchedEffect(model, windowFocused) {
+            if (windowFocused) model.notifyAccessChanged()
+        }
         DisposableEffect(ui, lifecycle) {
             val observer = LifecycleEventObserver { _, event ->
-                if (event == Lifecycle.Event.ON_PAUSE) {
+                if (event == Lifecycle.Event.ON_RESUME) {
+                    model.notifyAccessChanged()
+                } else if (event == Lifecycle.Event.ON_PAUSE) {
                     confirmedPrompt = null
                     ui.dismissReview()
                     ui.prompt = null

@@ -9,6 +9,7 @@ import { DiscardDictation } from './DiscardDictation'
 import { threadMeta } from '../threadViews'
 import { useShallow } from 'zustand/react/shallow'
 import {
+  memo,
   useSyncExternalStore,
   useEffect,
   useEffectEvent,
@@ -45,6 +46,7 @@ import {
   X,
 } from 'lucide-react'
 import type { Bot, Thread } from '../shared/types'
+import { emptyThread } from '../shared/messages'
 import { waitingForFiles } from '../continuity'
 import {
   addFiles,
@@ -78,6 +80,7 @@ import { ThreadRoute } from './Threads'
 import { busyDestination, moveToThread } from '../sideThreads'
 import { Prompt, Queue } from './Prompts'
 import { LateAnswer } from './LateAnswer'
+import { useLate, watchLate } from '../lateAnswers'
 import { VerificationCode } from './VerificationCode'
 import { TalkMenu } from './LiveVoicePicker'
 import { typedStop } from '../typedStop'
@@ -115,6 +118,26 @@ import { usePromptSuggestion } from './PromptSuggestion'
 import { SelectionQuoteBar, type SelectedQuote } from './SelectionQuoteBar'
 import { appendSelectionQuote } from '../shared/selectionQuotes'
 
+let lateWatchState: 'idle' | 'watching' | 'handedOff' = 'idle'
+let lateStop: (() => void) | undefined
+function LateAnswerSlot({ chatKey }: { chatKey: string }) {
+  const hasLate = useLate((s) => !!s.late[chatKey])
+  useEffect(() => {
+    if (hasLate) {
+      lateStop?.()
+      lateStop = undefined
+      lateWatchState = 'handedOff'
+      return
+    }
+    if (lateWatchState === 'idle') {
+      lateWatchState = 'watching'
+      lateStop = watchLate()
+    }
+  }, [hasLate])
+  if (!hasLate) return null
+  return <LateAnswer chatKey={chatKey} />
+}
+
 function Waveform({ ref }: { ref: Ref<(value: number) => void> }) {
   const [volume, level] = useState(0)
   useImperativeHandle(ref, () => level, [])
@@ -127,18 +150,23 @@ function Waveform({ ref }: { ref: Ref<(value: number) => void> }) {
   )
 }
 
-export function Composer({
-  t: frame,
-  bot,
-  chatKey,
-  starting = false,
-}: {
-  t: Thread
-  bot: Bot
-  chatKey?: string
-  starting?: boolean
-}) {
-  const prefs = useHQ(
+export const Composer = memo(
+  function Composer({
+    t: frame,
+    bot,
+    chatKey,
+    starting = false,
+  }: {
+    t?: Thread
+    bot: Bot
+    chatKey?: string
+    starting?: boolean
+  }) {
+    const key = useHQ((s) => chatKey ?? s.key)
+    const meta = useHQ((s) => threadMeta(s)[key])
+    const hasThread = !!(meta ?? frame)
+    const base = useMemo(() => meta ?? frame ?? emptyThread(bot.id), [meta, frame, bot.id])
+    const prefs = useHQ(
     useShallow((s) => ({
       spellcheck: s.prefs.spellcheck,
       commandSend: s.prefs.commandSend,
@@ -154,7 +182,9 @@ export function Composer({
       mode: sendMode(s.prefs),
     })),
   )
-  const local = useHQ((s) => !!s.host && !isRemote(s.host))
+  const host = useHQ((s) => s.host)
+  const gatewayTabId = useHQ((s) => s.gatewayTabs?.id)
+  const local = !!host && !isRemote(host)
   const input = useRef<HTMLTextAreaElement>(null)
   const pull = useRef({ at: 0, distance: 0 })
   const [menu, openMenu] = useState<MenuPoint>()
@@ -176,22 +206,20 @@ export function Composer({
   const [held, showHold] = useState<'hold' | 'cancel'>()
   const sendHeld = useRef(false)
   const [discarding, askDiscard] = useState('')
-  const key = chatKey ?? get().key
-  const meta = useHQ((s) => threadMeta(s)[key])
   const draft = useHQ((s) => s.threads[key]?.draft)
   const liveRows = useHQ((s) => {
     const cur = s.threads[key]
     return cur && (cur.prompts.length || cur.queued.length || bot.members) ? cur.rows : undefined
   })
   const t = useMemo(() => {
-    const base = meta ?? frame
     const nextDraft = draft ?? base.draft
     if (!liveRows && base.draft === nextDraft) return base
     return { ...base, draft: nextDraft, ...(liveRows ? { rows: liveRows } : {}) }
-  }, [meta, draft, liveRows, frame])
+  }, [base, draft, liveRows])
   const owner = useGatewayScope()
-  const selectionOwner = useHQ((s) =>
-    gatewayScope(s.host && { ...s.host, readOnly: false }, s.gatewayTabs?.id),
+  const selectionOwner = useMemo(
+    () => gatewayScope(host && { ...host, readOnly: false }, gatewayTabId),
+    [host, gatewayTabId],
   )
   const takeKey = memoScope(owner, key, t.profile, t.sid)
   const savedMemo = useSyncExternalStore(memoRecovery.subscribe, () => memoRecovery.has(takeKey))
@@ -886,6 +914,7 @@ export function Composer({
     }
     return true
   }
+  if (!hasThread) return null
   return (
     <div className="composer-container">
       <SelectionQuoteBar
@@ -949,7 +978,7 @@ export function Composer({
         />
       )}
       {bot.members && <GroupDecisions t={t} bot={bot} chatKey={key} />}
-      <LateAnswer chatKey={key} />
+      <LateAnswerSlot chatKey={key} />
       <VerificationCode chatKey={key} />
       <Outbox chatKey={key} />
       <Queue key={key} t={t} chatKey={key} />
@@ -1365,4 +1394,10 @@ export function Composer({
       {menu && <Menu at={menu} items={plus} close={() => openMenu(undefined)} />}
     </div>
   )
-}
+},
+  (prev, next) =>
+    prev.bot === next.bot &&
+    prev.chatKey === next.chatKey &&
+    prev.starting === next.starting &&
+    (prev.t === next.t || (!!prev.t === !!next.t && !!get().threads[prev.chatKey ?? get().key])),
+)

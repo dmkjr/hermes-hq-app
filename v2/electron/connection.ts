@@ -91,10 +91,52 @@ function uniqueNonEmpty(entries: (string | undefined)[]): string[] {
   return out
 }
 
-export function localCommand() {
+const LOCAL_COMMAND_TTL_MS = 30_000
+type LocalCommandCacheEntry = {
+  key: string
+  expiresAt: number
+  bin: string
+  pathString: string
+  cwd: string
+  shadowedBeforeMatch: string[]
+}
+let localCommandCache: LocalCommandCacheEntry | undefined
+
+export function clearLocalCommandCache(): void {
+  localCommandCache = undefined
+}
+
+function isRegularFile(path: string): boolean {
+  try {
+    return statSync(path).isFile()
+  } catch {
+    return false
+  }
+}
+
+function resolveLocalCommand(fresh = false) {
   const home = homedir()
   const loginDirs = hydratedHome === home ? hydratedPathDirs : []
-  const envPathEntries = process.env.PATH ? process.env.PATH.split(delimiter) : []
+  const envPath = process.env.PATH ?? ''
+  const override = process.env.HQ_BOT_HERMES ?? ''
+  const hermesHomeEnv = process.env.HERMES_HOME ?? ''
+  const localAppData = process.platform === 'win32' ? (process.env.LOCALAPPDATA ?? '') : ''
+  const key = JSON.stringify([home, envPath, override, hermesHomeEnv, localAppData, loginDirs])
+  const now = Date.now()
+  if (
+    !fresh &&
+    localCommandCache &&
+    localCommandCache.key === key &&
+    localCommandCache.expiresAt > now &&
+    !localCommandCache.shadowedBeforeMatch.some((candidate) => isExecutableFile(candidate))
+  ) {
+    return {
+      bin: localCommandCache.bin,
+      env: { ...process.env, PATH: localCommandCache.pathString },
+      cwd: localCommandCache.cwd,
+    }
+  }
+  const envPathEntries = envPath ? envPath.split(delimiter) : []
   const pathEntries = uniqueNonEmpty([
     ...candidateBinDirs(home),
     ...loginDirs,
@@ -107,15 +149,38 @@ export function localCommand() {
     process.platform === 'win32' ? join(hermesHomeDir(), 'bin') : undefined,
   ])
   const program = process.platform === 'win32' ? 'hermes.exe' : 'hermes'
-  const bin =
-    process.env.HQ_BOT_HERMES ||
-    pathEntries.map((dir) => resolve(home, dir, program)).find((candidate) => isExecutableFile(candidate)) ||
-    'hermes'
+  const shadowedBeforeMatch: string[] = []
+  let bin = override
+  if (!bin) {
+    for (const dir of pathEntries) {
+      const candidate = resolve(home, dir, program)
+      if (isExecutableFile(candidate)) {
+        bin = candidate
+        break
+      }
+      // Track rare non-executable shadowing files ahead of the match so chmod +x invalidates cleanly.
+      if (isRegularFile(candidate)) shadowedBeforeMatch.push(candidate)
+    }
+    if (!bin) bin = 'hermes'
+  }
+  const pathString = pathEntries.join(delimiter)
+  localCommandCache = {
+    key,
+    expiresAt: now + LOCAL_COMMAND_TTL_MS,
+    bin,
+    pathString,
+    cwd: home,
+    shadowedBeforeMatch,
+  }
   const env = {
     ...process.env,
-    PATH: pathEntries.join(delimiter),
+    PATH: pathString,
   }
   return { bin, env, cwd: home }
+}
+
+export function localCommand() {
+  return resolveLocalCommand(false)
 }
 
 function parseAllowlistedShellEnv(stdout: string): { pathDirs: string[]; hermesHome?: string } {
@@ -202,9 +267,11 @@ export async function hydrateMacLoginEnv(options?: {
     if (pathDirs.length) {
       hydratedHome = home
       hydratedPathDirs = uniqueNonEmpty([...hydratedPathDirs, ...pathDirs])
+      clearLocalCommandCache()
     }
     if (hermesHome && !process.env.HERMES_HOME) {
       process.env.HERMES_HOME = hermesHome
+      clearLocalCommandCache()
     }
   }
 
@@ -231,12 +298,13 @@ export async function hydrateMacLoginEnv(options?: {
 export function resetHydratedMacLoginEnv(): void {
   hydratedHome = undefined
   hydratedPathDirs = []
+  clearLocalCommandCache()
 }
 
 // Recheck the same locations as attach after installation. The renderer only
 // needs to know which instructions to show, never the user's path or environment.
 export function localInstallation() {
-  const { bin, env, cwd } = localCommand()
+  const { bin, env, cwd } = resolveLocalCommand(true)
   const paths = isAbsolute(bin)
     ? [bin]
     : env.PATH.split(delimiter)
@@ -415,6 +483,17 @@ function releaseGrant() {
   const next = grantWaiters.shift()
   if (next) next()
   else activeGrants = Math.max(0, activeGrants - 1)
+}
+
+/** Shared bounded concurrency slot (<= 4) for local Hermes attach & ticket subprocesses. */
+export async function withLocalGrantSlot<T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  await acquireGrant(signal)
+  try {
+    signal?.throwIfAborted()
+    return await work()
+  } finally {
+    releaseGrant()
+  }
 }
 
 class InvalidLocalConnectionError extends Error {}

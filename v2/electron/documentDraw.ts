@@ -1,7 +1,9 @@
-import { BrowserWindow, session } from 'electron'
-import { randomUUID } from 'node:crypto'
+import { BrowserWindow } from 'electron'
 import { readFile, stat } from 'node:fs/promises'
 import { extname, join } from 'node:path'
+import { blockSessionDownloads, PartitionPool } from './tileWindow'
+
+const documentPool = new PartitionPool('hq-document-')
 
 const largest = 40 * 1024 * 1024
 const sealedPage = `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; font-src data: blob:; base-uri 'none'; form-action 'none'"><style>html,body{margin:0;background:#fff;overflow:hidden}</style><body></body>`
@@ -25,10 +27,10 @@ export async function drawDocument(path: string): Promise<string | undefined> {
   const kind = extname(path).slice(1).toLowerCase()
   script ??= readFile(join(__dirname, 'document-page.js'), 'utf8')
   const [code, data] = await Promise.all([script, readFile(path, 'base64')])
-  const sealed = session.fromPartition('hq-document-' + randomUUID(), { cache: false })
+  const { session: sealed, release } = await documentPool.acquire()
   sealed.setPermissionCheckHandler(() => false)
   sealed.setPermissionRequestHandler((_web, _permission, reply) => reply(false))
-  sealed.on('will-download', (event) => event.preventDefault())
+  blockSessionDownloads(sealed)
   sealed.webRequest.onBeforeRequest((details, done) => done({ cancel: !/^(?:data|blob):/.test(details.url) }))
   const window = new BrowserWindow({
     show: false, width: 820, height: 1160, frame: false, skipTaskbar: true,
@@ -76,5 +78,6 @@ export async function drawDocument(path: string): Promise<string | undefined> {
     clearTimeout(timer)
     sealed.webRequest.onBeforeRequest(null)
     if (!window.isDestroyed()) window.destroy()
+    release()
   }
 }

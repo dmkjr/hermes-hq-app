@@ -6,6 +6,7 @@ import { label, safe, text, type Data } from './fields'
 import type { Page } from './page'
 
 const keep = 120
+const maxNames = 500
 const linger = 300000
 const number = (value: unknown) => (typeof value === 'number' && Number.isFinite(value) ? value : 0)
 export function toolStatus(data: Data, phase: string): ClawToolEvent['status'] {
@@ -32,7 +33,11 @@ export class ToolFeed {
   private off?: () => void
   private names = new Map<string, string>()
   name(sessions: Iterable<readonly [string, string]>) {
-    for (const [key, words] of sessions) this.names.set(key, safe(words, 300))
+    for (const [key, words] of sessions) {
+      this.names.delete(key)
+      this.names.set(key, safe(words, 300))
+      if (this.names.size > maxNames) this.names.delete(this.names.keys().next().value!)
+    }
   }
   read(name: string, payload: Data, now = Date.now()): ClawToolEvent | undefined {
     if (name !== 'agent' && name !== 'session.tool') return
@@ -71,7 +76,7 @@ export class ToolFeed {
   private pages = new Set<Page>()
   private epoch = ''
   private latest?: Page
-  private waiting: ClawToolEvent[] = []
+  private waiting = new Map<string, ClawToolEvent>()
   private timer?: ReturnType<typeof setTimeout>
   private rest?: ReturnType<typeof setTimeout>
   private stop() {
@@ -80,13 +85,15 @@ export class ToolFeed {
     clearTimeout(this.timer)
     clearTimeout(this.rest)
     this.timer = this.rest = undefined
-    this.waiting = []
+    this.waiting.clear()
+    this.latest = undefined
+    this.pages.clear()
     this.epoch = ''
   }
   private send() {
     this.timer = undefined
-    const events = this.waiting
-    this.waiting = []
+    const events = [...this.waiting.values()].reverse()
+    this.waiting.clear()
     const page = this.latest
     page?.host.live?.({ page: page.id, data: { kind: 'tools', feed: this.id, events } })
   }
@@ -104,7 +111,9 @@ export class ToolFeed {
         if (name === 'connection.closed') return this.stop()
         const event = this.read(name, payload)
         if (!event) return
-        this.waiting = [event, ...this.waiting.filter((e) => e.id !== event.id)]
+        this.waiting.delete(event.id)
+        this.waiting.set(event.id, event)
+        if (this.waiting.size > keep) this.waiting.delete(this.waiting.keys().next().value!)
         this.timer ??= setTimeout(() => this.send(), 120)
         this.timer.unref()
       })

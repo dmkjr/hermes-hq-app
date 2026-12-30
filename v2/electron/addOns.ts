@@ -92,6 +92,8 @@ export class AddOns {
   private wait: (ms: number) => Promise<void>
   private now: () => number
   private closed = false
+  private wakeFollow?: () => void
+  private offlineSeen = false
   constructor(private host: Host) {
     this.wait = host.wait ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms).unref?.()))
     this.now = host.now ?? Date.now
@@ -154,6 +156,14 @@ export class AddOns {
     this.closed = true
     this.reset()
   }
+  /** Notifies an active restart watcher of connection changes so it avoids busy-polling. */
+  connectionChanged(online: boolean) {
+    if (!online) {
+      this.offlineSeen = true
+      return
+    }
+    this.wakeFollow?.()
+  }
   /** Another sign-in, or a closed window: nothing pending for the old one. */
   reset() {
     this.watch++
@@ -162,6 +172,9 @@ export class AddOns {
     this.run = undefined
     this.installed = undefined
     this.left = undefined
+    this.offlineSeen = false
+    this.wakeFollow?.()
+    this.wakeFollow = undefined
     this.asking?.done({ ok: false })
     this.asking = undefined
   }
@@ -346,18 +359,25 @@ export class AddOns {
   }
   /** Bots without a current copy of their own. One whose list can't be read is left out: no offer on a guess. */
   private async botsWithout() {
-    const without: { id: string; name: string; version?: string }[] = []
+    const targets = this.host.bots().filter((bot) => bot.id !== 'default')
+    const slots: Array<{ id: string; name: string; version?: string } | undefined> = new Array(targets.length)
     let complete = true
-    for (const bot of this.host.bots()) {
-      if (bot.id === 'default') continue
-      try {
-        const rows = await this.list(bot.id)
-        if (!hasPush(rows))
-          without.push({ ...bot, version: rows.find((row) => row.name === pushPlugin)?.version })
-      } catch {
-        complete = false
+    let next = 0
+    const worker = async () => {
+      while (next < targets.length) {
+        const index = next++
+        const bot = targets[index]
+        try {
+          const rows = await this.list(bot.id)
+          if (!hasPush(rows))
+            slots[index] = { ...bot, version: rows.find((row) => row.name === pushPlugin)?.version }
+        } catch {
+          complete = false
+        }
       }
     }
+    await Promise.all(Array.from({ length: Math.min(4, targets.length) }, worker))
+    const without = slots.filter((row): row is { id: string; name: string; version?: string } => !!row)
     return { without, complete }
   }
 
@@ -741,17 +761,29 @@ export class AddOns {
     const began = this.now()
     const deadline = began + (byHand ? day : 15 * 60_000)
     if (!byHand) this.patch({ watching: true })
-    let dropped = false
+    let dropped = !this.host.online() || this.offlineSeen
+    this.offlineSeen = false
     let pushUp = !left.push
     while (this.now() < deadline) {
       const passed = this.now() - began
-      // The connection is looked at twice a second, so a quick restart isn't missed between reads.
-      for (let tick = 0; tick < (passed < 4 * 60_000 ? 6 : passed < 15 * 60_000 ? 40 : 120); tick++) {
-        await this.wait(500)
-        if (!live()) return
-        if (!this.host.online()) dropped = true
+      const step = passed < 4 * 60_000 ? 3_000 : passed < 15 * 60_000 ? 20_000 : 60_000
+      await new Promise<void>((resolve) => {
+        let done = false
+        const finish = () => {
+          if (done) return
+          done = true
+          if (this.wakeFollow === finish) this.wakeFollow = undefined
+          resolve()
+        }
+        this.wakeFollow = finish
+        void this.wait(step).then(finish, finish)
+      })
+      if (!live()) return
+      if (!this.host.online() || this.offlineSeen) {
+        dropped = true
+        this.offlineSeen = false
       }
-      if (passed >= 4 * 60_000 && this.run!.phase === 'working') this.end({ kind: 'slow' }, true)
+      if (this.now() - began >= 4 * 60_000 && this.run!.phase === 'working') this.end({ kind: 'slow' }, true)
       if (!pushUp) {
         const { state, version } = await this.pushState()
         if (!live()) return

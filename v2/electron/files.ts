@@ -2,7 +2,7 @@ import { absoluteFolder, climbs, joinFolder } from '../src/shared/folderPath'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import type { Upload } from './uploads'
-import { countSend } from './measuredSocket'
+import { countSend, measuredFrom } from './measuredSocket'
 import { JsonRpcGatewayError } from '../vendor/hermes/json-rpc-channel'
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, readFile, stat, writeFile, realpath, open, rmdir, unlink } from 'node:fs/promises'
@@ -55,6 +55,15 @@ function clipRefused(error: unknown) {
     )
   )
 }
+const MAX_PICKS = 512
+const MAX_GROUP_DOWNLOADS = 128
+
+function attachMethodRefused(error: unknown) {
+  return (
+    clipRefused(error) ||
+    (!lostConnection(error) && /unknown.*method/i.test(error instanceof Error ? error.message : ''))
+  )
+}
 export type FileGrant = {
   file: Attachment
   fingerprint: string
@@ -87,6 +96,24 @@ export class Files {
   /** Files of a draft that already travel while the message is written. */
   drafts?: import('./draftUploads').DraftUploads
   private picks = new Map<string, Attachment>()
+  private rememberPick(id: string, file: Attachment, fingerprint?: string) {
+    this.picks.delete(id)
+    this.picks.set(id, file)
+    if (fingerprint !== undefined) {
+      this.stamps.delete(id)
+      this.stamps.set(id, fingerprint)
+    }
+    while (this.picks.size > MAX_PICKS) {
+      const oldest = this.picks.keys().next().value!
+      this.picks.delete(oldest)
+      this.stamps.delete(oldest)
+    }
+    while (this.stamps.size > MAX_PICKS) {
+      const oldest = this.stamps.keys().next().value!
+      this.stamps.delete(oldest)
+      this.picks.delete(oldest)
+    }
+  }
   async videoThumbnail({ id, path }: { id: string; path: string }) {
     // A model naming a video never causes disk access. Only trusted picker
     // grants can produce a thumbnail without an explicit click to view.
@@ -136,7 +163,21 @@ export class Files {
     if (profile === undefined) {
       this.known.clear()
       this.knownPaths.clear()
+      this.picks.clear()
+      this.stamps.clear()
+      this.unavailable.clear()
+      this.groupDownloads.clear()
       return
+    }
+    if (profile.startsWith('room:')) {
+      const roomId = profile.slice(5)
+      for (const key of this.groupDownloads.keys()) {
+        try {
+          if (JSON.parse(key)[0] === roomId) this.groupDownloads.delete(key)
+        } catch {
+          this.groupDownloads.delete(key)
+        }
+      }
     }
     for (const [key, entry] of this.known) {
       if (entry.profile !== profile) continue
@@ -192,8 +233,7 @@ export class Files {
         }
         if (!path) throw Error()
         this.unavailable.delete(file.id)
-        this.picks.set(file.id, { ...file, path })
-        this.stamps.set(file.id, grant.fingerprint)
+        this.rememberPick(file.id, { ...file, path }, grant.fingerprint)
         return { ...file, path }
       } catch {
         // A renderer reload can reuse the same window's original pick.
@@ -231,6 +271,8 @@ export class Files {
     }
   }
   private plainFiles = new WeakSet<GatewayClient>()
+  private inlineImages = new WeakSet<GatewayClient>()
+  private inlineMedia = new WeakSet<GatewayClient>()
   private async upload<T>(
     client: GatewayClient,
     scope: string,
@@ -298,8 +340,7 @@ export class Files {
     if (info.isDirectory()) pick.mime = 'inode/directory'
     if (/^image\//.test(pick.mime) && info.size <= 3 * MiB)
       pick.url = 'data:' + pick.mime + ';base64,' + (await readFile(file)).toString('base64')
-    this.stamps.set(pick.id, stamp(info))
-    this.picks.set(pick.id, { ...pick, url: undefined })
+    this.rememberPick(pick.id, { ...pick, url: undefined }, stamp(info))
     return pick
   }
   /** A photo or video chosen to send. Its clean copy leaves instead of the original. */
@@ -345,7 +386,7 @@ export class Files {
   async memo(data: ArrayBuffer, memo: Memo) {
     const file = await this.stage('voice-memo.wav', data)
     file.memo = memo
-    this.picks.set(file.id, file)
+    this.rememberPick(file.id, file)
     return file
   }
   // Linked drafts have no recovery journal. Revoke the grant immediately
@@ -644,7 +685,11 @@ export class Files {
     if (!room_id || !event_id || !attachment_id)
       throw new Error('This file is missing a group message reference.')
     const cached = this.groupDownloads.get(key)
-    if (cached) return cached
+    if (cached) {
+      this.groupDownloads.delete(key)
+      this.groupDownloads.set(key, cached)
+      return cached
+    }
     const download = async () => {
       const data = await client.request<RoomAttachmentBytes>('groups.attachment.download', {
         room_id,
@@ -664,6 +709,9 @@ export class Files {
       throw err
     })
     this.groupDownloads.set(key, result)
+    while (this.groupDownloads.size > MAX_GROUP_DOWNLOADS) {
+      this.groupDownloads.delete(this.groupDownloads.keys().next().value!)
+    }
     return result
   }
   async attach(
@@ -721,16 +769,53 @@ export class Files {
         if (pick.bytes > 20 * MiB) throw new Error('Choose an image smaller than 20 MB.')
         images.push(
           await this.upload(client, sid, message, pick, signal, async () => {
-            const content = (await this.bytesFor(pick)).toString('base64')
+            const bytes = await this.bytesFor(pick)
             signal?.throwIfAborted()
             let shown = -1
-            const counted = this.remote
-              ? countSend(content, (sent, total) => {
-                  const percent = Math.min(99, Math.floor((sent / total) * 100))
-                  if (percent !== shown && !signal?.aborted)
-                    this.progress(message, pick.id, 'uploading', (shown = percent))
-                })
-              : undefined
+            const reportPercent = (sent: number, total: number) => {
+              const percent = Math.min(99, Math.floor((sent / total) * 100))
+              if (percent !== shown && !signal?.aborted)
+                this.progress(message, pick.id, 'uploading', (shown = percent))
+            }
+            if (this.remote && this.stageFile && profile && bytes.length >= measuredFrom && !this.inlineImages.has(client)) {
+              const staged = await this.stageFile({
+                profile,
+                name: pick.name,
+                bytes,
+                signal,
+                progress: reportPercent,
+              })
+              if (staged) {
+                if (signal?.aborted) {
+                  staged.release()
+                  signal.throwIfAborted()
+                }
+                let adopted = false
+                try {
+                  const attached = await client.request<CanonicalAttachedImageResult>('image.attach', {
+                    session_id: sid,
+                    path: staged.path,
+                  })
+                  if (attached.path && attached.attached) {
+                    adopted = true
+                    if (attached.path !== staged.path) staged.release()
+                    return { path: attached.path, mime: attached.mime }
+                  }
+                } catch (e) {
+                  if (!attachMethodRefused(e)) throw e
+                  this.inlineImages.add(client)
+                  if (shown >= 0) {
+                    shown = -1
+                    this.progress(message, pick.id, 'uploading')
+                  }
+                } finally {
+                  if (!adopted) staged.release()
+                }
+                signal?.throwIfAborted()
+              }
+            }
+            const content = bytes.toString('base64')
+            const counted = this.remote ? countSend(content, reportPercent) : undefined
             const result = await client
               .request<CanonicalAttachedImageResult>('image.attach_bytes', {
                 session_id: sid,
@@ -752,77 +837,147 @@ export class Files {
           pick,
           signal,
           async () => {
-            if (native && !this.plainFiles.has(client)) {
-              const content_base64 = (await this.bytesFor(pick)).toString('base64')
-              signal?.throwIfAborted()
-              try {
-                const { attached, path, mime } = await client.request<AttachedMediaResult>(
-                  'media.attach_bytes',
-                  { session_id: sid, filename: pick.name, content_base64 },
-                )
-                if (attached && path && mime) {
-                  // The Bot has its own copy, so one sent ahead is not needed.
-                  this.drafts?.delivered(pick.id, false)
-                  return { path, mime }
-                }
-              } catch (e) {
-                if (!clipRefused(e)) throw e
-                if (e instanceof JsonRpcGatewayError && e.code === -32601) this.plainFiles.add(client)
-              }
-              signal?.throwIfAborted()
-            }
             let shown = -1
             const progress = (sent: number, total: number) => {
               const percent = Math.min(99, Math.floor((sent / total) * 100))
               if (percent !== shown) this.progress(message, pick.id, 'uploading', (shown = percent))
             }
-            // It may be on the gateway already, or on its way since it was attached.
-            const ahead =
-              this.remote && profile && !pick.memo
-                ? await this.drafts?.take(pick.id, profile, this.stamps.get(pick.id)!, signal, progress)
-                : undefined
-            const send = async (path?: string) => {
-              const bytes = !path && (this.remote || pick.memo) ? await this.bytesFor(pick) : undefined
-              signal?.throwIfAborted()
-              // A larger file goes to the gateway's upload folder first, which can say how far along it is.
-              const staged = path
-                ? { path, release: () => this.drafts?.delivered(pick.id, true) }
-                : bytes && this.remote && !pick.memo && bytes.length > MiB && profile
-                  ? await this.stageFile?.({ profile, name: pick.name, bytes, signal, progress })
-                  : undefined
-              signal?.throwIfAborted()
-              if (!staged && shown >= 0) this.progress(message, pick.id, 'uploading')
-              const result = await client.request<FileAttachResult>('file.attach', {
-                session_id: sid,
-                name: pick.name,
-                // A local gateway can keep paths inside its workspace in place.
-                // A memo lives in an expendable draft folder. Always stage its bytes
-                // with the Bot so another client can play it after that folder goes.
-                ...(staged
-                  ? { path: staged.path }
-                  : bytes
-                    ? {
-                        data_url:
-                          'data:' +
-                          (pick.mime || 'application/octet-stream') +
-                          ';base64,' +
-                          bytes.toString('base64'),
+            let ahead: string | undefined
+            let stagedClip: import('./stagedUpload').Staged | undefined
+            let clipBytes: Buffer | undefined
+            try {
+              if (native && !this.plainFiles.has(client)) {
+                if (
+                  this.remote &&
+                  profile &&
+                  !pick.memo &&
+                  (this.drafts || (this.stageFile && pick.bytes >= measuredFrom)) &&
+                  !this.inlineMedia.has(client)
+                ) {
+                  ahead = await this.drafts?.take(pick.id, profile, this.stamps.get(pick.id)!, signal, progress)
+                  signal?.throwIfAborted()
+                  if (!ahead && this.stageFile && pick.bytes >= measuredFrom) {
+                    clipBytes = await this.bytesFor(pick)
+                    signal?.throwIfAborted()
+                    stagedClip = await this.stageFile({ profile, name: pick.name, bytes: clipBytes, signal, progress })
+                    signal?.throwIfAborted()
+                  }
+                  const stagedPath = ahead ?? stagedClip?.path
+                  if (stagedPath) {
+                    try {
+                      const { attached, path, mime } = await client.request<AttachedMediaResult>('media.attach', {
+                        session_id: sid,
+                        path: stagedPath,
+                      })
+                      if (attached && path && mime) {
+                        if (stagedClip) {
+                          const own = stagedClip
+                          stagedClip = undefined
+                          if (path !== own.path) own.release()
+                        } else {
+                          this.drafts?.delivered(pick.id, path !== stagedPath)
+                        }
+                        return { path, mime }
                       }
-                    : { path: pick.path }),
+                    } catch (e) {
+                      if (!attachMethodRefused(e)) throw e
+                      this.inlineMedia.add(client)
+                    }
+                    signal?.throwIfAborted()
+                  }
+                }
+                const bytes = clipBytes ?? (await this.bytesFor(pick))
+                const content_base64 = bytes.toString('base64')
+                signal?.throwIfAborted()
+                try {
+                  const { attached, path, mime } = await client.request<AttachedMediaResult>(
+                    'media.attach_bytes',
+                    { session_id: sid, filename: pick.name, content_base64 },
+                  )
+                  if (attached && path && mime) {
+                    const own = stagedClip
+                    stagedClip = undefined
+                    own?.release()
+                    // The Bot has its own copy, so one sent ahead is not needed.
+                    this.drafts?.delivered(pick.id, false)
+                    return { path, mime }
+                  }
+                } catch (e) {
+                  if (!clipRefused(e)) throw e
+                  if (e instanceof JsonRpcGatewayError && e.code === -32601) this.plainFiles.add(client)
+                }
+                signal?.throwIfAborted()
+              }
+              // It may be on the gateway already, or on its way since it was attached.
+              if (ahead === undefined && !stagedClip) {
+                ahead =
+                  this.remote && profile && !pick.memo
+                    ? await this.drafts?.take(pick.id, profile, this.stamps.get(pick.id)!, signal, progress)
+                    : undefined
+              }
+              const send = async (path?: string) => {
+                const bytes = !path && !stagedClip && (this.remote || pick.memo)
+                  ? (clipBytes ?? (await this.bytesFor(pick)))
+                  : undefined
+                signal?.throwIfAborted()
+                // A larger file goes to the gateway's upload folder first, which can say how far along it is.
+                let owned: import('./stagedUpload').Staged | undefined
+                if (stagedClip) {
+                  owned = stagedClip
+                  stagedClip = undefined
+                } else if (!path && bytes && this.remote && !pick.memo && bytes.length >= measuredFrom && profile) {
+                  owned = await this.stageFile?.({ profile, name: pick.name, bytes, signal, progress })
+                }
+                const staged = owned ?? (path ? { path, release: () => this.drafts?.delivered(pick.id, true) } : undefined)
+                let handedOff = false
+                try {
+                  signal?.throwIfAborted()
+                  if (!staged && shown >= 0) this.progress(message, pick.id, 'uploading')
+                  const result = await client.request<FileAttachResult>('file.attach', {
+                    session_id: sid,
+                    name: pick.name,
+                    // A local gateway can keep paths inside its workspace in place.
+                    // A memo lives in an expendable draft folder. Always stage its bytes
+                    // with the Bot so another client can play it after that folder goes.
+                    ...(staged
+                      ? { path: staged.path }
+                      : bytes
+                        ? {
+                            data_url:
+                              'data:' +
+                              (pick.mime || 'application/octet-stream') +
+                              ';base64,' +
+                              bytes.toString('base64'),
+                          }
+                        : { path: pick.path }),
+                  })
+                  handedOff = true
+                  return { result, staged, owned }
+                } finally {
+                  if (!handedOff) owned?.release()
+                }
+              }
+              const { result, staged, owned } = await send(ahead).catch((error) => {
+                // The gateway may have cleared its upload folder since. A lost connection says nothing about the copy.
+                if (!ahead || signal?.aborted || lostConnection(error)) throw error
+                this.drafts?.lost(pick.id)
+                return send()
               })
-              return { result, staged }
+              if (!result.attached || !result.ref_text) {
+                owned?.release()
+                throw new Error('Hermes could not attach ' + pick.name)
+              }
+              // The Bot has its own copy now.
+              if (staged && result.uploaded === true) staged.release()
+              else if (!owned && !pick.memo) this.drafts?.delivered(pick.id, false)
+              return pick.memo ? memoReference(result.path, pick.memo.transcript) : result.ref_text
+            } finally {
+              if (stagedClip) {
+                const leak = stagedClip
+                stagedClip = undefined
+                leak.release()
+              }
             }
-            const { result, staged } = await send(ahead).catch((error) => {
-              // The gateway may have cleared its upload folder since. A lost connection says nothing about the copy.
-              if (!ahead || signal?.aborted || lostConnection(error)) throw error
-              this.drafts?.lost(pick.id)
-              return send()
-            })
-            if (!result.attached || !result.ref_text) throw new Error('Hermes could not attach ' + pick.name)
-            // The Bot has its own copy now.
-            if (staged && result.uploaded === true) staged.release()
-            else if (!pick.memo) this.drafts?.delivered(pick.id, false)
-            return pick.memo ? memoReference(result.path, pick.memo.transcript) : result.ref_text
           },
         )
         if (typeof ref !== 'string') {

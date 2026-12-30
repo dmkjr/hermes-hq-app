@@ -23,6 +23,7 @@ import {
 } from './fields'
 import type { ClawField } from '../../src/shared/clawTools'
 import { modelPair } from './models'
+import type { Page } from './page'
 
 export const jobID = (j: Data) => label(j, 'id', 'jobId')
 export const jobTitle = (j: Data) => label(j, 'name', 'displayName', 'id', 'jobId')
@@ -33,7 +34,39 @@ export const jobOwner = (j: Data, fallback: string) =>
   fallback
 
 type Read = (method: string, params: Data) => Promise<Data>
-export async function jobList(read: Read, through?: string) {
+export type JobListContext = {
+  scope: object
+  epoch: string
+  listen?: (receive: (name: string, payload: Data) => void) => () => void
+  ttlMs?: number
+}
+type JobListState = {
+  epoch: string
+  version: number
+  inFlight?: Promise<Data[]>
+  cached?: { items: Data[]; expires: number }
+  off?: () => void
+}
+const jobListCache = new WeakMap<object, JobListState>()
+
+export function cronContext(p: Page): JobListContext {
+  return {
+    scope: p.wire.scope ?? p.scope ?? p.wire,
+    epoch: p.wire.epoch,
+    listen: p.wire.listen,
+    ttlMs: p.wire.scope ? 3000 : 0,
+  }
+}
+
+export function invalidateJobList(scope: object) {
+  const state = jobListCache.get(scope)
+  if (!state) return
+  state.version++
+  state.inFlight = undefined
+  state.cached = undefined
+}
+
+async function fetchJobList(read: Read, through?: string) {
   const result = new Map<string, Data>()
   let offset = 0
   for (let page = 0; page < 100; page++) {
@@ -62,6 +95,59 @@ export async function jobList(read: Read, through?: string) {
     offset = next
   }
   throw Error('Could not read the next page of scheduled jobs. Refresh to try again.')
+}
+
+export async function jobList(read: Read, through?: string, ctx?: JobListContext) {
+  // Targeted mutation pre-checks always bypass cache and scan fresh.
+  if (through !== undefined || !ctx) return fetchJobList(read, through)
+  let state = jobListCache.get(ctx.scope)
+  if (!state) {
+    state = { epoch: ctx.epoch, version: 0 }
+    jobListCache.set(ctx.scope, state)
+  } else if (state.epoch !== ctx.epoch) {
+    state.off?.()
+    state.off = undefined
+    state.epoch = ctx.epoch
+    state.version++
+    state.inFlight = undefined
+    state.cached = undefined
+  }
+  if (ctx.listen && !state.off) {
+    const owned = state
+    owned.off = ctx.listen((name) => {
+      if (name === 'cron' || name === 'cron.changed' || name === 'connection.closed' || name === 'connection.gap') {
+        owned.version++
+        owned.inFlight = undefined
+        owned.cached = undefined
+        if (name === 'connection.closed') {
+          owned.off?.()
+          owned.off = undefined
+        }
+      }
+    })
+  }
+  const ttlMs = ctx.ttlMs ?? 0
+  if (ttlMs > 0 && state.cached && state.cached.expires > Date.now()) {
+    return state.cached.items.slice()
+  }
+  if (state.inFlight) return state.inFlight.then((items) => items.slice())
+  const epoch = ctx.epoch
+  const version = state.version
+  const owned = state
+  const pending = fetchJobList(read)
+    .then((items) => {
+      if (owned.inFlight === pending) owned.inFlight = undefined
+      if (owned.epoch === epoch && owned.version === version && ttlMs > 0) {
+        owned.cached = { items, expires: Date.now() + ttlMs }
+      }
+      return items
+    })
+    .catch((err) => {
+      if (owned.inFlight === pending) owned.inFlight = undefined
+      throw err
+    })
+  owned.inFlight = pending
+  return pending.then((items) => items.slice())
 }
 // After repeated failures the gateway turns a job off by itself and records why.
 export function turnedOff(j: Data) {

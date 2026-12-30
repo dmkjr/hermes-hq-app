@@ -1,8 +1,7 @@
 import { uiText } from '../shared/localization'
 import { errorWords } from '../shared/errorWords'
 import { useShallow } from 'zustand/react/shallow'
-import {openSide, get} from '../store'
-import { visibleQuestions } from '../shared/questions'
+import { openSide, get } from '../store'
 import { ChatAnnouncements } from './ChatAnnouncements'
 import { memo, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type DragEvent } from 'react'
 import {
@@ -27,6 +26,7 @@ import {
   chooseFiles,
   earlier,
   findInChat,
+  libraryKey,
   loadChat,
   modal,
   newChat,
@@ -47,13 +47,25 @@ import { ActivityGroup, ChatNotices } from './ChatNotices'
 import { Composer } from './Composer'
 import { CommandResults } from './CommandResults'
 import {threadActions,ThreadMarkers} from './Threads'
-import {noMarkers, sameData, threadIndex, type Placements, type Placement} from './historyData'
+import {
+  buildGroupedHistory,
+  MAX_AUTO_BACKFILL,
+  noMarkers,
+  sameData,
+  sameOwners,
+  threadIndex,
+  type Group,
+  type HistoryBuildCache,
+  type Placements,
+  type Placement,
+} from './historyData'
 import { HistoryWindow, useTranscriptScroll } from './HistoryWindow'
 import {ChatTabs} from './ChatTabs'
 import { ChatFind } from './ChatFind'
-import { Bubble, ToolGroup } from './Message'
-import { chunks, type Chunk } from '../shared/chat-steps'
-import { foldVoiceTurns } from '../shared/voiceRecord'
+import { Bubble, ChatBubbleContext, isChildThread, ToolGroup, type ChatBubbleContextValue } from './Message'
+import { newestReply, turnBoundary } from '../shared/sessionTurns'
+import { turnTime } from '../shared/turnTime'
+import { turnSeconds } from '../turnMarks'
 import { viewingMenu } from './chatViewing'
 import {folderActions} from './ChangedFiles'
 import { ResultCards } from './ResultCards'
@@ -104,14 +116,7 @@ function dayFormatter(timeZone: string) {
   return fmt
 }
 
-type Group = Chunk & { stamp?: string }
-
-// A card answers against an exact live message, including inside a tool
-// bundle. An identical transcript received after a replay has fresh owners.
-function sameOwners(a: Group, b: Group): boolean {
-  return a.source === b.source && (!a.activity || (!!b.activity && a.activity.length === b.activity.length &&
-    a.activity.every((child, i) => sameOwners(child, b.activity![i]))))
-}
+const emptyStringSet: ReadonlySet<string> = new Set()
 
 const HistoryGroup = memo(function HistoryGroup({
   group: g, chatKey, focus, markers, nested, count, expanded, toggle,
@@ -137,9 +142,9 @@ const HistoryGroup = memo(function HistoryGroup({
       fold={count ? { count, expanded, toggle: () => toggle(g.id) } : undefined} />
     {saved}
   </>
-}, (a,b) => a.chatKey === b.chatKey && a.focus === b.focus && a.markers === b.markers &&
+}, (a, b) => a.chatKey === b.chatKey && a.focus === b.focus && a.markers === b.markers &&
   a.nested === b.nested && a.count === b.count && a.expanded === b.expanded &&
-  a.toggle === b.toggle && sameOwners(a.group, b.group) && sameData(a.group, b.group))
+  a.toggle === b.toggle && (a.group === b.group || (sameOwners(a.group, b.group) && sameData(a.group, b.group))))
 
 function cachedFormat(format: Intl.DateTimeFormat) {
   const cache = new Map<number, string>()
@@ -160,6 +165,8 @@ export function ChatPane({ bot, t, showInfo, covered }: { bot: Bot; t: Thread; s
       timezone: s.prefs.timezone,
       language: s.prefs.language,
       showSteps: s.prefs.showSteps,
+      keepSteps: s.prefs.keepSteps,
+      readableThoughts: s.prefs.readableThoughts,
       toolLayout: s.prefs.toolLayout,
       richCards: s.prefs.richCards,
       fileChanges: s.prefs.fileChanges,
@@ -244,44 +251,70 @@ export function ChatPane({ bot, t, showInfo, covered }: { bot: Bot; t: Thread; s
     else next.add(id)
     return next
   }), [])
-  const { grouped, live, voiceCounts } = useMemo(() => {
-    let prior = 0
-    const excluded = new Set(markers.keys())
-    if (target) excluded.add(target)
-    const { rows, counts } = foldVoiceTurns(t.rows, excluded, expandedVoice)
-    const { groups, live } = chunks(visibleQuestions(rows,t.prompts), prefs.showSteps, activeRun, {
-      layout: prefs.toolLayout,
-      showCards: prefs.richCards,
-      changes: prefs.fileChanges,
-      busy: t.running,
-      reveal: !!target,
+  const historyCache = useRef<HistoryBuildCache | undefined>(undefined)
+  const history = useMemo(
+    () =>
+      buildGroupedHistory(
+        {
+          rows: t.rows,
+          prompts: t.prompts,
+          markers,
+          expandedVoice,
+          showSteps: prefs.showSteps,
+          activeRun,
+          layout: prefs.toolLayout,
+          showCards: prefs.richCards,
+          changes: prefs.fileChanges,
+          running: t.running,
+          target,
+          day,
+          stampText,
+        },
+        historyCache.current,
+      ),
+    [
+      markers,
+      expandedVoice,
+      t.rows,
+      t.prompts,
+      t.running,
+      activeRun,
+      prefs.showSteps,
+      prefs.toolLayout,
+      prefs.richCards,
+      prefs.fileChanges,
+      stampText,
       day,
-    })
-    const grouped = groups.map((g) => {
-      const at = g.message?.time
-      const stamp =
-        at && prior && (at - prior >= 15 * 60 * 1000 || day(prior) !== day(at))
-          ? stampText(at)
-          : undefined
-      if (at) prior = at
-      return { ...g, stamp }
-    })
-    return { grouped, live, voiceCounts: counts }
-  }, [
-    markers,
-    expandedVoice,
-    t.rows,
-    t.prompts,
-    t.running,
-    activeRun,
-    prefs.showSteps,
-    prefs.toolLayout,
-    prefs.richCards,
-    prefs.fileChanges,
-    stampText,
-    day,
-    target,
-  ])
+      target,
+    ],
+  )
+  useLayoutEffect(() => {
+    historyCache.current = history
+  }, [history])
+  const { grouped, live, voiceCounts } = history
+  const hasMessageGroup = useMemo(() => grouped.some((g) => !!g.message), [grouped])
+  const backfill = useRef<{ scope: string; count: number; lastCursor?: string }>({ scope: '', count: 0 })
+  const backfillScope = `${key}\0${t.sid ?? ''}`
+  useEffect(() => {
+    if (backfill.current.scope !== backfillScope) {
+      backfill.current = { scope: backfillScope, count: 0 }
+    }
+    if (
+      older.current ||
+      t.loading ||
+      t.submitting ||
+      t.error ||
+      !t.next ||
+      !t.rows.length ||
+      hasMessageGroup
+    )
+      return
+    if (backfill.current.count >= MAX_AUTO_BACKFILL) return
+    if (backfill.current.lastCursor === t.next) return
+    backfill.current.count++
+    backfill.current.lastCursor = t.next
+    void more()
+  }, [backfillScope, paging, t.loading, t.submitting, t.error, t.next, t.rows.length, hasMessageGroup])
   const earlierControl = useCallback((button: HTMLButtonElement) => () => {
     if (document.activeElement === button) scroller.current?.focus({ preventScroll: true })
   }, [])
@@ -299,23 +332,6 @@ export function ChatPane({ bot, t, showInfo, covered }: { bot: Bot; t: Thread; s
       loading(false)
     }
   }
-  // When opening mid-turn on a tool-heavy run, the latest 90 raw rows can be
-  // all collapsed tool steps. Backfill up to 2 earlier pages so the triggering
-  // prompt is visible without requiring manual clicks.
-  const midTurnBackfill = useRef({ session: '', attempts: 0 })
-  useEffect(() => {
-    const session = key + '\0' + (t.sid ?? '')
-    if (midTurnBackfill.current.session !== session) {
-      midTurnBackfill.current = { session, attempts: 0 }
-    }
-    if (t.loading || t.submitting || t.error || paging || !t.next || !t.rows.length) return
-    const hasConversation = t.rows.some(
-      (r) => r.role === 'user' || (r.role === 'assistant' && !!r.text.trim()),
-    )
-    if (hasConversation || midTurnBackfill.current.attempts >= 2) return
-    midTurnBackfill.current.attempts++
-    void more()
-  }, [key, t.sid, t.loading, t.submitting, t.error, paging, t.next, t.rows])
   // Loads older pages until the chat's own start, as tapping the top of the screen does on iPhone.
   // Scrolling, a click or another chat takes over at once.
   async function toStart() {
@@ -407,12 +423,125 @@ export function ChatPane({ bot, t, showInfo, covered }: { bot: Bot; t: Thread; s
   const pinned = live.length > 0 && !replyOpen && t.running && !t.streamId && !t.prompts.length
   const inHeader = pinned && prefs.toolLayout === 'header'
   const atBottom = pinned && prefs.toolLayout === 'bottom'
+  const shelf = useHQ(libraryKey)
+  const favorites = useHQ((s) => s.prefs.favorites[shelf])
+  const host = useHQ((s) => s.host)
+  const gatewayTabId = useHQ((s) => s.gatewayTabs?.id)
+  const canShare = host?.platform === 'darwin' || typeof navigator.share === 'function'
+  const favoriteIds = useMemo<ReadonlySet<string>>(
+    () => (favorites?.length ? new Set(favorites.map((x) => x.id)) : emptyStringSet),
+    [favorites],
+  )
+  const child = useMemo(
+    () => isChildThread(t, prefs.replyLinks, prefs.sessionPrefs.botThreads),
+    [t.profile, t.sid, prefs.replyLinks, prefs.sessionPrefs.botThreads],
+  )
+  const newestReplyId = newestReply(t)
+  const newestRow = newestReplyId ? t.rows.findLast((r) => r.id === newestReplyId) : undefined
+  const newestTook = newestRow ? turnTime(turnSeconds(host, gatewayTabId, t, newestRow) ?? 0) : undefined
+  const newestCanRegenerate = !!(
+    newestReplyId &&
+    !readOnly &&
+    !t.readonly &&
+    !t.archived &&
+    turnBoundary(t, newestReplyId, 'regenerate')
+  )
+  let lastUserRowId: string | undefined
+  let lastAssistantRowId: string | undefined
+  for (let i = t.rows.length - 1; i >= 0 && (!lastUserRowId || !lastAssistantRowId); i--) {
+    const row = t.rows[i]
+    if (!lastUserRowId && row.role === 'user') lastUserRowId = row.id
+    else if (!lastAssistantRowId && row.role === 'assistant') lastAssistantRowId = row.id
+  }
+  const turnId = t.turn?.id
+  const cancelableQueuedRuns = useMemo<ReadonlySet<string>>(() => {
+    if (readOnly || t.readonly || t.cachedAt || !t.sid || !t.queued.length) return emptyStringSet
+    const runs = new Set<string>()
+    for (const q of t.queued) {
+      if (q.admission_id && q.admission_id !== turnId && q.status === 'queued' && q.steering !== true) {
+        runs.add(q.admission_id)
+      }
+    }
+    return runs.size ? runs : emptyStringSet
+  }, [readOnly, t.readonly, t.cachedAt, t.sid, turnId, t.queued])
+  const hostReadOnly = !!readOnly
+  const threadReadOnly = !!(readOnly || t.readonly)
+  const canSide = !!t.sid && claw && online && !threadReadOnly
+  const canReactThread =
+    !claw &&
+    prefs.reactionEnabled &&
+    !hostReadOnly &&
+    online &&
+    !!t.sid &&
+    !t.reactionsMissing &&
+    !t.cachedAt &&
+    !t.readonly &&
+    !t.archived &&
+    !t.profile.startsWith('room:')
+  const findOpen = !!find
+  const bubbleContext = useMemo<ChatBubbleContextValue>(
+    () => ({
+      key,
+      profile: t.profile,
+      sid: t.sid,
+      shelf,
+      claw,
+      online,
+      hostReadOnly,
+      readOnly: threadReadOnly,
+      canShare,
+      showThought: prefs.readableThoughts,
+      keepSteps: prefs.keepSteps,
+      find: findOpen,
+      language: prefs.language || '',
+      tz: prefs.timezone || '',
+      canSide,
+      canReactThread,
+      lastUserRowId,
+      lastAssistantRowId,
+      speaker: bot.name,
+      child,
+      favoriteIds,
+      newestReplyId,
+      newestTook,
+      newestCanRegenerate,
+      cancelableQueuedRuns,
+    }),
+    [
+      key,
+      t.profile,
+      t.sid,
+      shelf,
+      claw,
+      online,
+      hostReadOnly,
+      threadReadOnly,
+      canShare,
+      prefs.readableThoughts,
+      prefs.keepSteps,
+      findOpen,
+      prefs.language,
+      prefs.timezone,
+      canSide,
+      canReactThread,
+      lastUserRowId,
+      lastAssistantRowId,
+      bot.name,
+      child,
+      favoriteIds,
+      newestReplyId,
+      newestTook,
+      newestCanRegenerate,
+      cancelableQueuedRuns,
+    ],
+  )
+  const openTools = useCallback(() => openInspectorTab('tools'), [])
   const indicator = (
     <TypingRow
       bot={bot}
       t={t}
       calls={live}
-      onOpen={replyOpen ? undefined : () => openInspectorTab('tools')}
+      onOpen={replyOpen ? undefined : openTools}
     />
   )
   const jumpButton = jump && (
@@ -426,6 +555,7 @@ export function ChatPane({ bot, t, showInfo, covered }: { bot: Bot; t: Thread; s
   )
   const detail = model && 'Model · ' + model.id
   return (
+    <ChatBubbleContext.Provider value={bubbleContext}>
     <main
       className={starting ? 'chat session-start' : 'chat'}
       data-draft={draft || undefined}
@@ -669,7 +799,7 @@ export function ChatPane({ bot, t, showInfo, covered }: { bot: Bot; t: Thread; s
           ? <WorkShelf key={'work:'+JSON.stringify([key,t.profile,t.sid])} t={t} sid={t.sid} chatKey={key} cards={cards} claw={claw}><ReadAloudStrip/>{jumpButton}</WorkShelf>
           : <div className="dock-float"><ReadAloudStrip/>{jumpButton}</div>}
         {starting && <SessionHeading bot={bot} />}
-        <Composer t={t} bot={bot} starting={starting} />
+        <Composer bot={bot} starting={starting} />
         {starting && canDraft && !prefs.hideChatIntro && !prefs.hideChatTips && (
           <div className="session-starters">
             <ChatStarters bot={bot} thread={t} session />
@@ -683,5 +813,6 @@ export function ChatPane({ bot, t, showInfo, covered }: { bot: Bot; t: Thread; s
         </div>
       )}
     </main>
+    </ChatBubbleContext.Provider>
   )
 }

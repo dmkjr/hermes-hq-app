@@ -64,6 +64,7 @@ internal class DevelopmentReader(
         if (!closed.compareAndSet(false, true)) return
         client.dispatcher.cancelAll()
         client.connectionPool.evictAll()
+        client.dispatcher.executorService.shutdown()
     }
 
     companion object {

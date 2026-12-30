@@ -13,6 +13,80 @@ import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+internal object ProjectDirectoryCache {
+    internal data class Key(val accountId: String, val profile: String, val scope: String)
+    internal data class Entry(
+        val directory: ProjectDirectory,
+        val prefs: ProjectPreferences?,
+        val savedAtMs: Long,
+        val generation: Long,
+        val catalog: ProjectCatalog? = null,
+    )
+    internal data class Hit(val entry: Entry, val fresh: Boolean)
+
+    private const val FRESH_TTL_MS = 30_000L
+    private const val STALE_TTL_MS = 120_000L
+    private const val MAX_ENTRIES = 8
+
+    private val lock = Any()
+    private val entries = LinkedHashMap<Key, Entry>(16, 0.75f, true)
+    private val generations = HashMap<String, Long>()
+    private var globalEpoch = 0L
+
+    private fun currentGenLocked(accountId: String): Long = generations[accountId] ?: globalEpoch
+
+    fun generation(accountId: String): Long = synchronized(lock) { currentGenLocked(accountId) }
+
+    fun peek(key: Key, now: Long = System.currentTimeMillis()): Hit? = synchronized(lock) {
+        val entry = entries[key] ?: return null
+        val currentGen = currentGenLocked(key.accountId)
+        val age = now - entry.savedAtMs
+        if (entry.generation != currentGen || age < 0L || age > STALE_TTL_MS) {
+            entries.remove(key)
+            return null
+        }
+        Hit(entry, age <= FRESH_TTL_MS)
+    }
+
+    fun put(
+        key: Key,
+        generation: Long,
+        directory: ProjectDirectory,
+        prefs: ProjectPreferences?,
+        catalog: ProjectCatalog? = null,
+        now: Long = System.currentTimeMillis(),
+    ) = synchronized(lock) {
+        val currentGen = currentGenLocked(key.accountId)
+        if (generation != currentGen) return
+        entries[key] = Entry(directory, prefs, now, generation, catalog)
+        while (entries.size > MAX_ENTRIES) {
+            entries.remove(entries.keys.first())
+        }
+    }
+
+    fun invalidate(accountId: String) {
+        if (accountId.isBlank()) return
+        synchronized(lock) {
+            generations[accountId] = currentGenLocked(accountId) + 1L
+            entries.keys.removeAll { it.accountId == accountId }
+        }
+    }
+
+    fun clearExcept(accountId: String) = synchronized(lock) {
+        val keepGen = currentGenLocked(accountId)
+        globalEpoch = maxOf(globalEpoch, generations.values.maxOrNull() ?: 0L) + 1L
+        generations.clear()
+        if (accountId.isNotBlank()) generations[accountId] = keepGen
+        entries.keys.removeAll { it.accountId != accountId }
+    }
+
+    fun clearAll() = synchronized(lock) {
+        globalEpoch = maxOf(globalEpoch, generations.values.maxOrNull() ?: 0L) + 1L
+        generations.clear()
+        entries.clear()
+    }
+}
+
 internal sealed interface ProjectSheet {
     data class Editor(val project: Project?) : ProjectSheet
     data class Folders(val project: Project) : ProjectSheet
@@ -50,36 +124,86 @@ internal class ProjectsState(
         private set
     var homeError by mutableStateOf<String?>(null)
         private set
+    private var bypassCache = false
     val canRefresh get() = !writing && !loading
     val canEdit get() = canRefresh && readError == null && loadedEpoch == epoch
     val canSet get() = canEdit && settingsReady
 
     fun refresh() {
-        if (canRefresh) epoch++
+        if (canRefresh) {
+            bypassCache = true
+            epoch++
+        }
     }
 
+    private fun cacheKey(): ProjectDirectoryCache.Key? =
+        source.accountId.takeIf { it.isNotBlank() }?.let { ProjectDirectoryCache.Key(it, source.profile, source.cacheScope) }
+
     suspend fun read() = supervisorScope {
+        val force = bypassCache
+        bypassCache = false
+        val generation = epoch
+        val key = cacheKey()
+        val cached = if (!force && key != null) ProjectDirectoryCache.peek(key) else null
+        if (cached != null && cached.fresh) {
+            val cachedCatalog = cached.entry.catalog
+            if (source is SessionProjects && cachedCatalog != null) {
+                source.restoreCachedCatalog(cachedCatalog)
+                scope.launch(Dispatchers.IO) { source.warmPeerSources() }
+            } else {
+                source.restoreDirectory(cached.entry.directory)
+            }
+            readError = null
+            directory = cached.entry.directory
+            loadedEpoch = generation
+            homePage = null
+            homeError = null
+            homePaging = false
+            if (cached.entry.prefs != null) prefs = cached.entry.prefs
+            settingsReady = cached.entry.prefs != null
+            loading = false
+            return@supervisorScope
+        }
+        if (cached != null) {
+            val cachedCatalog = cached.entry.catalog
+            if (source is SessionProjects && cachedCatalog != null) {
+                source.restoreCachedCatalog(cachedCatalog)
+            } else {
+                source.restoreDirectory(cached.entry.directory)
+            }
+            directory = cached.entry.directory
+            if (cached.entry.prefs != null) prefs = cached.entry.prefs
+            settingsReady = cached.entry.prefs != null
+        }
         loading = true
         readError = null
-        val generation = epoch
+        val cacheGen = key?.let { ProjectDirectoryCache.generation(it.accountId) } ?: 0L
         val catalog = async(Dispatchers.IO) { source.directory() }
         val options = async(Dispatchers.IO) { optionalRead { source.preferences() } }
         try {
             val result = catalog.await()
             val settings = options.await()
-            directory = result
-            loadedEpoch = generation
-            homePage = null
-            homeError = null
-            homePaging = false
-            if (settings != null) prefs = settings
-            settingsReady = settings != null
+            if (key != null) {
+                val sessionCatalog = (source as? SessionProjects)?.currentCatalog()
+                ProjectDirectoryCache.put(key, cacheGen, result, settings, sessionCatalog)
+            }
+            if (generation == epoch) {
+                directory = result
+                loadedEpoch = generation
+                homePage = null
+                homeError = null
+                homePaging = false
+                if (settings != null) prefs = settings
+                settingsReady = settings != null
+            }
         } catch (e: Exception) {
-            readError = problem(e, "Couldn’t load projects. Check the connection and try again.")
-            settingsReady = false
-            homePaging = false
+            if (generation == epoch) {
+                readError = problem(e, "Couldn’t load projects. Check the connection and try again.")
+                settingsReady = false
+                homePaging = false
+            }
         } finally {
-            loading = false
+            if (generation == epoch) loading = false
         }
     }
 
@@ -211,6 +335,8 @@ internal class ProjectsState(
                 is ProjectChange.Create -> selected = saved?.selection
                 else -> Unit
             }
+            ProjectDirectoryCache.invalidate(source.accountId)
+            bypassCache = true
             epoch++
         }
     }
@@ -257,7 +383,11 @@ internal class ProjectsState(
             val action = if (chat.pinned) "Unpin" else "Pin"
             decision = Decision("$action “${chat.title}” everywhere?",
                 "This changes the pin in Sessions for ${prefs.botName(chat.profile)} on every device.", action) {
-                write(operation = { source.pin(chat, !chat.pinned) }) { epoch++ }
+                write(operation = { source.pin(chat, !chat.pinned) }) {
+                    ProjectDirectoryCache.invalidate(source.accountId)
+                    bypassCache = true
+                    epoch++
+                }
             }
         }
     }
@@ -277,6 +407,8 @@ internal class ProjectsState(
             }) { cleaned ->
                 if (!cleaned) notice = "Chat moved. Its old project pin couldn’t be cleared."
                 sheet = null
+                ProjectDirectoryCache.invalidate(source.accountId)
+                bypassCache = true
                 epoch++
             }
         }

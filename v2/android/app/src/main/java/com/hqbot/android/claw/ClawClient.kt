@@ -98,6 +98,8 @@ class ClawClient internal constructor(
         var sequence: Long? = null
         var watchdog: Job? = null
         var deadlineNs = 0L
+        var completingHandshake = false
+        val bufferedFrames = mutableListOf<JSONObject>()
 
         fun heartbeat(ms: Long) {
             deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(ms)
@@ -210,7 +212,7 @@ class ClawClient internal constructor(
         }
         val keep = synchronized(lock) {
             if (active === link && !closed) {
-                if (link.socket == null) link.socket = socket
+                link.socket = socket
                 watch(link)
                 true
             } else false
@@ -470,20 +472,34 @@ class ClawClient internal constructor(
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
-            val ready = synchronized(lock) {
+            val mode = synchronized(lock) {
                 if (active !== link) return
-                link.handshake != null
+                when {
+                    link.completingHandshake -> 1
+                    link.handshake != null -> 2
+                    else -> 0
+                }
             }
             try {
                 if (text.utf8Size() > 64L * MIB) protocolError()
                 val frame = ClawProtocol.decode(text)
-                if (!ready) handshake(link, webSocket, frame)
-                else when (frame.str("type")) {
-                    "res" -> response(link, frame)
-                    "event" -> event(link, frame)
-                    else -> throw connectionLost()
+                when (mode) {
+                    0 -> handshake(link, webSocket, frame)
+                    1 -> {
+                        val dispatchNow = synchronized(lock) {
+                            if (active !== link) return
+                            if (link.completingHandshake) {
+                                if (link.bufferedFrames.size >= 1024) throw connectionLost()
+                                link.bufferedFrames.add(frame)
+                                false
+                            } else link.handshake != null
+                        }
+                        if (dispatchNow) dispatchFrame(link, frame)
+                    }
+                    else -> dispatchFrame(link, frame)
                 }
             } catch (e: ClawException) {
+                val ready = synchronized(lock) { link.handshake != null }
                 val preserveReady = e.code in setOf(
                     "PROTOCOL_MISMATCH", "CERTIFICATE_MISMATCH", "UNAUTHORIZED", "PAIRING_REQUIRED",
                     "BOOTSTRAP_TOKEN_INVALID", "DEVICE_TOKEN_REQUIRED", "INVALID_CREDENTIALS",
@@ -491,6 +507,7 @@ class ClawClient internal constructor(
                 ) || e.accountAuth
                 disconnect(link, if (ready && !preserveReady) connectionLost() else e)
             } catch (_: Exception) {
+                val ready = synchronized(lock) { link.handshake != null }
                 disconnect(link, if (ready) connectionLost() else connectFailed())
             }
         }
@@ -508,6 +525,14 @@ class ClawClient internal constructor(
                 else -> connectFailed()
             }
             disconnect(link, error)
+        }
+    }
+
+    private fun dispatchFrame(link: Link, frame: JSONObject) {
+        when (frame.str("type")) {
+            "res" -> response(link, frame)
+            "event" -> event(link, frame)
+            else -> throw connectionLost()
         }
     }
 
@@ -534,39 +559,86 @@ class ClawClient internal constructor(
             }
             payload = frame.optJSONObject("payload") ?: protocolError()
         }
-        synchronized(handshakeLock) {
-            val isValid = {
-                synchronized(lock) { active === link && !closed && link.handshake == null && device === identity }
+        val (accepted, record) = identity.prepare(payload)
+        fun isValid() = synchronized(lock) { active === link && !closed && link.handshake == null && device === identity }
+        val publishLocked = {
+            synchronized(lock) {
+                if (active !== link || closed || link.handshake != null || device !== identity) false
+                else {
+                    device = accepted.device
+                    link.handshake = accepted
+                    link.heartbeat(accepted.silenceMs)
+                    watch(link)
+                    true
+                }
             }
-            if (!isValid()) return
-            val (accepted, record) = identity.prepare(payload)
-            val publishLocked = {
-                synchronized(lock) {
-                    if (active !== link || closed || link.handshake != null || device !== identity) false
-                    else {
-                        device = accepted.device
-                        link.handshake = accepted
-                        link.heartbeat(accepted.silenceMs)
-                        watch(link)
-                        true
+        }
+        if (record == null) {
+            synchronized(handshakeLock) {
+                if (!isValid()) return
+                if (!publishLocked()) return
+                link.opening.complete(accepted.hello.toString())
+            }
+            return
+        }
+        // Offload credential persistence off OkHttp's WebSocket reader thread so disk contention
+        // cannot stall socket reads or heartbeats while preserving strict FIFO frame delivery.
+        val started = synchronized(lock) {
+            if (active !== link || closed || link.handshake != null || link.completingHandshake || device !== identity) false
+            else {
+                link.completingHandshake = true
+                true
+            }
+        }
+        if (!started) return
+        timers.launch(Dispatchers.IO) {
+            try {
+                val committed = synchronized(handshakeLock) {
+                    if (!isValid()) return@launch
+                    try {
+                        saveChecked(record, publishLocked)
+                    } catch (e: ClawException) {
+                        if (!isValid()) return@launch
+                        throw e
+                    } catch (_: Exception) {
+                        if (!isValid()) return@launch
+                        throw ClawException("SAVE_FAILED", "HQ couldn’t save the OpenClaw sign-in. Unlock local storage and try again.")
                     }
                 }
-            }
-            val committed = if (record == null) {
-                publishLocked()
-            } else {
-                try {
-                    saveChecked(record, publishLocked)
-                } catch (e: ClawException) {
-                    if (!isValid()) return
-                    throw e
-                } catch (_: Exception) {
-                    if (!isValid()) return
-                    throw ClawException("SAVE_FAILED", "HQ couldn’t save the OpenClaw sign-in. Unlock local storage and try again.")
+                if (!committed) {
+                    synchronized(lock) {
+                        if (active === link && link.handshake == null) {
+                            link.completingHandshake = false
+                            link.bufferedFrames.clear()
+                        }
+                    }
+                    return@launch
                 }
+                while (true) {
+                    val buffered = synchronized(lock) {
+                        if (active !== link) return@launch
+                        if (link.bufferedFrames.isEmpty()) {
+                            link.completingHandshake = false
+                            null
+                        } else {
+                            link.bufferedFrames.removeAt(0)
+                        }
+                    } ?: break
+                    dispatchFrame(link, buffered)
+                }
+                link.opening.complete(accepted.hello.toString())
+            } catch (e: ClawException) {
+                val ready = synchronized(lock) { link.handshake != null }
+                val preserveReady = e.code in setOf(
+                    "PROTOCOL_MISMATCH", "CERTIFICATE_MISMATCH", "UNAUTHORIZED", "PAIRING_REQUIRED",
+                    "BOOTSTRAP_TOKEN_INVALID", "DEVICE_TOKEN_REQUIRED", "INVALID_CREDENTIALS",
+                    "SAVE_FAILED", "INVALID_ADDRESS",
+                ) || e.accountAuth
+                disconnect(link, if (ready && !preserveReady) connectionLost() else e)
+            } catch (_: Exception) {
+                val ready = synchronized(lock) { link.handshake != null }
+                disconnect(link, if (ready) connectionLost() else connectFailed())
             }
-            if (!committed) return
-            link.opening.complete(accepted.hello.toString())
         }
     }
 
@@ -645,6 +717,8 @@ class ClawClient internal constructor(
             active = null
             report = notify && !closed && link.handshake != null
             link.watchdog?.cancel()
+            link.completingHandshake = false
+            link.bufferedFrames.clear()
             pending = link.pending.values.toList()
             link.pending.clear()
             chat.reset()
@@ -659,6 +733,12 @@ class ClawClient internal constructor(
             else deliver { onDisconnect(error.message ?: "OpenClaw disconnected.") }
         }
         return true
+    }
+
+    /** Quietly close the active socket when backgrounded without retiring device credentials. */
+    internal fun suspendConnection() {
+        val current = synchronized(lock) { active } ?: return
+        disconnect(current, connectionLost(), notify = false)
     }
 
     override fun close() {

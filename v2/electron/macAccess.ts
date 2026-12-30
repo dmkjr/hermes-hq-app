@@ -81,6 +81,8 @@ type Host = {
   privacy: (kind: AccessKind) => Promise<void>
   updated?: (draft?: MacMail) => void
   alarms?: Pick<MacAlarms, 'answer' | 'view' | 'stop' | 'cancel'>
+  /** True when APNs push wake is active for this gateway, allowing slower fallback polling. */
+  pushActive?: () => boolean
 }
 const route = '/api/plugins/hermes-hq-push/device-access/'
 // Removing a saved account is possible with its window closed or offline.
@@ -184,6 +186,9 @@ export class MacAccess {
   private synced = ''
   private task?: Promise<void>
   private interval?: ReturnType<typeof setInterval>
+  private intervalMs = 0
+  private pushOn = false
+  private idlePolls = 0
   private closed = false
   private saving = false
   private lifecycle = new AbortController()
@@ -210,14 +215,32 @@ export class MacAccess {
     const drafts = this.data.drafts.filter((draft) => stamp() - draft.at < day)
     if (drafts.length !== this.data.drafts.length) this.save({ drafts })
   }
+  /** Informs polling cadence whether APNs wake is active for this gateway. */
+  setPushActive(active: boolean) {
+    this.pushOn = active
+    if (this.interval) this.syncInterval()
+  }
+  private nextPollMs() {
+    const push = this.pushOn || this.host.pushActive?.() === true
+    if (push && this.idlePolls > 0) return 60_000
+    return 12_000
+  }
+  private syncInterval() {
+    if (this.closed) return
+    const desired = this.nextPollMs()
+    if (this.interval && this.intervalMs === desired) return
+    clearInterval(this.interval)
+    this.intervalMs = desired
+    this.interval = setInterval(() => void this.poll(), desired)
+    this.interval.unref?.()
+  }
   // A disabled account has no timers, no network traffic and no permission requests.
   start(immediate = true) {
     if (this.closed || !this.host.native || !this.writable() || this.interval) return
     try {
       this.pruneDrafts()
       if (!this.data.grants.length && !this.data.registered) return
-      this.interval = setInterval(() => void this.poll(), 12000)
-      this.interval.unref()
+      this.syncInterval()
       if (immediate) void this.poll()
     } catch {
       /* A locked Keychain stays locked. The settings page shows the error. */
@@ -228,8 +251,10 @@ export class MacAccess {
     this.session = randomUUID()
     this.lifecycle.abort()
     this.lifecycle = new AbortController()
+    this.idlePolls = 0
     clearInterval(this.interval)
     this.interval = undefined
+    this.intervalMs = 0
     this.synced = ''
   }
   close() {
@@ -441,6 +466,7 @@ export class MacAccess {
       this.synced = revision
       clearInterval(this.interval)
       this.interval = undefined
+      this.intervalMs = 0
       return
     }
     if (!this.host.native) throw Error(denied)
@@ -483,66 +509,98 @@ export class MacAccess {
       if (!request || (previous && !isDeepStrictEqual(previous, request))) conflicts.add(id)
       else if (!previous) batch.set(id, request)
     }
-    for (const request of batch.values()) {
-      this.ensure(generation)
-      const { id, profile, op } = request
-      const at = stamp()
-      const kept = this.data.writes.filter((entry) => at - entry.at < (entry.read ? 660000 : day))
-      let entry: MacRequestEvent | undefined
-      let response: DeviceReply
-      if (kept.some((item) => item.id === id))
-        response = failed('Already handled on this Mac. Check before repeating the request.')
-      else if (kept.length >= 4096) response = unavailable('Too many requests on this Mac.')
-      else {
-        // Reserve before any side effect, including a photo transfer. A pause,
-        // crash or loss of the result still leaves a redacted local receipt.
-        entry = { at, profile, op, outcome: 'undelivered' }
-        this.save({
-          recent: [entry, ...this.data.recent].slice(0, 40),
-          writes: [...kept, { id, at, read: !changes.has(op) && op !== 'photos.get' }],
-        })
-        response = conflicts.has(id)
-          ? failed('Conflicting requests. Ask again.')
-          : await this.answer(request, generation)
-      }
-      this.ensure(generation)
-      let delivered = false
-      try {
-        if (op === 'location.get' && !this.host.visible() && !grants.includes('location.locked'))
-          response = unavailable('Open HQ Bot on this Mac to share location.')
-        if (response.status === 'done' && expired(request, this.data.since))
-          response = unavailable('This request expired. Check before repeating the request.')
-        if (response.file) {
-          const upload = await call('POST', '/files/' + id, response.file)
-          this.ensure(generation)
-          if (upload.ok !== true || upload.accepted === false)
-            response = failed('The photo could not be shared.')
+    if (batch.size === 0) this.idlePolls++
+    else this.idlePolls = 0
+    if (this.interval) this.syncInterval()
+    let dirty = false
+    const flushBatch = () => {
+      if (!dirty) return
+      dirty = false
+      this.host.file.write(this.data)
+    }
+    try {
+      for (const request of batch.values()) {
+        this.ensure(generation)
+        const { id, profile, op } = request
+        const at = stamp()
+        const kept = this.data.writes.filter((entry) => at - entry.at < (entry.read ? 660000 : day))
+        let entry: MacRequestEvent | undefined
+        let response: DeviceReply
+        if (kept.some((item) => item.id === id))
+          response = failed('Already handled on this Mac. Check before repeating the request.')
+        else if (kept.length >= 4096) response = unavailable('Too many requests on this Mac.')
+        else {
+          const isReadOnly = !changes.has(op) && op !== 'photos.get'
+          entry = { at, profile, op, outcome: 'undelivered' }
+          const patch: Partial<Data> = {
+            recent: [entry, ...this.data.recent].slice(0, 40),
+            writes: [...kept, { id, at, read: isReadOnly }],
+          }
+          if (!isReadOnly) {
+            // Reserve durably on disk BEFORE any side effect, including a photo transfer.
+            // A pause, crash or loss of the result still leaves a redacted local receipt.
+            this.save(patch)
+            dirty = false
+          } else {
+            this.cached = { ...this.data, ...patch }
+            dirty = true
+          }
+          response = conflicts.has(id)
+            ? failed('Conflicting requests. Ask again.')
+            : await this.answer(request, generation)
+          if (op === 'drafts.create') dirty = false
         }
-        const result = await call('POST', '/results/' + id, {
-          status: response.status,
-          result: response.result,
-          error: response.error,
-        })
         this.ensure(generation)
-        delivered =
-          result.ok === true &&
-          result.accepted !== false &&
-          (!result.status || result.status === response.status)
-      } catch {
-        this.ensure(generation)
+        let delivered = false
+        try {
+          if (op === 'location.get' && !this.host.visible() && !grants.includes('location.locked'))
+            response = unavailable('Open HQ Bot on this Mac to share location.')
+          if (response.status === 'done' && expired(request, this.data.since))
+            response = unavailable('This request expired. Check before repeating the request.')
+          if (response.file) {
+            const upload = await call('POST', '/files/' + id, response.file)
+            this.ensure(generation)
+            if (upload.ok !== true || upload.accepted === false)
+              response = failed('The photo could not be shared.')
+          }
+          const result = await call('POST', '/results/' + id, {
+            status: response.status,
+            result: response.result,
+            error: response.error,
+          })
+          this.ensure(generation)
+          delivered =
+            result.ok === true &&
+            result.accepted !== false &&
+            (!result.status || result.status === response.status)
+        } catch {
+          this.ensure(generation)
+        }
+        if (!delivered) this.notice = 'A request could not be confirmed. Check Recent requests.'
+        if (!entry) continue
+        const count = response.result?.count
+        const completed: MacRequestEvent = {
+          ...entry,
+          outcome: !delivered ? 'undelivered' : response.status === 'done' ? 'answered' : response.status,
+          ...(typeof count === 'number' && Number.isSafeInteger(count) && count >= 0 ? { count } : {}),
+        }
+        this.cached = {
+          ...this.data,
+          recent: this.data.recent.map((row) => (row === entry ? completed : row)),
+        }
+        dirty = true
+        const draft = this.prepared
+        this.prepared = undefined
+        this.host.updated?.(response.status === 'done' ? draft : undefined)
       }
-      if (!delivered) this.notice = 'A request could not be confirmed. Check Recent requests.'
-      if (!entry) continue
-      const count = response.result?.count
-      const completed: MacRequestEvent = {
-        ...entry,
-        outcome: !delivered ? 'undelivered' : response.status === 'done' ? 'answered' : response.status,
-        ...(typeof count === 'number' && Number.isSafeInteger(count) && count >= 0 ? { count } : {}),
+    } finally {
+      if (dirty && !this.closed && this.generation === generation && this.writable()) {
+        try {
+          flushBatch()
+        } catch {
+          /* Locked Keychain or write failure will be surfaced on next operation. */
+        }
       }
-      this.save({ recent: this.data.recent.map((row) => (row === entry ? completed : row)) })
-      const draft = this.prepared
-      this.prepared = undefined
-      this.host.updated?.(response.status === 'done' ? draft : undefined)
     }
   }
   private async answer(r: DeviceRequest, generation: number): Promise<DeviceReply> {

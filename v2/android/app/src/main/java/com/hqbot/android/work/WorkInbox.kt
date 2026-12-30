@@ -49,13 +49,13 @@ internal val LocalInboxBadge = staticCompositionLocalOf<MutableIntState?> { null
  * or schedule change, yielding to the directory while it owns the live feed. */
 @Composable
 internal fun rememberInboxBadge(model: HqModel): MutableIntState? {
-    val source = model.api ?: return null
+    val source = model.workspaceApi() ?: return null
     if (model.engine == Engine.OPENCLAW || "inbox" !in model.pins || model.switching ||
         !model.currentGateway(source)) return null
     val count = remember(source, model.workEpoch) { mutableIntStateOf(0) }
     if (model.inForeground && model.online && model.nav.page != "inbox") {
         LaunchedEffect(count, model.scheduleRevision, source.profiles) {
-            delay(250)
+            delay(800)
             val client = WorkClient(source)
             val profiles = client.profiles
             val feed = try {
@@ -65,7 +65,7 @@ internal fun rememberInboxBadge(model: HqModel): MutableIntState? {
             } catch (_: Exception) {
                 return@LaunchedEffect
             }
-            if (model.api === source && model.currentGateway(source) && feed.failed.isEmpty())
+            if (model.currentGateway(source) && feed.failed.isEmpty())
                 count.intValue = feed.unread
         }
     }

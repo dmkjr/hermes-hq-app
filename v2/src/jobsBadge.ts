@@ -158,8 +158,10 @@ export function useJobCount(profiles: readonly string[], appearance: Readonly<Re
   return useJobsBadge((s) => jobCount(s.rows, s.dismissed, s.seen, clear, profiles))
 }
 
+export const JOBS_STARTUP_DELAY_MS = 2500
+
 /** Reads the jobs once, then on a change, just after a run is due, and every five minutes. */
-export function watchJobs(profiles: readonly string[]) {
+export function watchJobs(profiles: readonly string[], options?: { initialDelay?: number }) {
   attach()
   let stopped = false,
     reading = false,
@@ -238,7 +240,9 @@ export function watchJobs(profiles: readonly string[]) {
     void read()
   }
   onVisibilityChange(visible)
-  void read()
+  const initialDelay = options?.initialDelay ?? 0
+  if (initialDelay > 0) timer = setTimeout(read, initialDelay)
+  else void read()
   return () => {
     stopped = true
     clearTimeout(timer)
@@ -250,6 +254,6 @@ export function watchJobs(profiles: readonly string[]) {
 export function useJobReads(profiles: readonly string[], active: boolean, scope: string) {
   const key = JSON.stringify([scope, profiles])
   useEffect(() => {
-    if (active && profiles.length) return watchJobs(profiles)
+    if (active && profiles.length) return watchJobs(profiles, { initialDelay: JOBS_STARTUP_DELAY_MS })
   }, [key, active])
 }

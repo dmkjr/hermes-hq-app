@@ -699,6 +699,35 @@ export function streamEvents(chat: Thread, events: ChatEvent[], now = Date.now()
   for (let i = 0; i < events.length; i++) {
     const first = events[i]
     const p = first.payload
+    if (first.type === 'reasoning.delta' || first.type === 'thinking.delta') {
+      let curSeq = chat.seq
+      let curEpoch = chat.epoch
+      let curGen = chat.generation
+      let best: ChatEvent | undefined
+      let end = i
+      for (
+        ;
+        end < events.length &&
+        events[end].type === first.type &&
+        events[end].epoch === first.epoch &&
+        events[end].profile === first.profile &&
+        events[end].sid === first.sid;
+        end++
+      ) {
+        const ev = events[end]
+        if (ev.seq != null && curSeq != null && curEpoch === ev.epoch && ev.seq <= curSeq) continue
+        if (ev.generation != null && curGen > ev.generation && ev.epoch === curEpoch) continue
+        curSeq = ev.seq ?? curSeq
+        curEpoch = ev.epoch ?? curEpoch
+        curGen = ev.generation ?? curGen
+        best = ev
+      }
+      if (best) {
+        chat = eventIn(chat, { ...best, seq: curSeq, epoch: curEpoch, generation: curGen }, now)
+      }
+      i = end - 1
+      continue
+    }
     if (
       first.type !== 'message.delta' ||
       hiddenBody(p) ||
@@ -765,6 +794,25 @@ export function eventIn(
   if (seq != null && chat.seq != null && chat.epoch === event.epoch && seq <= chat.seq) return chat
   if (event.generation != null && chat.generation > event.generation && event.epoch === chat.epoch)
     return chat
+  if (type === 'reasoning.delta' || type === 'thinking.delta') {
+    const nextSeq = seq ?? chat.seq
+    const nextEpoch = event.epoch ?? chat.epoch
+    const nextGen = event.generation ?? chat.generation
+    const nextWait = type === 'reasoning.delta' ? undefined : chat.running ? providerWait(p.text) : chat.waitingReason
+    const nextThinking =
+      type === 'reasoning.delta' && chat.running ? (chat.thinkingSince ?? now) : chat.thinkingSince
+    const recentActivity =
+      chat.lastActivityAt === now || (chat.lastActivityAt != null && now - chat.lastActivityAt < 1000)
+    if (
+      nextSeq === chat.seq &&
+      nextEpoch === chat.epoch &&
+      nextGen === chat.generation &&
+      nextWait === chat.waitingReason &&
+      nextThinking === chat.thinkingSince &&
+      recentActivity
+    )
+      return chat
+  }
   let next = {
     ...chat,
     lastActivityAt: now,

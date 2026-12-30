@@ -56,7 +56,13 @@ internal fun ColumnScope.ProjectDetail(
         val prior = if (completed?.epoch == request.epoch && more > 0) page else null
         chatError = null
         try {
-            val result = withContext(Dispatchers.IO) { state.source.chats(project, prior) }
+            val result = withContext(Dispatchers.IO) {
+                state.source.chats(project, prior) { interim ->
+                    withContext(Dispatchers.Main.immediate) {
+                        if (request.epoch == state.epoch) page = interim
+                    }
+                }
+            }
             if (request.epoch == state.epoch) page = result
         } catch (e: Exception) {
             chatError = problem(e, "Couldn’t load this project’s chats. Showing available previews.")
@@ -147,6 +153,16 @@ internal fun ColumnScope.ProjectDetail(
         position.requestScrollToItem(0)
     }
     val statuses = listOf(ChatState.Needs, ChatState.New, ChatState.Working)
+    val statusCounts = remember(chats, options.coding) {
+        if (!options.coding) chats.groupingBy { it.state }.eachCount() else emptyMap()
+    }
+    val pullCounts = remember(chats, reviews, options.coding) {
+        if (options.coding) buildMap {
+            for (chat in chats) {
+                reviews[chat.key]?.states?.forEach { pr -> put(pr, (get(pr) ?: 0) + 1) }
+            }
+        } else emptyMap()
+    }
     val stageCounts = remember(chats, options, reviews, now) {
         if (options.coding) chats.groupingBy { chat ->
             stageOf(chat, reviews[chat.key], isDone(chat, options, reviews[chat.key], now))
@@ -185,7 +201,7 @@ internal fun ColumnScope.ProjectDetail(
                     }
                 } else {
                     statuses.forEach { status ->
-                        val count = chats.count { it.state == status }
+                        val count = statusCounts[status] ?: 0
                         if (count > 0 || filter.chatState == status) {
                             val selected = filter.chatState == status
                             FilterChip(selected, { setFilter(filter.copy(chatState = if (selected) null else status)) },
@@ -275,7 +291,7 @@ internal fun ColumnScope.ProjectDetail(
         if (options.coding) {
             HorizontalDivider()
             PullState.entries.forEach { pr ->
-                val count = chats.count { reviews[it.key]?.states?.contains(pr) == true }
+                val count = pullCounts[pr] ?: 0
                 if (count > 0 || filter.pull == pr) {
                     MenuItem("${pr.label} · $count", Icons.Filled.AccountTree, checked = filter.pull == pr) {
                         setFilter(filter.copy(pull = pr.takeUnless { it == filter.pull }))
@@ -304,7 +320,7 @@ internal fun ColumnScope.ProjectDetail(
         if (filter.active) MenuItem("Clear filters", Icons.Filled.FilterAltOff) { setFilter(ProjectFilter()); dismiss() }
     }
     if (pickingLane) {
-        SearchChoiceDialog("Filter branches", "Search branches and worktrees", lanes, { lane, term ->
+        SearchChoiceDialog("Filter branches", "Search branches and worktrees", lanes, { lane -> lane.identity }, { lane, term ->
             matchesWords(term, lane.name, lane.path, lane.repository)
         }, { pickingLane = false }) { lane ->
             val chosen = filter.lane?.identity == lane.identity
@@ -320,7 +336,7 @@ internal fun ColumnScope.ProjectDetail(
 
 @Composable
 private fun <T> SearchChoiceDialog(
-    title: String, field: String, rows: List<T>, matches: (T, String) -> Boolean, close: () -> Unit,
+    title: String, field: String, rows: List<T>, key: (T) -> Any, matches: (T, String) -> Boolean, close: () -> Unit,
     row: @Composable (T) -> Unit,
 ) {
     var query by remember { mutableStateOf("") }
@@ -330,8 +346,8 @@ private fun <T> SearchChoiceDialog(
         OutlinedTextField(query, { query = it; list.requestScrollToItem(0) }, Modifier.fillMaxWidth(),
             label = { Text(field) }, singleLine = true)
         LazyColumn(state = list) {
-            if (filtered.isEmpty()) item { Hint("No matches. Try a different search.") }
-            items(filtered) { option -> row(option) }
+            if (filtered.isEmpty()) item(key = "empty") { Hint("No matches. Try a different search.") }
+            items(filtered, key = key) { option -> row(option) }
         }
     }
 }
@@ -367,7 +383,7 @@ private fun DetailHeader(
                 }
                 if (switcher && choices.size > 10) {
                     SearchChoiceDialog("Switch project", "Search projects and folders", choices,
-                        { p, term -> p.matches(term) }, { switcher = false }) { p ->
+                        { p -> p.selection }, { p, term -> p.matches(term) }, { switcher = false }) { p ->
                         ProjectRow(p.name, p.root.ifBlank { suffixes[p.selection] ?: state.prefs.botName(p.profile) },
                             Icons.Filled.Folder, selected = project.selection == p.selection) {
                             switcher = false

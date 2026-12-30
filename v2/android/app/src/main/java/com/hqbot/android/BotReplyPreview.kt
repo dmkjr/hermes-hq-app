@@ -132,8 +132,22 @@ internal suspend fun readBotReply(api: HqApi, owner: BotChatMark, current: () ->
 }
 
 internal class BotPreviews {
+    private class ActiveRead(
+        val api: HqApi,
+        val session: String,
+        val mark: String,
+        val job: Deferred<Boolean>,
+    )
+
     private val saved = mutableStateMapOf<String, BotReplyPreview>()
-    fun clear() = saved.clear()
+    private val permits = Semaphore(3)
+    private val inFlight = mutableMapOf<String, ActiveRead>()
+
+    fun clear() {
+        inFlight.values.forEach { it.job.cancel() }
+        inFlight.clear()
+        saved.clear()
+    }
 
     fun restore(rows: List<JSONObject>, bots: List<Bot>) {
         clear()
@@ -153,8 +167,18 @@ internal class BotPreviews {
             val bot = owners[key]
             if (bot?.primaryMark == null || saved[key]?.shows(bot) != true) saved.remove(key)
         }
+        inFlight.keys.toList().forEach { key ->
+            val bot = owners[key]
+            val active = inFlight[key] ?: return@forEach
+            val mark = bot?.primaryMark
+            if (mark == null || active.session != mark.session || active.mark != mark.key) {
+                active.job.cancel()
+                inFlight.remove(key)
+            }
+        }
     }
 
+    fun snapshot(): List<BotReplyPreview> = saved.values.toList()
     fun json() = JSONArray(saved.values.map(BotReplyPreview::json))
 
     /** The gateway marks a chat unread for any new activity, including reports nobody has to answer. */
@@ -183,8 +207,53 @@ internal class BotPreviews {
         return if (bot.primaryMark != null) thread.copy(preview = "") else thread
     }
 
+    /** Per-bot singleflight keyed by `(botKey, api, session, mark)` so Bot B's mark update never cancels Bot A's read. */
+    fun sync(
+        scope: CoroutineScope,
+        api: HqApi,
+        owners: List<BotChatMark>,
+        current: (BotChatMark) -> Boolean,
+        onChanged: () -> Unit,
+    ) {
+        val byProfile = owners.associateBy(BotChatMark::profile)
+        for (key in inFlight.keys.toList()) {
+            val wanted = byProfile[key]
+            val existing = inFlight[key] ?: continue
+            if (wanted == null || existing.api !== api || existing.session != wanted.session || existing.mark != wanted.key) {
+                existing.job.cancel()
+                inFlight.remove(key)
+            }
+        }
+        for (owner in owners) {
+            if (saved[owner.profile]?.let { it.session == owner.session && it.mark == owner.key } == true) continue
+            val existing = inFlight[owner.profile]
+            if (existing != null && existing.api === api && existing.session == owner.session &&
+                existing.mark == owner.key && existing.job.isActive) continue
+            existing?.job?.cancel()
+            lateinit var entry: ActiveRead
+            val job = scope.async {
+                try {
+                    val updated = permits.withPermit {
+                        if (!current(owner)) return@withPermit false
+                        val result = try { readBotReply(api, owner) { current(owner) } }
+                        catch (e: CancellationException) { throw e }
+                        catch (_: Exception) { return@withPermit false }
+                        if (!current(owner)) return@withPermit false
+                        saved[owner.profile] = result
+                        true
+                    }
+                    if (updated) onChanged()
+                    updated
+                } finally {
+                    if (inFlight[owner.profile] === entry) inFlight.remove(owner.profile)
+                }
+            }
+            entry = ActiveRead(api, owner.session, owner.key, job)
+            inFlight[owner.profile] = entry
+        }
+    }
+
     suspend fun load(api: HqApi, owners: List<BotChatMark>, current: (BotChatMark) -> Boolean) = coroutineScope {
-        val permits = Semaphore(3)
         owners.filter { owner ->
             saved[owner.profile]?.let { it.session == owner.session && it.mark == owner.key } != true
         }.map { owner -> async {

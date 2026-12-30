@@ -2,6 +2,7 @@ import { computerText } from '../computerText'
 import { followJob } from '../liveProgress'
 import { uiText } from '../shared/localization'
 import { errorWords } from '../shared/errorWords'
+import { startVisibleInterval } from '../useVisibleInterval'
 import { windowHidden } from '../windowVisibility'
 import { placeTone } from '../icons/catalog'
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react'
@@ -140,10 +141,19 @@ function Jobs({ bot, workspace = false, protect }: Props) {
   reloadInbox.current = inbox.reload
   useEffect(() => {
     if (!workspace) return
-    const refresh = () => { if (!windowHidden()) reloadInbox.current() }
-    const poll = window.setInterval(refresh, 30000)
-    window.addEventListener('focus', refresh)
-    return () => { window.clearInterval(poll); window.removeEventListener('focus', refresh) }
+    let lastFocus = 0
+    const refresh = () => {
+      if (windowHidden()) return
+      lastFocus = Date.now()
+      reloadInbox.current()
+    }
+    const onFocus = () => {
+      if (windowHidden() || Date.now() - lastFocus < 15_000) return
+      refresh()
+    }
+    const stopPoll = startVisibleInterval(refresh, 30000, { runOnVisible: false })
+    window.addEventListener('focus', onFocus)
+    return () => { stopPoll(); window.removeEventListener('focus', onFocus) }
   }, [workspace])
   const [history, showHistory] = useState('')
   const [run, confirmRun] = useState('')
@@ -246,11 +256,11 @@ function Jobs({ bot, workspace = false, protect }: Props) {
         timer = setTimeout(() => reloadRef.current(), 400)
       }
     })
-    const poll = setInterval(() => {
+    const stopPoll = startVisibleInterval(() => {
       if (!windowHidden() && !loadingRef.current) reloadRef.current()
-    }, running ? 15_000 : 60_000)
+    }, running ? 15_000 : 60_000, { runOnVisible: false })
     return () => {
-      clearInterval(poll)
+      stopPoll()
       clearTimeout(timer)
       stop()
     }
@@ -261,7 +271,7 @@ function Jobs({ bot, workspace = false, protect }: Props) {
   const [working, setWorking] = useState<ReadonlySet<string>>(new Set())
   const unread = useRef({ failed: false, missing: false })
   useEffect(() => {
-    if (!resource.value || unread.current.missing) return
+    if (!resource.value || resource.pending || unread.current.missing) return
     let live = true
     window.hq.call('jobDetails', { profile: bot.id, action: 'working' }).then(({ working }) => {
       if (!live) return
@@ -273,7 +283,7 @@ function Jobs({ bot, workspace = false, protect }: Props) {
       unread.current.failed = true
     })
     return () => { live = false }
-  }, [resource.value, bot.id])
+  }, [resource.value, resource.pending, bot.id])
   const all = useMemo(
     () =>
       scope.flatMap((owner) =>

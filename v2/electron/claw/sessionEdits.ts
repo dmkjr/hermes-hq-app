@@ -8,6 +8,7 @@ import {
   busy,
   checkSessionReply,
   current,
+  invalidateSessionIndex,
   pinned,
   revision,
   sessionGroup,
@@ -51,7 +52,13 @@ function sameMetadata(d: Data) {
     sessionGroup(d),
   ])
 }
-export function sessionEdits(p: Page, s: Data, groups: Data[] | undefined, detail: (key: string) => Screen) {
+export function sessionEdits(
+  p: Page,
+  s: Data,
+  groups: Data[] | undefined,
+  detail: (key: string) => Screen,
+  editOptions: { verified?: boolean } = {},
+) {
   const key = keyOf(s),
     agent = agentOf(s)
   const title = sessionTitle(s)
@@ -72,14 +79,17 @@ export function sessionEdits(p: Page, s: Data, groups: Data[] | undefined, detai
       fields,
       title + ' for ' + sessionTitle(s) + ' on the gateway.',
       async (v) => {
-        const fresh = await current(p, key, s, true)
-        if (sameMetadata(fresh) !== sameMetadata(s))
-          throw Error('Session details changed. Reload before editing.')
+        if (!editOptions.verified) {
+          const fresh = await current(p, key, s, true)
+          if (sameMetadata(fresh) !== sameMetadata(s))
+            throw Error('Session details changed. Reload before editing.')
+        }
         const patch = params(v)
         if ('category' in patch && groups) await freshGroups(p, groups)
         const result = await p.call('sessions.patch', { ...revision(s), ...patch }, 'write')
         if (keyOf(result) && keyOf(result) !== key)
           throw Error('The gateway returned another session. Refresh before continuing.')
+        invalidateSessionIndex(p, key)
         p.wire.changedSession?.(key, 'metadata')
         return 'Session updated.'
       },
@@ -167,6 +177,7 @@ export function sessionEdits(p: Page, s: Data, groups: Data[] | undefined, detai
           }
         }
         const deleted = method === 'sessions.delete'
+        invalidateSessionIndex(p, key)
         p.wire.changedSession?.(key, deleted ? 'delete' : 'history')
         return { notice: action + ' completed.', next: deleted ? 'back' : undefined }
       },
@@ -180,7 +191,7 @@ export function sessionEdits(p: Page, s: Data, groups: Data[] | undefined, detai
       [],
       'Start a separate session from the last completed turn of ' + title + '.',
       async () => {
-        await current(p, key, s, true)
+        if (!editOptions.verified) await current(p, key, s, true)
         const result = await p.call(
           'sessions.create',
           { parentSessionKey: key, fork: true, forkFrom: 'last-completed', idempotencyKey },
@@ -190,6 +201,7 @@ export function sessionEdits(p: Page, s: Data, groups: Data[] | undefined, detai
         const next = keyOf(result)
         if (next === key || !sessionOf(next, agent))
           throw Error('The gateway did not identify the fork. Check your session list before retrying.')
+        invalidateSessionIndex(p)
         p.wire.changedSession?.(next, 'new', key)
         return { notice: 'Session forked.', next: detail(next) }
       },

@@ -193,10 +193,15 @@ export async function updateStatus(http: GatewayHttp, run: Pick<Run, 'pid' | 'ac
   const status: UpdateStatus = {
     running,
     code: typeof r.exit_code === 'number' ? r.exit_code : undefined,
-    lines: maskSecrets(lines.slice(Math.max(0, begin)).join('\n'))
+    lines: maskSecrets(
+      lines
+        .slice(Math.max(0, begin))
+        .map((line) => line.slice(0, 500))
+        .join('\n'),
+    )
       .split('\n')
       .filter((line) => line.trim())
-      .map(clean),
+      .map((line) => line.slice(0, 500)),
     receipt: mine ? updateReceipt(r.receipt) : undefined,
     waiting,
     remaining: waiting ? count(r.wait_remaining_s) : undefined,
@@ -348,11 +353,17 @@ export async function operationStatus(http: GatewayHttp, q: Run) {
     code,
     reason: '',
     receipt: result,
-    lines: maskSecrets(lines.slice(Math.max(0, begin)).join('\n'))
+    lines: maskSecrets(
+      lines
+        .slice(Math.max(0, begin))
+        .slice(-2000)
+        .map((line) => line.slice(0, 500))
+        .join('\n'),
+    )
       .split('\n')
       .filter(Boolean)
       .slice(-2000)
-      .map(clean),
+      .map((line) => line.slice(0, 500)),
   }
 }
 

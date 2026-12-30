@@ -16,6 +16,10 @@ import {isPluginPage,pluginPageId,pluginRows} from '../shared/pluginPages'
 import {usePluginPages} from '../pluginPages'
 import {usePlaceHints} from '../desktopKeys'
 import { memo, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
+import { useShallow } from 'zustand/react/shallow'
+import { jobsBadgeKey } from '../shared/jobAttention'
+import type { Bot, Thread } from '../shared/types'
+import { threadMeta } from '../threadViews'
 import {isMuted} from '../shared/notifications'
 import { badgeText, placeBadges, unreadTaskChats } from '../shared/placeBadges'
 import { sessionListMarks } from '../sessionMetadata'
@@ -63,6 +67,41 @@ function pinBadge(unread: number, waiting: number, counts: boolean) {
   return counts ? { 'data-updates': badgeText(unread) } : { className: 'unread-chats' }
 }
 
+const threadLookupCache = new WeakMap<Record<string, Thread>, Map<string, Thread>>()
+function threadIndexForMeta(meta: Record<string, Thread>) {
+  let index = threadLookupCache.get(meta)
+  if (!index) {
+    index = new Map()
+    for (const thread of Object.values(meta)) {
+      if (thread.requested) index.set(`${thread.profile}\0${thread.requested}`, thread)
+      if (thread.storedId) index.set(`${thread.profile}\0${thread.storedId}`, thread)
+      if (thread.sid) index.set(`${thread.profile}\0${thread.sid}`, thread)
+    }
+    threadLookupCache.set(meta, index)
+  }
+  return index
+}
+const jobOwnersCache = new WeakMap<Bot[], string>()
+function cachedJobOwners(bots: Bot[]) {
+  let owners = jobOwnersCache.get(bots)
+  if (owners === undefined) {
+    owners = bots.filter((b) => !b.members && !b.hidden).map((b) => b.id).sort().join('\n')
+    jobOwnersCache.set(bots, owners)
+  }
+  return owners
+}
+const multiNamesCache = new WeakMap<Bot[], Bot[] | undefined>()
+function cachedMultiNames(bots: Bot[]) {
+  if (!multiNamesCache.has(bots)) {
+    let count = 0
+    for (const b of bots) {
+      if (!b.hidden && !b.members && ++count > 1) break
+    }
+    multiNamesCache.set(bots, count > 1 ? bots : undefined)
+  }
+  return multiNamesCache.get(bots)
+}
+
 export const WorkspaceRail = memo(function WorkspaceRail({ compact }: { compact: boolean }) {
   useGBrainDiscovery()
   const { badgeCount: plugins, groups, addOns } = usePluginNotices()
@@ -76,18 +115,56 @@ export const WorkspaceRail = memo(function WorkspaceRail({ compact }: { compact:
   ].filter(Boolean).join(' · ') || undefined
   const drawer = useHQ((s) => s.sidebarOpen)
   const attention = useAttention()
-  const badges = useHQ((s) => {
-    const bots = new Map(s.bots.map(b => [b.id, b]))
+  const badgeCache = useRef<{ inputs: unknown[]; value: string }>({ inputs: [], value: '0,0,0,0' })
+  const badgesText = useHQ((s) => {
+    const meta = threadMeta(s)
+    const inputs = [
+      s.bots,
+      s.taskChats,
+      s.sideUnread,
+      meta,
+      s.workspace,
+      s.sessionPanel,
+      compact,
+      s.host,
+      attention,
+      s.prefs.pinCounts,
+      s.prefs.unread,
+      s.prefs.seen,
+      s.prefs.muted,
+      s.prefs.muteUntil,
+      s.prefs.workspacePins,
+      s.prefs.nativePins,
+      s.prefs.railLayout,
+      s.prefs.appearance[kanbanKey],
+    ]
+    const prev = badgeCache.current
+    if (prev.inputs.length === inputs.length && inputs.every((v, i) => Object.is(v, prev.inputs[i]))) {
+      return prev.value
+    }
+    const bots = new Map(s.bots.map((b) => [b.id, b]))
+    const bySession = threadIndexForMeta(meta)
     const taskUnread = unreadTaskChats(s.taskChats, (profile, sid) => {
-      const thread = Object.values(s.threads).find(t => t.profile === profile && [t.requested, t.storedId, t.sid].includes(sid))
+      const thread = bySession.get(`${profile}\0${sid}`)
       return !!s.sideUnread.get(profile)?.has(sid) || (thread ? !!thread.unread : !!sessionListMarks(profile)[sid]?.unread)
     })
-    const { chat, sessions, tasks } = placeBadges({ ...s, taskUnread, attention, sessionsPinned: visibleRail(s.prefs, s.host).includes('sessions'),
-      unread: id => hasUnread(bots.get(id)!, s.prefs), muted: id => isMuted(s.prefs, id) })
+    const { chat, sessions, tasks } = placeBadges({
+      bots: s.bots,
+      threads: meta,
+      sideUnread: s.sideUnread,
+      taskUnread,
+      attention,
+      sessionsPinned: visibleRail(s.prefs, s.host).includes('sessions'),
+      unread: (id) => hasUnread(bots.get(id)!, s.prefs),
+      muted: (id) => isMuted(s.prefs, id),
+    })
     // The Bot list beside the chat already marks each unread row. A task's chat has no row of its own there.
     const listed = !s.workspace && !s.sessionPanel && !compact && !s.prefs.pinCounts
-    return [listed ? tasks : chat.unread, chat.waiting, sessions.unread, sessions.waiting].join()
-  }).split(',').map(Number)
+    const next = [listed ? tasks : chat.unread, chat.waiting, sessions.unread, sessions.waiting].join()
+    badgeCache.current = { inputs, value: next }
+    return next
+  })
+  const badges = useMemo(() => badgesText.split(',').map(Number), [badgesText])
   const host = useHQ((s) => s.host)
   const native = host?.nativeWorkspace
   const claw = isOpenClaw(host)
@@ -96,15 +173,39 @@ export const WorkspaceRail = memo(function WorkspaceRail({ compact }: { compact:
   const resetRail = defaultRail(host)
   const clawWork = claw ? nativeGroups.find(group => group.group === 'OpenClaw · Work')?.entries.filter(({id})=>railAvailable(id,host)) ?? [] : []
   const shortcuts = nativeShortcuts.filter(entry=>!inWindow(entry.id))
-  const prefs=useHQ(s=>s.prefs)
-  const pins=visibleRail(prefs,host)
+  const prefs = useHQ(
+    useShallow((s) => ({
+      pinCounts: s.prefs.pinCounts,
+      railUsage: s.prefs.railUsage,
+      workspacePins: s.prefs.workspacePins,
+      nativePins: s.prefs.nativePins,
+      railLayout: s.prefs.railLayout,
+      kanban: s.prefs.appearance[kanbanKey],
+      jobsBadge: s.prefs.appearance[jobsBadgeKey],
+    })),
+  )
+  const railPrefs = useMemo(
+    () => ({
+      workspacePins: prefs.workspacePins,
+      nativePins: prefs.nativePins,
+      railLayout: prefs.railLayout,
+      appearance: prefs.kanban === undefined ? undefined : { [kanbanKey]: prefs.kanban },
+    }),
+    [prefs.workspacePins, prefs.nativePins, prefs.railLayout, prefs.kanban],
+  )
+  const jobAppearance = useMemo(
+    () => (prefs.jobsBadge === undefined ? {} : { [jobsBadgeKey]: prefs.jobsBadge }),
+    [prefs.jobsBadge],
+  )
+  const pins = useMemo(() => visibleRail(railPrefs, host), [railPrefs, host])
   const mac = host?.platform === 'darwin'
   const hint=usePlaceHints(pins,mac)
-  const jobOwners = useHQ(s => s.bots.filter(b => !b.members && !b.hidden).map(b => b.id).sort().join('\n'))
+  const jobOwners = useHQ((s) => cachedJobOwners(s.bots))
   const jobProfiles = useMemo(() => jobOwners ? jobOwners.split('\n') : [], [jobOwners])
-  useJobReads(jobProfiles, useHQ(s => s.status === 'online') && pins.includes('jobs'), gatewayScope(host))
-  useWaitingReads(useHQ(s => s.status === 'online') && !claw, gatewayScope(host))
-  const jobIssues = useJobCount(jobProfiles, prefs.appearance)
+  const online = useHQ((s) => s.status === 'online')
+  useJobReads(jobProfiles, online && pins.includes('jobs'), gatewayScope(host))
+  useWaitingReads(online && !claw, gatewayScope(host))
+  const jobIssues = useJobCount(jobProfiles, jobAppearance)
   const jobsOut = useJobsRunning(jobProfiles)
   const toggle=togglePin
   const [context,show]=useState<{at:MenuPoint;id:string;trigger:HTMLElement}>()
@@ -162,7 +263,7 @@ export const WorkspaceRail = memo(function WorkspaceRail({ compact }: { compact:
   const popup = useRef<HTMLDivElement>(null)
   const [expanded, expand] = useState(false)
   usePluginPages(expanded || !!prefs.nativePins?.some(isPluginPage))
-  const names = useHQ(s => s.bots.filter(b => !b.hidden && !b.members).length > 1 ? s.bots : undefined)
+  const names = useHQ((s) => cachedMultiNames(s.bots))
   const connectorIssues = useConnectorIssues(expanded)
   const needs = useClawNeeds(expanded)
   const [query, search] = usePageQuery('more')
@@ -362,8 +463,8 @@ export const WorkspaceRail = memo(function WorkspaceRail({ compact }: { compact:
           <PageHeading title={uiText("More")} onOpen={close} />
           <button onClick={()=>{close();modal('pins')}}>{uiText("Edit pins")}</button>
           <button
-            disabled={kanbanMode(prefs)==='auto' && JSON.stringify(railLayout(prefs))===JSON.stringify(railLayout(resetRail))}
-            onClick={() => pref(kanbanMode(prefs)==='auto'?resetRail:{...resetRail,appearance:{...prefs.appearance,[kanbanKey]:'auto'}})}
+            disabled={kanbanMode(railPrefs)==='auto' && JSON.stringify(railLayout(railPrefs))===JSON.stringify(railLayout(resetRail))}
+            onClick={() => pref(kanbanMode(railPrefs)==='auto'?resetRail:{...resetRail,appearance:{...get().prefs.appearance,[kanbanKey]:'auto'}})}
           >
             {uiText("Reset pins")}
           </button>

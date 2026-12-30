@@ -47,15 +47,18 @@ internal fun metaAccepted(reply: JSONObject, body: JSONObject): Boolean {
 }
 
 internal suspend fun HqApi.syncPreferences(
-    which: SharedDoc, base: JSONObject?, local: JSONObject, check: () -> Boolean
+    which: SharedDoc, base: JSONObject?, local: JSONObject,
+    initialRoster: JSONObject? = null,
+    check: () -> Boolean
 ): JSONObject {
     suspend fun guard() {
         currentCoroutineContext().ensureActive()
         if (!check()) throw GatewayError("The gateway or device settings changed. Sync again.")
     }
-    repeat(4) {
+    repeat(4) { attempt ->
         guard()
-        val roster = rpc("profiles.list", obj("include_sessions" to false))
+        val roster = if (attempt == 0 && initialRoster != null) initialRoster
+            else rpc("profiles.list", obj("include_sessions" to false))
         guard()
         val rows = roster.rows("profiles")
         val row = rows.singleOrNull { it.text("name") == "default" }
@@ -100,14 +103,21 @@ internal class PreferenceSync(
             try {
                 val api = gateway() ?: run { status = "Waiting for a connection."; return@launch }
                 val failures = mutableListOf<String>()
+                var sharedRoster: JSONObject? = null
                 for (which in SharedDoc.entries) {
                     val before = preferences()
                     if (!which.enabled(before)) continue
                     val snapshot = before.child("syncBase").optJSONObject(which.field)
                     if (which == SharedDoc.FAVORITES && api.demo) continue
                     try {
+                        if (!current(api) || !which.enabled(preferences())) return@launch
+                        if (sharedRoster == null) {
+                            sharedRoster = api.rpc("profiles.list", obj("include_sessions" to false))
+                        }
                         val local = which.project(before)
-                        val merged = api.syncPreferences(which, snapshot, local) { current(api) && which.enabled(preferences()) }
+                        val merged = api.syncPreferences(which, snapshot, local, sharedRoster) {
+                            current(api) && which.enabled(preferences())
+                        }
                         val latest = preferences()
                         if (!current(api) || !which.enabled(latest)) return@launch
                         val updated = latest.copyObject()

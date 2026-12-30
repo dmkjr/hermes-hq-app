@@ -57,9 +57,15 @@ const valid = (v: unknown): v is Data => {
 export function phoneFile(dir: string, identity: string, cipher: SecureCipher) {
   return new PrivateRecord(join(dir, 'phone', digest(identity)), cipher, valid)
 }
-export function assertPhoneIdle(file: Pick<PrivateRecord<Data>, 'read'>, profile?: string) {
-  if (file.read()?.records.some(({ call }) =>
-    activeCall(call.state) && (profile === undefined || call.profile === profile)))
+export function assertPhoneIdle(
+  file: Pick<PrivateRecord<Data>, 'read'> & { peek?: PrivateRecord<Data>['peek'] },
+  profile?: string,
+) {
+  const data = file.peek ? file.peek() : file.read()
+  if (
+    data?.records.some(({ call }) =>
+      activeCall(call.state) && (profile === undefined || call.profile === profile))
+  )
     throw Error('End the phone call and check its status before making this change.')
 }
 function same(r: StoredCall, root: string, q: PhoneScope) {
@@ -95,7 +101,7 @@ export class Phone {
   live: (active: boolean) => void = () => {}
   private unsaved?: StoredCall
   constructor(
-    private file: Pick<PrivateRecord<Data>, 'check' | 'read' | 'write'>,
+    private file: Pick<PrivateRecord<Data>, 'check' | 'read' | 'write'> & { peek?: PrivateRecord<Data>['peek'] },
     private owner: (profile: string) => string | undefined,
     private approve: () => Promise<void>,
     private portal: () => Promise<void>,
@@ -125,7 +131,8 @@ export class Phone {
   /** Phone calls can be placed from this chat's Bot now. */
   ready(profile: string) {
     try {
-      return this.writable() && !!this.owner(profile) && !!this.file.read()?.account?.setup
+      const data = this.file.peek ? this.file.peek() : this.file.read()
+      return this.writable() && !!this.owner(profile) && !!data?.account?.setup
     } catch {
       // A locked Keychain cannot place a call either.
       return false
@@ -138,7 +145,8 @@ export class Phone {
   leavingCall() {
     if (this.dialing.size || this.stopping.size || this.unsaved) return true
     try {
-      return !!this.file.read()?.records.some(({ call }) => activeCall(call.state))
+      const data = this.file.peek ? this.file.peek() : this.file.read()
+      return !!data?.records.some(({ call }) => activeCall(call.state))
     } catch {
       // Never claim that it is safe to leave if the call record is locked.
       return true

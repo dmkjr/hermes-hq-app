@@ -51,6 +51,7 @@ type Watch = {
   names: ReadonlyMap<string, string>
   started: boolean
   seen: Map<string, number>
+  mains: Set<string>
   busy: Set<string>
   maybe: Set<string>
   waiting: Map<string, ClearNotices | undefined>
@@ -64,7 +65,9 @@ type Watch = {
 const changeGap = 3000,
   busyGap = 10000,
   idleGap = 30000,
-  confirmGap = 2000
+  confirmGap = 2000,
+  maxVerifyConcurrent = 2,
+  maxTrackedChats = 500
 
 /** Alerts for a gateway whose window is closed while "Check in the background"
  * is on. It reads chat status only. It never opens a chat or answers a request. */
@@ -72,10 +75,25 @@ export class BackgroundAlerts {
   private watching = new Map<string, Watch>()
   private contexts = new Map<string, AlertContext>()
   private count = 0
+  private verifyActive = 0
+  private verifyQueue: (() => void)[] = []
   constructor(
     private connect: (id: string, handlers: AlertHandlers) => AlertSource,
     private asleep: (id: string) => boolean = () => false,
   ) {}
+
+  private acquireVerifySlot(): Promise<void> | undefined {
+    if (this.verifyActive < maxVerifyConcurrent) {
+      this.verifyActive++
+      return undefined
+    }
+    return new Promise<void>((resolve) => this.verifyQueue.push(resolve))
+  }
+  private releaseVerifySlot() {
+    const next = this.verifyQueue.shift()
+    if (next) next()
+    else this.verifyActive--
+  }
 
   /** Call before the background check starts for a window that is closing. */
   remember(id: string, context: AlertContext) {
@@ -108,6 +126,7 @@ export class BackgroundAlerts {
       names: new Map(),
       started: false,
       seen: new Map(),
+      mains: new Set(),
       busy: new Set(),
       maybe: new Set(),
       waiting: new Map(),
@@ -183,8 +202,11 @@ export class BackgroundAlerts {
     watch.names = names
     const markers = new Map(watch.context.markers.map((m) => [m.profile, m]))
     const waiting = new Set<string>()
+    const present = new Set<string>()
     for (const chat of chats) {
       const { sid, profile, main, preview } = chat
+      present.add(sid)
+      if (main) watch.mains.add(sid)
       const quiet = chat.outside && watch.context.preferences?.outside === false
       if (chat.waiting && !quiet) {
         waiting.add(sid)
@@ -208,6 +230,21 @@ export class BackgroundAlerts {
       const marker = main ? markers.get(profile) : undefined
       if (marker) marker.through = Math.max(marker.through, chat.at)
       if (fresh && !quiet) void this.reply(id, watch, chat)
+    }
+    for (const sid of watch.seen.keys()) {
+      if (!present.has(sid) && !watch.mains.has(sid)) watch.seen.delete(sid)
+    }
+    for (const sid of watch.busy) {
+      if (!present.has(sid) && !watch.mains.has(sid)) watch.busy.delete(sid)
+    }
+    while (watch.seen.size > maxTrackedChats) {
+      const oldest = watch.seen.keys().next().value!
+      watch.seen.delete(oldest)
+      watch.mains.delete(oldest)
+      watch.busy.delete(oldest)
+    }
+    while (watch.busy.size > maxTrackedChats) {
+      watch.busy.delete(watch.busy.values().next().value!)
     }
     for (const sid of watch.maybe) if (!waiting.has(sid)) watch.maybe.delete(sid)
     for (const [sid, target] of watch.waiting) {
@@ -261,7 +298,17 @@ export class BackgroundAlerts {
     if (Array.isArray(quiet) && quiet.some((row) => row.profile === profile && row.session === sid)) return
     if (this.off(watch, 'replies') && this.off(watch, 'errors')) return
     // Older history can be unreadable. A reply still alerts then, as on iPhone.
-    const turn = await watch.source.verify?.(chat).catch(() => undefined)
+    let turn: { kind: 'reply' | 'failed' | 'none'; text: string } | undefined
+    if (watch.source.verify) {
+      const wait = this.acquireVerifySlot()
+      if (wait) await wait
+      try {
+        if (this.watching.get(id) !== watch) return
+        turn = await watch.source.verify(chat).catch(() => undefined)
+      } finally {
+        this.releaseVerifySlot()
+      }
+    }
     if (this.watching.get(id) !== watch || turn?.kind === 'none') return
     if (turn?.kind === 'failed')
       return this.send(watch, {

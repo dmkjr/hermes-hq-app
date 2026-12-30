@@ -34,11 +34,20 @@ class ClawChat internal constructor(private val client: ClawClient) {
     private val stream = ClawStream()
     private val roster = mutableMapOf<String, ClawBot>()
     private val listed = mutableMapOf<String, ClawSession>()
+    private data class GlobalSessionsSnapshot(
+        val epoch: Long,
+        val rosterVersion: Long,
+        val payload: JSONObject,
+        val fetchedAtMs: Long,
+        val consumedBy: MutableSet<String> = HashSet(),
+    )
+    private var globalSessions: GlobalSessionsSnapshot? = null
     private var rosterVersion = 0L
     private var ticket = 0L
 
     internal fun reset() {
         rosterVersion++
+        globalSessions = null
         stream.clear()
         roster.clear()
         listed.clear()
@@ -128,6 +137,13 @@ class ClawChat internal constructor(private val client: ClawClient) {
             }
             listed.entries.removeAll { (_, session) -> roster[session.agentId]?.owns(session.key) != true }
             stream.rooms.entries.removeAll { (key, room) -> roster[room.session.agentId]?.owns(key) != true }
+            val rows = summaries?.optJSONArray("sessions")
+            val hasMore = summaries?.opt("hasMore")
+            val reusable = summaries != null && rows != null && hasMore != true && rows.length() < 300 &&
+                (rows.length() > 0 || hasMore == false)
+            globalSessions = if (reusable) {
+                GlobalSessionsSnapshot(epoch, version, summaries, System.nanoTime() / 1_000_000L)
+            } else null
         }
         return bots
     }
@@ -139,22 +155,35 @@ class ClawChat internal constructor(private val client: ClawClient) {
         filter: ClawFilter = ClawFilter.STORED,
     ): ClawSessions {
         checkOffset(offset)
-        val epoch = synchronized(lock) {
-            requireBot(bot)
-            client.epoch
-        }
         val search = query.trim().take(256)
-        val params = pageParams(if (filter == ClawFilter.LIVE) 200 else 75)
-            .put("agentId", bot.id).put("offset", offset).withString("search", search)
-        if (bot.primary) params.put("includeGlobal", true)
-        when (filter) {
-            ClawFilter.LIVE -> params.put("activeOnly", true)
-            ClawFilter.PINNED -> params.put("pinned", true)
-            ClawFilter.ARCHIVED -> params.put("archived", true)
-            else -> Unit
+        val (epoch, cachedPayload) = synchronized(lock) {
+            requireBot(bot)
+            val ep = client.epoch
+            val snap = globalSessions
+            val nowMs = System.nanoTime() / 1_000_000L
+            val reused = if (
+                offset == 0 && search.isEmpty() &&
+                (filter == ClawFilter.DIRECTORY || filter == ClawFilter.STORED) &&
+                snap != null && snap.epoch == ep && snap.rosterVersion == rosterVersion &&
+                nowMs - snap.fetchedAtMs in 0L..5_000L && snap.consumedBy.add(bot.id)
+            ) snap.payload else null
+            ep to reused
         }
-        val data = client.request(epoch, "sessions.list", params)
-        val index = if (search.isNotEmpty() && offset == 0 && filter == ClawFilter.STORED &&
+        val data = if (cachedPayload != null) {
+            cachedPayload
+        } else {
+            val params = pageParams(if (filter == ClawFilter.LIVE) 200 else 75)
+                .put("agentId", bot.id).put("offset", offset).withString("search", search)
+            if (bot.primary) params.put("includeGlobal", true)
+            when (filter) {
+                ClawFilter.LIVE -> params.put("activeOnly", true)
+                ClawFilter.PINNED -> params.put("pinned", true)
+                ClawFilter.ARCHIVED -> params.put("archived", true)
+                else -> Unit
+            }
+            client.request(epoch, "sessions.list", params)
+        }
+        val index = if (cachedPayload == null && search.isNotEmpty() && offset == 0 && filter == ClawFilter.STORED &&
             client.advertises("sessions.search")) {
             val searchScope = JSONObject().put("agentId", bot.id).apply {
                 if (bot.primary) put("includeGlobal", true)
@@ -323,6 +352,7 @@ class ClawChat internal constructor(private val client: ClawClient) {
             if (key in stream.rooms) changed()
             stream.rooms[key] = ClawStream.Room(session).apply { opened = true }
             listed[key] = session
+            globalSessions = null
         }
         return session
     }
@@ -398,6 +428,7 @@ class ClawChat internal constructor(private val client: ClawClient) {
                 onSent = { submitted = true },
             )
             return synchronized(lock) {
+                globalSessions = null
                 if (stream.rooms[session.key] !== room || !result.belongs(session.agentId, session.key, session.sessionId))
                     return@synchronized uncertain()
                 if (result.flag("ok") == false || result.str("status") == "error")
@@ -573,6 +604,7 @@ class ClawChat internal constructor(private val client: ClawClient) {
                     room.session = it
                     room.revision++
                     listed[it.key] = it
+                    globalSessions = null
                 }
             }
         } catch (e: Exception) {

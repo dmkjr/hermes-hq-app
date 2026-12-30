@@ -3,7 +3,7 @@ import { GatewayConfigurationError } from '../vendor/hermes/node/gateway-client'
 import { reachability, remoteProfileTarget } from './gatewayReachability'
 import { execFile } from 'node:child_process'
 import { record, string } from '../src/shared/identity'
-import { bootstrap, gatewayBinding, localCommand, validProfile } from './connection'
+import { bootstrap, gatewayBinding, localCommand, validProfile, withLocalGrantSlot } from './connection'
 import type { Hermes } from './gateway'
 import type { AuthenticatedFetch } from './remoteTransport'
 import { refusal, type GatewayReason } from './gatewayReason'
@@ -166,43 +166,50 @@ function runTicketProcess(
 }
 // Protocol 1 does not negotiate multi-request support. Keep the one-shot
 // exchange even when several reads share the same connection setup.
-export async function localTicket(profile: string, owner: BoundGateway, purpose: Purpose | 'interactive') {
-  const { bin, cwd, env } = localCommand()
-  try {
-    return await runTicketProcess(
-      bin,
-      ['--profile', profile, 'gateway', 'tickets', '--serve'],
-      env,
-      cwd,
-      owner,
-      purpose,
-    )
-  } catch (err) {
-    if (err instanceof GatewayHttpError) throw err
-    const code =
-      typeof (err as NodeJS.ErrnoException | undefined)?.code === 'string'
-        ? (err as NodeJS.ErrnoException).code
-        : undefined
-    if (code === 'ENOENT' && !process.env.HQ_BOT_HERMES) {
-      const fast = bootstrap(profile)
-      if (fast) {
-        try {
-          return await runTicketProcess(
-            fast.python,
-            ['-I', '-c', ticketBootstrap, fast.root, fast.base, profile],
-            { ...env, HERMES_HOME: fast.base },
-            cwd,
-            owner,
-            purpose,
-          )
-        } catch (fallbackErr) {
-          if (fallbackErr instanceof GatewayHttpError) throw fallbackErr
-          throw ticketError(fallbackErr)
+export async function localTicket(
+  profile: string,
+  owner: BoundGateway,
+  purpose: Purpose | 'interactive',
+  signal?: AbortSignal,
+) {
+  return withLocalGrantSlot(async () => {
+    const { bin, cwd, env } = localCommand()
+    try {
+      return await runTicketProcess(
+        bin,
+        ['--profile', profile, 'gateway', 'tickets', '--serve'],
+        env,
+        cwd,
+        owner,
+        purpose,
+      )
+    } catch (err) {
+      if (err instanceof GatewayHttpError) throw err
+      const code =
+        typeof (err as NodeJS.ErrnoException | undefined)?.code === 'string'
+          ? (err as NodeJS.ErrnoException).code
+          : undefined
+      if (code === 'ENOENT' && !process.env.HQ_BOT_HERMES) {
+        const fast = bootstrap(profile)
+        if (fast) {
+          try {
+            return await runTicketProcess(
+              fast.python,
+              ['-I', '-c', ticketBootstrap, fast.root, fast.base, profile],
+              { ...env, HERMES_HOME: fast.base },
+              cwd,
+              owner,
+              purpose,
+            )
+          } catch (fallbackErr) {
+            if (fallbackErr instanceof GatewayHttpError) throw fallbackErr
+            throw ticketError(fallbackErr)
+          }
         }
       }
+      throw ticketError(err)
     }
-    throw ticketError(err)
-  }
+  }, signal)
 }
 export async function responseBytes(
   response: Response,

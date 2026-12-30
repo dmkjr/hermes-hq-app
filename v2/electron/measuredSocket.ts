@@ -1,4 +1,5 @@
 import WS from 'ws'
+import { noteUploadChunkProgress } from '../vendor/hermes/json-rpc-channel'
 import type { GatewayConnection } from '../vendor/hermes/node/gateway-client'
 import type { SentBytes } from './stagedUpload'
 
@@ -24,25 +25,73 @@ const watcher = (data: unknown) => {
   return [...watched].find((row) => end.includes(row.end))
 }
 
+const URGENT_FRAME_RE = /"method"\s*:\s*"(?:gateway\.ping|session\.interrupt|approval\.respond|clarify\.respond|prompt\.submit|session\.steer|session\.redirect)"/
+const isUrgentFrame = (data: unknown) => typeof data === 'string' && data.length < 16_384 && URGENT_FRAME_RE.test(data)
+const isPingFrame = (data: unknown) => typeof data === 'string' && data.length < 512 && /"method"\s*:\s*"gateway\.ping"/.test(data)
+
 type Send = Parameters<WS['send']>
 export class MeasuredSocket extends WS {
   private pieces?: Send[]
+  private urgentPieces?: Send[]
+  private _lastChunkAt = 0
+
+  get isDraining() {
+    return this.pieces !== undefined
+  }
+
+  get lastChunkAt() {
+    return this._lastChunkAt
+  }
+
   override send(...args: unknown[]) {
     const [data] = args
-    // No other message may come between the pieces of one.
-    if (this.pieces) return void this.pieces.push(args as Send)
+    // No other data frame may come between the fragments of one message (RFC 6455).
+    if (this.pieces) {
+      if (isUrgentFrame(data)) {
+        ;(this.urgentPieces ??= []).push(args as Send)
+        // RFC 6455 §5.4 permits control ping frames inside a fragmented message to verify peer liveness.
+        if (isPingFrame(data) && this.readyState === WS.OPEN) {
+          try {
+            super.ping()
+          } catch {
+            // Ignore control-ping races on closing sockets.
+          }
+        }
+      } else {
+        this.pieces.push(args as Send)
+      }
+      return
+    }
     const row = this.readyState === WS.OPEN ? watcher(data) : undefined
     if (!row) return super.send(...(args as Send))
-    const body = Buffer.from(data as string)
+    const text = data as string
+    const frameTail = text.slice(-tail)
+    const body = Buffer.from(text)
     const waiting: Send[] = (this.pieces = [])
+    this.urgentPieces = undefined
+    this._lastChunkAt = Date.now()
+    noteUploadChunkProgress(frameTail)
+    const onPong = () => {
+      this._lastChunkAt = Date.now()
+      noteUploadChunkProgress(frameTail)
+    }
+    this.on('pong', onPong)
     let at = 0
     const next = (error?: Error | null) => {
-      if (at && !error) row.progress(at, body.length)
+      if (at && !error) {
+        this._lastChunkAt = Date.now()
+        noteUploadChunkProgress(frameTail)
+        row.progress(at, body.length)
+      }
       if (error || at >= body.length || this.readyState !== WS.OPEN) {
+        this.off('pong', onPong)
+        const urgent = this.urgentPieces
         this.pieces = undefined
+        this.urgentPieces = undefined
         const done = args.findLast((arg) => typeof arg === 'function') as
           ((error?: Error) => void) | undefined
         done?.(error ?? (at < body.length ? Error('The connection closed.') : undefined))
+        if (urgent) for (const message of urgent) this.send(...message)
         for (const message of waiting) this.send(...message)
         return
       }

@@ -141,18 +141,30 @@ function summary(result: Data) {
     issues.join('\n'),
   )
 }
+const settle = <T,>(fn: () => Promise<T>) =>
+  fn().then(
+    (value) => ({ ok: true as const, value }),
+    (error: unknown) => ({ ok: false as const, error }),
+  )
 export async function worktrees(p: Page) {
   const roots = new Set<string>()
   let items: Data[] = []
+  const canList = p.can('worktrees.list')
+  const [worktreesRes, projectsRes] = await Promise.all([
+    canList ? settle(() => list(p)) : Promise.resolve({ ok: true as const, value: [] as Data[] }),
+    settle(() => projectList(p)),
+  ])
   await p.part('Worktrees', async () => {
-    if (!p.can('worktrees.list')) return
-    items = (await list(p)).sort((a, b) => Number(b.lastActiveAt || 0) - Number(a.lastActiveAt || 0))
+    if (!canList) return
+    if (!worktreesRes.ok) throw worktreesRes.error
+    items = worktreesRes.value.sort((a, b) => Number(b.lastActiveAt || 0) - Number(a.lastActiveAt || 0))
     items.forEach((d) => {
       if (text(d.repoRoot)) roots.add(text(d.repoRoot))
     })
   })
   await p.part('Projects', async () => {
-    const { registered, observed } = await projectList(p)
+    if (!projectsRes.ok) throw projectsRes.error
+    const { registered, observed } = projectsRes.value
     for (const d of [...registered, ...observed]) if (projectRoot(d)) roots.add(projectRoot(d))
   })
   p.group('Manage worktrees', [

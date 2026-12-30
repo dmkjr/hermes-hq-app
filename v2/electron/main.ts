@@ -286,7 +286,7 @@ import { PerformanceLog, performanceRoute } from './performanceLog'
 import { logPath, logTag } from '../src/shared/logTags'
 import { isStreamDelta } from '../src/shared/messages'
 import { FirstRun } from './firstRun'
-import { AppDiagnostics, rejectionText, systemReports } from './diagnostics'
+import { AppDiagnostics, rejectionText, systemReportsAsync } from './diagnostics'
 import { SignInUpdates, signedInHttp } from './signInUpdate'
 import { HermesUpdates } from './hermesUpdates'
 import { AddOns } from './addOns'
@@ -1474,7 +1474,7 @@ function desktop(id: string) {
   const listSessions=async (q:Ops['sessions'][0])=>{
     if (!['archived','pinned','unread'].includes(q.scope??'')) return hermes.sessions(q)
     return hermes.scopedRead(q, async () => {
-      const list = await (id ? scopedHistory(service,q) : hermes.sessions(q))
+      const list = await (id ? scopedHistory(service, q) : hermes.sessions(q))
       return hermes.visibleSessions(q.profile, list, q.scope === 'unread')
     })
   }
@@ -1564,9 +1564,10 @@ function desktop(id: string) {
   }
   const foundFolders=new FoundFolders({
     profiles:()=>[...hermes.profiles.rows.keys()],
-    tree:profile=>hermes.client(profile).request('projects.tree',{preview_limit:3}),
+    tree:profile=>hermes.rpc(profile,'projects.tree',{preview_limit:3}),
     config:profile=>service({profile,path:'/api/config',includeDefaultProfile:true}),
     mainFolder:profile=>hermes.mainChatFolder(profile),
+    knownMainFolder:profile=>string(record(hermes.profiles.rows.get(profile)?.canonical_session).cwd)||undefined,
   })
   if(!claw)hermes.foundFolder=(profile,path)=>foundFolders.check(profile,path)
   if(!claw)hermes.defaultFolder=async profile=>{
@@ -1602,6 +1603,7 @@ function desktop(id: string) {
         return accounts.session(source).authenticatedFetch(route, init)
       }
       const linkedHttp = source && client instanceof Hermes ? gatewayHttp(client, fetch) : undefined
+      const clientHttp = client instanceof Hermes ? (linkedHttp ?? gatewayHttp(client)) : undefined
       if (linkedHttp && client instanceof Hermes) {
         client.displayHistory.source = linkedHttp
         const here = () => { try { check(); return true } catch { return false } }
@@ -1642,11 +1644,11 @@ function desktop(id: string) {
       if (client instanceof Hermes) client.onlooker = onlooker
       return {
         hermes: client instanceof Hermes,
-        http: client instanceof Hermes ? gatewayHttp(client, source ? fetch : undefined) : undefined,
+        http: clientHttp,
         readMark: client instanceof Hermes ? async (profile, sid, through, current) => {
           const enabled = () => ownerSessionSync.get(alertScope(source)) === true
           if (!enabled()) throw Error(uiText('Read sync is not enabled for this source.', interfaceLanguage(app.getPreferredSystemLanguages())))
-          return gatewayReadMark(gatewayHttp(client, source ? fetch : undefined),
+          return gatewayReadMark(clientHttp!,
             {profile, sid, intent: {unread: false, through}}, () => client.mainSession(profile, true),
             () => { check(); return enabled() && current() })
         } : undefined,
@@ -1701,7 +1703,7 @@ function desktop(id: string) {
           supportsSide: () => client.supportsSide(),
         }),
         transcribe: client instanceof Hermes ? (profile, data) =>
-          gatewayTranscript(gatewayHttp(client, source ? fetch : undefined), profile, data, 'audio/wav') : undefined,
+          gatewayTranscript(clientHttp!, profile, data, 'audio/wav') : undefined,
         memo: (data, metadata) => sourceFiles.temporaryMemo(data, metadata),
         pick: async remaining => {
           const result = await dialog.showOpenDialog(win!, { properties: ['openFile', 'multiSelections'] })
@@ -2377,7 +2379,7 @@ function desktop(id: string) {
   }
   // A repository link names a project folder. Only a folder this Bot has saved may be linked.
   const savedProjectFolder=async({profile,project}:{profile:string;project:string})=>{
-    const {projects}=await hermes.client(profile).request<{projects:import('../vendor/hermes/gateway-contract.generated').ProjectInfo[]}>('projects.list',{})
+    const {projects}=await hermes.rpc(profile,'projects.list',{}) as {projects:import('../vendor/hermes/gateway-contract.generated').ProjectInfo[]}
     if(!projects.some(p=>!p.archived&&projectDirectory(p)===project))
       throw Error('This project folder changed. Review the project before continuing.')
   }
@@ -2881,7 +2883,7 @@ function desktop(id: string) {
         system: process.getSystemVersion(), platform: process.platform, network: net.isOnline(),
         memory: app.getAppMetrics().reduce((sum, row) => sum + row.memory.workingSetSize, 0),
         gateway: id, address: id ? new URL(accounts.base(id)).host : undefined,
-        reports: mac ? systemReports(join(homedir(), 'Library/Logs/DiagnosticReports'), app.name) : [],
+        reports: mac ? await systemReportsAsync(join(homedir(), 'Library/Logs/DiagnosticReports'), app.name) : [],
       })
       if (q.action === 'read' || q.action === 'logging')
         return { ...view, logging: { detailed: logging.detailed, ...(claw ? {} : { performance: logging.performance }) } }
@@ -3197,6 +3199,7 @@ function desktop(id: string) {
       notificationRoutes?.forget(other)
       pushGateways?.forget(other)
       donations.forget(donated)
+      ownerSessionSync.delete(donated)
       roomPlaces.forget(other)
       void tileWidgets?.forget(identity).catch(() => console.warn('Could not remove the widget pictures.'))
       void tasksWidget?.forget(identity).catch(() => console.warn('Could not remove the widget’s tasks.'))
@@ -3357,7 +3360,10 @@ function desktop(id: string) {
         return await createProject(q, { profiles: [...hermes.profiles.rows.keys()], service,
           chosen: path => { try { return !!files.chosenDirectory(path) } catch { return false } },
           request: (profile, method, params) => hermes.client(profile).request(method, params, 30000) })
-      } finally { hermes.readCache.invalidateDomain('projects') }
+      } finally {
+        hermes.readCache.invalidateDomain('projects-meta')
+        hermes.readCache.invalidateDomain('project-sessions')
+      }
     },
     projectFolder: async q=>{
       if(!projectFolders)throw Error('Choose the folder on this computer.')
@@ -3781,6 +3787,8 @@ function desktop(id: string) {
         })
         alerts.clear({profile,includeReminders:true})
         hermes.forgetProfile(profile,next)
+        foundFolders.forget(profile)
+        foundFolders.forget(next)
         if (device) userDevices().forgetBot(id,profile,next)
         library.forget(profile)
         // Neither a later reuse of the old handle nor an earlier use of the
@@ -3826,6 +3834,7 @@ function desktop(id: string) {
         generations.set(profile,fresh)
         alerts.clear({profile})
         hermes.forgetProfile(profile)
+        foundFolders.forget(profile)
         if (device) userDevices().forgetBot(id,profile)
         let cleanupFailed=false
         for(const work of [
@@ -4260,7 +4269,10 @@ function desktop(id: string) {
     w.on('blur', withdraw)
     w.on('hide', withdraw)
     w.on('minimize', withdraw)
-    w.webContents.on('did-start-loading', withdraw)
+    w.webContents.on('did-start-loading', () => {
+      withdraw()
+      hermes.readCache.invalidateDomain('sessions')
+    })
     w.webContents.on('render-process-gone', withdraw)
     w.on('blur',()=>shells.blur())
     w.on('hide',lockShells)
@@ -4380,6 +4392,8 @@ function desktop(id: string) {
       claw?.close()
       pending = undefined
       folders.clear()
+      foundFolders.forget()
+      references.forget()
       favoriteFolders.clear()
       remoteFolders?.clear()
       documents.clear()
@@ -4516,6 +4530,8 @@ function desktop(id: string) {
       appGroups.close()
       clawTools?.clear()
       claw?.close()
+      foundFolders.forget()
+      references.forget()
       hermes.close()
       viewing = makeViewing()
       emit({ kind: 'navigate', action: 'reauthenticated' })
@@ -4541,6 +4557,8 @@ function desktop(id: string) {
       clawTools?.clear()
       claw?.close()
       files.drafts?.close()
+      foundFolders.forget()
+      references.forget()
       hermes.close()
     },
   }

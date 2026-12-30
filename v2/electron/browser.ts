@@ -7,8 +7,10 @@ import {BrowserLogins} from './browserLogin'
 import type {GatewayClient} from '../vendor/hermes/node/gateway-client'
 import type {LoginTarget} from '../src/shared/browser'
 import { randomUUID,createHash } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import type {ServerRequest} from '../vendor/hermes/json-rpc-channel'
 import {pageRequest,pageScript} from './browserPage'
+import { blockSessionDownloads, PartitionPool } from './tileWindow'
 import {dialog, BaseWindow, session, WebContentsView, type BrowserWindow, type Session } from 'electron'
 import {join} from 'node:path'
 import type { PageOwner } from '../src/shared/browser'
@@ -66,12 +68,43 @@ function chatSession(scope: string, directory?:string) {
   return isolated
 }
 
+const sshPreviewPool = new PartitionPool('hq-browser-ssh-')
+const maxSleepingTabs = 32
+const maxRegisteredScopes = 256
+const configuredPreview = new WeakSet<Session>()
+function acquirePreviewSession() {
+  const leased = sshPreviewPool.acquireSync()
+  if (!configuredPreview.has(leased.session)) {
+    leased.session.setPermissionCheckHandler(() => false)
+    leased.session.setPermissionRequestHandler((_web, _permission, done) => done(false))
+    leased.session.setDevicePermissionHandler(() => false)
+    leased.session.setDisplayMediaRequestHandler((_request, done) => done(null))
+    blockSessionDownloads(leased.session)
+    configuredPreview.add(leased.session)
+  }
+  return leased
+}
+
 export class ChatBrowser {
   private scopes=new Map<string,{owner:PageOwner;folder?:string;savedFolder:string}>()
+  private instantiated=new Map<string,Set<Session>>()
   register(scope:string,owner:PageOwner,root:string,identity:string,signIns:boolean){
     if(!scope||scope.length>100||this.scopes.has(scope))throw Error('Choose a new browser workspace.')
     const savedFolder=join(root,'browser-data',identity)
     this.scopes.set(scope,{owner,savedFolder,folder:signIns?savedFolder:undefined})
+    this.pruneScopes()
+  }
+  private pruneScopes() {
+    if (this.scopes.size <= maxRegisteredScopes) return
+    const activeScopes = new Set<string>()
+    for (const tab of this.tabs.values()) activeScopes.add(tab.scope)
+    for (const tab of this.sleeping.values()) activeScopes.add(tab.scope)
+    for (const key of this.scopes.keys()) {
+      if (this.scopes.size <= maxRegisteredScopes) break
+      if (activeScopes.has(key)) continue
+      this.scopes.delete(key)
+      this.instantiated.delete(key)
+    }
   }
   private tabs = new Map<string, Tab>()
   private active?: Tab
@@ -113,7 +146,12 @@ export class ChatBrowser {
           const nav = web.navigationHistory
           const history = resumeHistory(nav.getAllEntries(), nav.getActiveIndex(), web.getURL())
           if (!history || (this.ssh && history.entries.some(({ url }) => sshPreviewTarget(url)))) return
+          this.sleeping.delete(id)
           this.sleeping.set(id, { scope, document, history })
+          while (this.sleeping.size > maxSleepingTabs) {
+            const oldest = this.sleeping.keys().next().value
+            if (oldest !== undefined) this.sleeping.delete(oldest)
+          }
           this.tabs.delete(id)
           web.close()
         })
@@ -140,9 +178,18 @@ export class ChatBrowser {
       this.hide(tab)
       update()
     }):undefined
+    const previewLease = preview ? acquirePreviewSession() : undefined
+    const siteSession = previewLease
+      ? previewLease.session
+      : chatSession(JSON.stringify([this.account, scope]), this.scopes.get(scope)?.folder)
+    if (!previewLease) {
+      let set = this.instantiated.get(scope)
+      if (!set) this.instantiated.set(scope, (set = new Set()))
+      set.add(siteSession)
+    }
     const view = new WebContentsView({
       webPreferences: {
-        session: preview?chatSession(randomUUID()):chatSession(JSON.stringify([this.account, scope]),this.scopes.get(scope)?.folder),
+        session: siteSession,
         sandbox: true,
         contextIsolation: true,
         nodeIntegration: false,
@@ -294,6 +341,11 @@ export class ChatBrowser {
     })
     web.once('destroyed', () => {
       preview?.close()
+      if (previewLease) {
+        previewLease.session.webRequest.onBeforeRequest(null)
+        previewLease.session.webRequest.onBeforeSendHeaders(null)
+        previewLease.release()
+      }
       if (this.tabs.get(id) === tab) this.tabs.delete(id)
       if (this.active === tab) this.active = undefined
     })
@@ -435,7 +487,13 @@ export class ChatBrowser {
     const id=randomUUID()
     this.register(id,{profile},root,identity,true)
     try{await this.clearData(id)}
-    finally{for(const [key,s] of this.scopes)if(s.owner.profile===profile)this.scopes.delete(key)}
+    finally{
+      for(const [key,s] of this.scopes)
+        if(s.owner.profile===profile){
+          this.scopes.delete(key)
+          this.instantiated.delete(key)
+        }
+    }
   }
   private async clearData(scope:string){
     const root=this.scopes.get(scope)
@@ -443,17 +501,22 @@ export class ChatBrowser {
     const sessions=new Set<Session>()
     for(const [key,settings] of this.scopes){
       if(settings.owner.profile!==root.owner.profile)continue
-      sessions.add(chatSession(JSON.stringify([this.account,key]),settings.folder))
+      for(const existing of this.instantiated.get(key) ?? []) sessions.add(existing)
       for(const tab of this.tabs.values())if(tab.scope===key)this.command({action:'close',id:tab.id})
       for(const [id,tab] of this.sleeping)if(tab.scope===key)this.sleeping.delete(id)
     }
-    sessions.add(chatSession('',root.savedFolder))
-    await Promise.all([...sessions].map(async site=>{
-      await site.clearData()
-      await site.clearCache()
-      await site.clearAuthCache()
-      await site.closeAllConnections()
-    }))
+    if (existsSync(root.savedFolder)) sessions.add(chatSession('',root.savedFolder))
+    const queue = [...sessions]
+    const worker = async () => {
+      while (queue.length) {
+        const site = queue.shift()!
+        await site.clearData()
+        await site.clearCache()
+        await site.clearAuthCache()
+        await site.closeAllConnections()
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(4, queue.length) }, worker))
   }
 
   command(q: BrowserCommand):void|Promise<void> {
@@ -627,6 +690,7 @@ export class ChatBrowser {
   close() {
     this.logins.revoke()
     this.scopes.clear()
+    this.instantiated.clear()
     this.sleeping.clear()
     for (const id of this.tabs.keys()) this.command({ action: 'close', id })
     clearTimeout(this.trimTimer)

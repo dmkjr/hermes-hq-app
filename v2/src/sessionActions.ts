@@ -142,9 +142,12 @@ export async function reconcileSideReads(profile: string, scope: string, page: {
   const valid = () => !signal?.aborted && isCacheEpochValid(scope, epoch, profile, 'sessions') &&
     get().sideUnread.get(profile) === dots &&
     gatewayScope(get().host, get().gatewayTabs?.id) === scope
+  const MAX_RECONCILE_PAGES = 2
   const seen = new Set<string>()
   let cursor: string | undefined
-  while (pending.size && valid() && seen.size < 10) {
+  let pages = 0
+  while (pending.size && valid() && pages < MAX_RECONCILE_PAGES) {
+    pages++
     const index = await window.hq.call('sessions', {profile, scope: 'unread', cursor}).catch(() => undefined)
     if (!index) break
     for (const row of index.sessions) {
@@ -155,7 +158,7 @@ export async function reconcileSideReads(profile: string, scope: string, page: {
       if (pending.delete(sid) && millis(at) > 0) receipts.set(sid, millis(at))
     }
     cursor = index.next_cursor || undefined
-    if (!cursor || seen.has(cursor)) break
+    if (!cursor || seen.has(cursor) || pages >= MAX_RECONCILE_PAGES) break
     seen.add(cursor)
   }
   if (!valid()) return

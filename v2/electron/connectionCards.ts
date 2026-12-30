@@ -12,8 +12,21 @@ const ref = (...parts: string[]) => JSON.stringify(parts)
 const connected = (targets: W.ConnectionOperationTarget[]) =>
   targets.filter(nowConnected).map((target) => target.display || target.name)
 
+const MAX_CARDS = 128
+
 export class ConnectionCards {
   private cards = new Map<string, Question>()
+
+  private prune(now = Date.now()) {
+    for (const [key, q] of this.cards) {
+      if (q.expiresAt && q.expiresAt <= now) this.cards.delete(key)
+    }
+  }
+  private store(key: string, q: Question) {
+    this.cards.delete(key)
+    this.cards.set(key, q)
+    while (this.cards.size > MAX_CARDS) this.cards.delete(this.cards.keys().next().value!)
+  }
 
   private question(p: Record<string, unknown>): Question | undefined {
     const id = string(p.op_id)
@@ -32,12 +45,14 @@ export class ConnectionCards {
     }
   }
   open(profile: string, sid: string, payload: Record<string, unknown>) {
+    this.prune()
     const q = this.question(payload)
     if (!q) return
+    if (q.expiresAt && q.expiresAt <= Date.now()) return
     const old = this.get(profile, sid, q.id)
     // A replayed request can arrive after a newer update.
     if (old && old.operation!.seq > q.operation!.seq) return old
-    this.cards.set(ref(profile, sid, q.id), q)
+    this.store(ref(profile, sid, q.id), q)
     return q
   }
   /** Apply one transition. A settled operation returns the apps it connected. */
@@ -51,20 +66,28 @@ export class ConnectionCards {
       return { settled: connected(next.targets!) }
     }
     const question = { ...next, suggested: old.suggested }
-    this.cards.set(ref(profile, sid, old.id), question)
+    this.store(ref(profile, sid, old.id), question)
     return { question }
   }
   /** The resume snapshot names the one open operation, or none. */
   restore(profile: string, sid: string, pending: unknown) {
+    this.prune()
     const p = record(pending)
     for (const [key, q] of this.cards)
       if (key === ref(profile, sid, q.id) && q.id !== p.op_id) this.cards.delete(key)
     return this.open(profile, sid, p)
   }
   get(profile: string, sid: string, id: string) {
-    return this.cards.get(ref(profile, sid, id))
+    const key = ref(profile, sid, id)
+    const card = this.cards.get(key)
+    if (card?.expiresAt && card.expiresAt <= Date.now()) {
+      this.cards.delete(key)
+      return undefined
+    }
+    return card
   }
   list(profile: string, sid: string) {
+    this.prune()
     return [...this.cards].filter(([key, q]) => key === ref(profile, sid, q.id)).map(([, q]) => q)
   }
   forget(profile?: string) {

@@ -18,7 +18,9 @@ export function useTranscriptScroll(key: string, sid?: string, thread = false) {
 // Keep a viewport on each side, plus any ongoing interactions.
 const threshold = 72
 const estimate = 56
+const maxHeights = 2000
 type View = { first?: string; last?: string; keep: string[] }
+type MeasureMode = 'all' | 'missing' | 'none'
 
 export function HistoryWindow({
   groups,
@@ -39,7 +41,26 @@ export function HistoryWindow({
 }) {
   const root = useRef<HTMLDivElement>(null)
   const heights = useRef(new Map<string, number>())
-  const [view, change] = useState<View>({ keep: [] })
+  const scrollScope = useRef(scroll)
+  if (scrollScope.current !== scroll) {
+    scrollScope.current = scroll
+    heights.current.clear()
+  }
+  const setHeight = (id: string, h: number) => {
+    if (h <= 0) return
+    const map = heights.current
+    if (!map.has(id) && map.size >= maxHeights) {
+      const oldest = map.keys().next().value
+      if (oldest !== undefined) map.delete(oldest)
+    }
+    map.set(id, h)
+  }
+  const [viewState, setViewState] = useState<{ scroll: typeof scroll; view: View }>(() => ({
+    scroll,
+    view: { keep: [] },
+  }))
+  const view = viewState.scroll === scroll ? viewState.view : { keep: [] }
+  const change = (next: View) => setViewState({ scroll, view: next })
   const [reading, read] = useState(false)
   const [selecting, select] = useState(false)
   const long = !thread && groups.length > threshold
@@ -67,17 +88,19 @@ export function HistoryWindow({
   )
   const height = (id: string) => heights.current.get(id) ?? estimate
 
-  const refresh = useEffectEvent((event: 'layout' | 'scroll' | 'end', measureRows = event === 'layout') => {
+  const refresh = useEffectEvent((event: 'layout' | 'scroll' | 'end', measureMode: MeasureMode = event === 'layout' ? 'missing' : 'none') => {
     const resized = event === 'layout'
     const list = root.current!
     const pane = list.closest<HTMLElement>('.transcript,.thread-log')!
     if (!pane.clientHeight || !groups.length) return
     const offset = list.getBoundingClientRect().top - pane.getBoundingClientRect().top + pane.scrollTop
     const rows = () => list.querySelectorAll<HTMLElement>(':scope > [data-history]')
-    if (resized && measureRows) {
+    if (resized && measureMode !== 'none') {
       for (const node of rows()) {
+        const id = node.dataset.history!
+        if (measureMode === 'missing' && heights.current.has(id)) continue
         const h = node.getBoundingClientRect().height
-        if (h > 0) heights.current.set(node.dataset.history!, h)
+        if (h > 0) setHeight(id, h)
       }
     }
     // Work in scroll-content coordinates, so scrolling during a slow read
@@ -114,7 +137,12 @@ export function HistoryWindow({
       (end === groups.length - 1 || tops[end] > bottom + buffer / 2)
     )
       return
-    const next: View = { first: groups[from].id, last: groups[to].id, keep: [] }
+    const nextFirst = groups[from].id
+    const nextLast = groups[to].id
+    // Avoid scanning all mounted rows with querySelector on streaming/layout
+    // frames when the visible window bounds did not move.
+    if (resized && view.first === nextFirst && view.last === nextLast && !view.keep.length) return
+    const next: View = { first: nextFirst, last: nextLast, keep: [] }
     const selection = window.getSelection()
     for (const node of rows()) {
       const id = node.dataset.history!
@@ -173,9 +201,9 @@ export function HistoryWindow({
         if (!id) continue
         const box = entry.borderBoxSize?.[0]
         const h = box ? box.blockSize : el.getBoundingClientRect().height
-        if (h > 0) heights.current.set(id, h)
+        if (h > 0) setHeight(id, h)
       }
-      refresh('layout', false)
+      refresh('layout', 'none')
     })
     observerRef.current = observer
     observer.observe(pane)
@@ -188,7 +216,7 @@ export function HistoryWindow({
       observer.observe(node, { box: 'border-box' })
       seen.add(node)
     }
-    refresh('layout')
+    refresh('layout', 'missing')
     return () => {
       observer.disconnect()
       observerRef.current = null
@@ -206,7 +234,7 @@ export function HistoryWindow({
         seen.add(node)
       }
     }
-    refresh('layout')
+    refresh('layout', 'missing')
   }, [view, groups.length, groups[0]?.id, groups.at(-1)?.id])
 
   useLayoutEffect(() => {

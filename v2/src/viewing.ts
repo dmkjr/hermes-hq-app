@@ -1,6 +1,7 @@
 import type { State } from './store'
 import type { Viewing } from './shared/types'
 import { isForeground, narrowQuery, overlayQuery } from './shared/notifications'
+import { threadMeta } from './threadViews'
 import { windowHidden, onVisibilityChange, offVisibilityChange } from './windowVisibility'
 
 export function viewingChats(s: State, focused: boolean): Viewing[] {
@@ -20,10 +21,39 @@ export function viewingChats(s: State, focused: boolean): Viewing[] {
   return chats
 }
 
+function viewingSlice(s: State) {
+  const meta = threadMeta(s)
+  return [
+    s.status,
+    s.host,
+    s.preview,
+    s.viewer,
+    s.modal,
+    s.linkedViewing,
+    s.gatewayOpen,
+    s.key,
+    s.reply?.key,
+    s.workspace,
+    s.manage,
+    s.sidebarOpen,
+    s.browserOpen,
+    s.floatInfo,
+    s.noChat,
+    s.sessionPanel,
+    s.prefs?.compact,
+    s.bots,
+    meta[s.key],
+    s.reply?.key ? meta[s.reply.key] : undefined,
+  ]
+}
+
 export function startViewing(get: () => State, subscribe: (listener: () => void) => () => void) {
   let last = '[]'
+  let prevSlice: unknown[] | undefined
   const send = (renew = false) => {
-    const chats = viewingChats(get(), document.hasFocus() && !windowHidden())
+    const state = get()
+    prevSlice = viewingSlice(state)
+    const chats = viewingChats(state, document.hasFocus() && !windowHidden())
     const signature = JSON.stringify(chats)
     if ((!renew || !chats.length) && signature === last) return
     last = signature
@@ -32,11 +62,19 @@ export function startViewing(get: () => State, subscribe: (listener: () => void)
     })
   }
   const refresh = () => send()
+  const onStore = () => {
+    const next = viewingSlice(get())
+    if (prevSlice && prevSlice.length === next.length && next.every((v, i) => Object.is(v, prevSlice![i]))) {
+      return
+    }
+    prevSlice = next
+    send()
+  }
   const clear = () => {
     if (last !== '[]') void window.hq.call('gatewayViewing', []).catch(() => {})
     last = '[]'
   }
-  const stop = subscribe(refresh)
+  const stop = subscribe(onStore)
   const offEvents = window.hq.listen(event => { if (event.kind === 'awake' || event.kind === 'viewingRefresh') send(true) })
   const media = [matchMedia(narrowQuery), matchMedia(overlayQuery)]
   media.forEach(query => query.addEventListener('change', refresh))

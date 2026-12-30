@@ -2,6 +2,7 @@ import { pageNames } from './taskPageNames'
 import { reviewedDelivery } from './reviewedDelivery'
 import { execFile } from 'node:child_process'
 import { readFileSync, realpathSync, existsSync, readdirSync } from 'node:fs'
+import { realpath } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { record, toBot } from '../src/shared/identity'
 import type { AgentOps } from '../src/shared/agent'
@@ -85,6 +86,50 @@ export function localProfile(profiles: Profiles, name: string) {
   }
 }
 
+export async function localProfileAsync(profiles: Profiles, name: string) {
+  const path = profiles.rows.size ? profiles.rows.get(name)?.path : profiles.local.get(name)
+  const install = localSource()
+  if (!validProfile(name) || !path || !install) throw new Error(missing)
+  const base = resolve(process.env.HERMES_HOME || install.base)
+  const expected = name === 'default' ? base : join(base, 'profiles', name)
+  try {
+    const [home, actualPath, realBase] = await Promise.all([
+      realpath(expected),
+      realpath(path),
+      realpath(base),
+    ])
+    if (
+      !samePath(home, actualPath) ||
+      !samePath(home, join(realBase, name === 'default' ? '' : 'profiles/' + name))
+    ) {
+      throw new Error(missing)
+    }
+    return { ...install, home, base }
+  } catch {
+    throw new Error(missing)
+  }
+}
+
+const MAX_LOCAL_HELPER_PROCS = 3
+let activeLocalHelpers = 0
+const helperWaiters: (() => void)[] = []
+
+/** Shared bounded concurrency semaphore (<= 3) for local Python helper subprocesses. */
+export async function withLocalHelperSlot<T>(work: () => Promise<T>): Promise<T> {
+  if (activeLocalHelpers >= MAX_LOCAL_HELPER_PROCS) {
+    await new Promise<void>((resolveWait) => helperWaiters.push(resolveWait))
+  } else {
+    activeLocalHelpers++
+  }
+  try {
+    return await work()
+  } finally {
+    const next = helperWaiters.shift()
+    if (next) next()
+    else activeLocalHelpers = Math.max(0, activeLocalHelpers - 1)
+  }
+}
+
 type LocalOperations = AgentOps & {
   taskChatLink: [import('./taskChat').StoreChatLink, unknown]
   taskDocument: [import('./taskDocuments').StoreDocument,import('./taskDocuments').StoreDocumentResponse]
@@ -101,12 +146,12 @@ export function reminderStore(profiles: Profiles): import('./macTasks').Reminder
   return (rows) => call(profiles, 'taskImport', { profile:'default', rows,
     timezone: Intl.DateTimeFormat().resolvedOptions().timeZone })
 }
-function call<M extends keyof LocalOperations>(
+async function call<M extends keyof LocalOperations>(
   profiles: Profiles,
   op: M,
   request: LocalOperations[M][0],
 ): Promise<LocalOperations[M][1]> {
-  const { python, root, home } = localProfile(profiles, request.profile)
+  const { python, root, home } = await localProfileAsync(profiles, request.profile)
   const { cwd, env } = localCommand()
   const payload = JSON.stringify(request)
   const attachment = op === 'taskDocument' ||
@@ -128,47 +173,67 @@ function call<M extends keyof LocalOperations>(
   if (op === 'agentRun') timeout = 180_000
   if (op === 'agentCardEstimate') timeout = 75_000
   const helper = pythonHelper(source, [root, home, op], payload)
-  return new Promise((done, fail) => {
-    const child = execFile(
-      python,
-      helper.args,
-      {
-        env,
-        cwd,
-        timeout,
-        maxBuffer: (op === 'agentCardEvidence' ? 35 : 6) * 1024 * 1024,
-        windowsHide: true,
-      },
-      (error, stdout) => {
-        if (error) {
-          fail(
-            new Error(
-              error.killed
-                ? 'Hermes timed out. Refresh before trying again.'
-                : 'Could not run the installed Hermes helper.',
-            ),
-          )
-          return
-        }
-        try {
-          const result = JSON.parse(stdout)
-          if (!result.ok) fail(new Error(result.reason || 'Hermes could not complete the request.'))
-          else done(result.value)
-        } catch {
-          fail(new Error('Hermes returned an unreadable result.'))
-        }
-      },
-    )
-    child.stdin?.on('error', () => {})
-    child.stdin?.end(helper.input)
-  })
+  return withLocalHelperSlot(
+    () =>
+      new Promise((done, fail) => {
+        const child = execFile(
+          python,
+          helper.args,
+          {
+            env,
+            cwd,
+            timeout,
+            maxBuffer: (op === 'agentCardEvidence' ? 35 : 6) * 1024 * 1024,
+            windowsHide: true,
+          },
+          (error, stdout) => {
+            if (error) {
+              fail(
+                new Error(
+                  error.killed
+                    ? 'Hermes timed out. Refresh before trying again.'
+                    : 'Could not run the installed Hermes helper.',
+                ),
+              )
+              return
+            }
+            try {
+              const result = JSON.parse(stdout)
+              if (!result.ok) fail(new Error(result.reason || 'Hermes could not complete the request.'))
+              else done(result.value)
+            } catch {
+              fail(new Error('Hermes returned an unreadable result.'))
+            }
+          },
+        )
+        child.stdin?.on('error', () => {})
+        child.stdin?.end(helper.input)
+      }),
+  )
 }
 
 export function agentOperations(profiles: Profiles) {
   type Routes = { [K in keyof AgentOps]: (q: AgentOps[K][0]) => Promise<AgentOps[K][1]> }
   const writes = new Map<string, Promise<unknown>>()
+  const readFlights = new Map<string, { generation: number; promise: Promise<unknown> }>()
+  let writeGeneration = 0
   // A confirmation is valid only for the exact command the engine just challenged.
   const approvals = new Map<string, { line: string; expires: number }>()
+  function bumpGeneration() {
+    writeGeneration++
+    readFlights.clear()
+  }
+  function readSingleflight<M extends keyof AgentOps>(op: M, q: AgentOps[M][0]): Promise<AgentOps[M][1]> {
+    const generation = writeGeneration
+    const key = JSON.stringify([generation, op, q])
+    const existing = readFlights.get(key)
+    if (existing && existing.generation === writeGeneration) return existing.promise as Promise<AgentOps[M][1]>
+    const promise = call(profiles, op, q).finally(() => {
+      if (readFlights.get(key)?.promise === promise) readFlights.delete(key)
+    })
+    readFlights.set(key, { generation, promise })
+    return promise
+  }
   function taskHome(profile: string) {
     if (!profiles.known(profile)) throw new Error('Choose an existing Bot.')
     // Like the native app, all Bots on this gateway use the primary HQ store.
@@ -194,17 +259,24 @@ export function agentOperations(profiles: Profiles) {
   function serialized<M extends keyof AgentOps>(op: M, q: AgentOps[M][0]) {
     // Kanban state is shared by all Bots on this Mac.
     const key = op === 'agentBoard' || op === 'agentTask' ? ':kanban' : q.profile
+    bumpGeneration()
     const prior = writes.get(key) ?? Promise.resolve()
-    const work = prior.catch(() => {}).then(() => call(profiles, op, q))
+    const work = prior
+      .catch(() => {})
+      .then(() => {
+        bumpGeneration()
+        return call(profiles, op, q)
+      })
     writes.set(key, work)
     return work.finally(() => {
+      bumpGeneration()
       if (writes.get(key) === work) writes.delete(key)
     })
   }
   return {
-    tasks: async (q) => normalizeTaskList(await call(profiles, 'tasks', { profile: taskHome(q.profile) })),
+    tasks: async (q) => normalizeTaskList(await readSingleflight('tasks', { profile: taskHome(q.profile) })),
     taskReminders: ({ profile, previews }) =>
-      call(profiles, 'taskReminders', { profile: taskHome(profile), previews: previews === true }),
+      readSingleflight('taskReminders', { profile: taskHome(profile), previews: previews === true }),
     taskChange: async ({ profile, change, timezone }) =>
       normalizeTaskList(
         await serialized('taskChange', {
@@ -216,7 +288,7 @@ export function agentOperations(profiles: Profiles) {
     taskPage: async ({ profile, id, names }) => {
       if (!validPageId(id))
         throw new Error('Select a task.')
-      const page = await call(profiles, 'taskPage', { profile: taskHome(profile), id,
+      const page = await readSingleflight('taskPage', { profile: taskHome(profile), id,
         names: pageNames(names, id => profiles.known(id)) })
       const drawn = id.startsWith('goal:') ? undefined : record(page).remotePage
       return { ...normalizePage(page), ...(typeof drawn === 'string' && drawn && { remotePage: drawn }) }
@@ -246,8 +318,8 @@ export function agentOperations(profiles: Profiles) {
         }),
       )
     },
-    agentUsage: (q) => call(profiles, 'agentUsage', q),
-    agentLogs: (q) => call(profiles, 'agentLogs', q),
+    agentUsage: (q) => readSingleflight('agentUsage', q),
+    agentLogs: (q) => readSingleflight('agentLogs', q),
     agentPairing: (q) => serialized('agentPairing', q),
     agentWebhooks: (q) => serialized('agentWebhooks', q),
     agentAdvanced: (q) => {
@@ -263,10 +335,10 @@ export function agentOperations(profiles: Profiles) {
     agentKeys: (q) => serialized('agentKeys', q),
     agentDelivery: reviewedDelivery((q) => serialized('agentDelivery', q)),
     agentChannels: (q) => serialized('agentChannels', q),
-    agentConfig: (q) => call(profiles, 'agentConfig', q),
+    agentConfig: (q) => readSingleflight('agentConfig', q),
     agentUpdate: (q) => serialized('agentUpdate', q),
     agentMemory: (q) => serialized('agentMemory', q),
-    agentCommands: (q) => call(profiles, 'agentCommands', q),
+    agentCommands: (q) => readSingleflight('agentCommands', q),
     agentRun: async (q) => {
       const approval = approvals.get(q.profile)
       approvals.delete(q.profile)
@@ -277,18 +349,20 @@ export function agentOperations(profiles: Profiles) {
         approvals.set(q.profile, { line: q.line, expires: Date.now() + 120000 })
       return result
     },
-    agentChatCards: (q) => call(profiles, 'agentChatCards', { profile: q.profile }),
+    agentChatCards: (q) => readSingleflight('agentChatCards', { profile: q.profile }),
     agentTask: (q) => {
       if (q.change?.action === 'assign' && q.change.assignee && !profiles.known(q.change.assignee)) {
         return Promise.reject(new Error('Choose an existing Bot.'))
       }
+      if (!q.change && !writes.has(':kanban')) return readSingleflight('agentTask', q)
       return serialized('agentTask', q) as Promise<AgentOps['agentTask'][1]>
     },
     agentCardEstimate: (q) => call(profiles, 'agentCardEstimate', q),
-    agentCardEvidence: (q) => call(profiles, 'agentCardEvidence', q),
+    agentCardEvidence: (q) => readSingleflight('agentCardEvidence', q),
     agentBoard: (q) => {
       if (q.create?.assignee && !profiles.known(q.create.assignee))
         return Promise.reject(new Error('Choose an existing Bot.'))
+      if (!q.create && !q.newBoard && !q.manage && !writes.has(':kanban')) return readSingleflight('agentBoard', q)
       return serialized('agentBoard', q)
     },
   } satisfies Routes

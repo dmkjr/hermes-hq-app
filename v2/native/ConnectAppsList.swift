@@ -14,6 +14,7 @@ final class ConnectAppsList {
     @ObservationIgnored var show: ((AppEntry) -> Void)?
 
     private(set) var apps: [AppEntry] = []
+    private(set) var uniqueAppCount = 0
     private(set) var categories: [String] = []
     private var presets: [AppPreset]?
     var query = ""
@@ -28,16 +29,16 @@ final class ConnectAppsList {
     @ObservationIgnored private let flow = ComposioConnect()
     @ObservationIgnored private var serverFlow: McpSignIn?
     @ObservationIgnored private var work: Task<Void, Never>?
+    @ObservationIgnored private var lastHomeReload: Date?
 
-    static let index: [String: String] = Bundle.main.url(forResource: "composioDirectory", withExtension: "json")
-        .flatMap { try? Data(contentsOf: $0) }.flatMap { try? JSONDecoder().decode([String: String].self, from: $0) } ?? [:]
-    static let slugs = AppDirectory.slugs(index)
+    static var index: [String: String] { ComposioDirectoryCache.snapshot().index }
+    static var slugs: [String: String] { ComposioDirectoryCache.snapshot().slugs }
     static func name(_ slug: String) -> String { AppDirectory.name(slug, index: index, slugs: slugs) }
 
-    init(services: any AppServices, profile: String?) {
+    init(services: any AppServices, profile: String?, composio: ComposioModel? = nil) {
         self.services = services
         capabilities = CapabilitiesModel(services: services, profile: profile, tab: .connectors)
-        composio = ComposioModel(services: services, browseFirst: true)
+        self.composio = composio ?? ComposioModel(services: services, browseFirst: true)
     }
 
     var readOnly: Bool { capabilities.readOnly }
@@ -45,9 +46,13 @@ final class ConnectAppsList {
     var bot: Bot? { services.bots.first { $0.id == capabilities.profile } }
     var botName: String { capabilities.botName }
 
-    /// Popular apps can change their method while this loads, so the first list waits until it settles.
+    /// Paint progressively once any provider (managed apps, presets, or cached rows) settles instead
+    /// of blocking the entire list behind the slowest upstream call.
     var loading: Bool {
         guard services.connection == .ready else { return apps.isEmpty }
+        if !apps.isEmpty { return false }
+        if let managed, managed.phase != .loading { return false }
+        if presets != nil { return false }
         return (managed != nil && managed?.phase == .loading) || (ConnectAppsFeature.isOn && composio.phase == .loading) || presets == nil
     }
 
@@ -59,7 +64,9 @@ final class ConnectAppsList {
     }
 
     func rebuild(_ input: AppDirectory.Input) {
-        apps = AppDirectory.merge(input, index: Self.index, slugs: Self.slugs)
+        let snap = ComposioDirectoryCache.snapshot()
+        apps = AppDirectory.merge(input, index: snap.index, slugs: snap.slugs)
+        uniqueAppCount = Set(apps.map(\.appID)).count
         groups = AppDirectory.groups(apps)
         categories = Set(apps.map(\.category)).filter { !$0.isEmpty }.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
     }
@@ -69,22 +76,44 @@ final class ConnectAppsList {
     // MARK: Reading
 
     func start() {
+        Task { _ = await ComposioDirectoryCache.warm() }
         capabilities.appear()
-        if ConnectAppsFeature.isOn, composio.phase == .loading { Task { await composio.start() } }
+        if ConnectAppsFeature.isOn, composio.phase == .loading {
+            Task {
+                await composio.start()
+                if composio.phase == .ready { lastHomeReload = Date() }
+            }
+        }
         if presets == nil { Task { await loadPresets() } }
     }
 
     func appeared() {
+        capabilities.appear()
         capabilities.load()
         guard ConnectAppsFeature.isOn, composio.phase != .loading else { return }
         // The key can be added or removed on the Composio page.
         let linked = ComposioModel.confirmedAccount == composio.accountId
-        if (composio.phase == .setup && linked) || (composio.phase == .ready && !linked) { Task { await composio.start() } }
-        else if composio.phase == .ready { Task { await composio.loadHome() } }
+        if (composio.phase == .setup && linked) || (composio.phase == .ready && !linked) {
+            Task {
+                await composio.start()
+                if composio.phase == .ready { lastHomeReload = Date() }
+            }
+        } else if composio.phase == .ready {
+            let fresh = lastHomeReload.map { Date().timeIntervalSince($0) < 60 } ?? false
+            if !fresh || composio.connected == nil || composio.connectedError != nil {
+                lastHomeReload = Date()
+                Task { await composio.loadHome() }
+            }
+        }
+    }
+
+    func disappeared() {
+        capabilities.disappear()
     }
 
     func refresh() async {
         errors = [:]
+        lastHomeReload = Date()
         async let servers: Void = capabilities.refresh()
         async let catalog: Void = loadPresets()
         async let project: Void = refreshComposio()
@@ -285,6 +314,11 @@ final class ConnectAppsListController: ConnectSearchHost<HQScaledRoot<ConnectApp
         model.appeared()
     }
 
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        model.disappeared()
+    }
+
     private func open(_ id: String) {
         guard let navigationController else { return }
         // A sign-in that ends on the app's own page updates it in place.
@@ -416,7 +450,7 @@ struct ConnectAppsListView: View {
                     .foregroundStyle(Color.hqTint)
             }
             Button { model.browsing = true } label: {
-                BrowseRowLabel(title: "Browse all apps", count: Set(model.apps.map(\.appID)).count)
+                BrowseRowLabel(title: "Browse all apps", count: model.uniqueAppCount)
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("connect-apps.browse")

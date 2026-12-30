@@ -13,8 +13,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.time.LocalDate
 
@@ -77,19 +79,20 @@ internal class TaskChatLinks(private val model: HqModel, private val scope: () -
     }
 
     private fun current(api: MobileGateway, generation: Long) =
-        model.workEpoch == generation && model.api === api && model.inForeground && model.online &&
+        model.workEpoch == generation && model.inForeground && model.online &&
             model.account?.key == api.accountId && !model.switching && !model.credentialsForm &&
             model.engine != Engine.OPENCLAW && model.prefs.tasksVisible() && (api.demo || model.currentGateway(api))
 
-    suspend fun refresh(api: MobileGateway) {
+    suspend fun refresh(api: MobileGateway, minRevision: Long = model.deadlineRevision) {
         val generation = model.workEpoch
         if (!current(api, generation)) return
         val request = ++serial
         val roster = model.bots.map(Bot::key)
         val local = model.prefs.child(LOCAL_PLAN_CHATS).copyObject()
         val result = try {
-            withContext(Dispatchers.IO) {
-                PlanRepository(WorkClient(api)).fetch().taskDirectory(api.accountId, generation, roster, local)
+            val snap = model.planHub.read(api, minRevision = minRevision)
+            withContext(Dispatchers.Default) {
+                snap.taskDirectory(api.accountId, generation, roster, local)
             }
         } catch (cancel: CancellationException) { throw cancel }
         catch (_: Exception) { null }
@@ -146,15 +149,23 @@ internal val HqModel.directoryThreads: List<ThreadRef>
 
 @Composable
 internal fun ObserveTaskChats(m: HqModel) {
-    val api = m.api ?: return
-    if (m.engine == Engine.OPENCLAW || !m.online || !m.inForeground || m.switching || m.credentialsForm ||
-        !m.prefs.tasksVisible() || m.nav.page !in setOf("more", "bots", "sessions", "conversation")) return
+    val accountId = m.account?.key ?: return
+    val visible = m.engine != Engine.OPENCLAW && m.online && m.inForeground && !m.switching &&
+        !m.credentialsForm && m.prefs.tasksVisible() &&
+        m.nav.page in setOf("more", "bots", "sessions", "conversation")
+    if (!visible) return
     val roster = m.bots.map(Bot::key)
     val local = m.prefs.optJSONObject(LOCAL_PLAN_CHATS)?.toString()
-    LaunchedEffect(api, m.workEpoch, m.deadlineRevision, roster, local) {
+    LaunchedEffect(accountId, m.workEpoch, roster, local) {
+        delay(200)
         while (true) {
-            m.taskLinks.refresh(api)
-            delay(60_000)
+            val transport = m.workspaceApi() ?: break
+            val version = m.deadlineRevision
+            m.taskLinks.refresh(transport, minRevision = version)
+            val settled = maxOf(version, m.planHub.cachedRevision(transport.accountId))
+            withTimeoutOrNull(60_000) {
+                snapshotFlow { m.deadlineRevision }.first { it != settled }
+            }
         }
     }
 }

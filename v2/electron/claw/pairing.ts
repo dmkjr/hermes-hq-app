@@ -269,9 +269,11 @@ function remove(p: Page, entries: Entry[], bulk = false) {
   )
 }
 async function refreshed(p: Page) {
-  const devices = await p.optional('device.pair.list')
-  const nodes = await p.optional('node.list')
-  const present = await p.optional('system-presence')
+  const [devices, nodes, present] = await Promise.all([
+    p.optional('device.pair.list'),
+    p.optional('node.list'),
+    p.optional('system-presence'),
+  ])
   return inventory(rows(devices?.paired), rows(nodes?.nodes), rows(present?.items ?? present?.presence))
 }
 function deviceDetails(selection: Entry) {
@@ -380,23 +382,38 @@ function deviceDetails(selection: Entry) {
       })
   })
 }
+const settle = <T,>(fn: () => Promise<T>) =>
+  fn().then(
+    (value) => ({ ok: true as const, value }),
+    (error: unknown) => ({ ok: false as const, error }),
+  )
 export async function pairing(p: Page) {
   let devices: Data[] = [],
     nodes: Data[] = [],
     presence: Data[] = []
+  const [deviceRes, nodeReqRes, nodeListRes, presenceRes] = await Promise.all([
+    settle(() => p.optional('device.pair.list')),
+    settle(() => p.optional('node.pair.list')),
+    settle(() => p.optional('node.list')),
+    settle(() => p.optional('system-presence')),
+  ])
   await p.part('Paired devices', async () => {
-    const res = await p.optional('device.pair.list')
+    if (!deviceRes.ok) throw deviceRes.error
+    const res = deviceRes.value
     pending(p, 'device', rows(res?.pending))
     devices = rows(res?.paired)
   })
-  await p.part('Node requests', async () =>
-    pending(p, 'node', rows((await p.optional('node.pair.list'))?.pending)),
-  )
+  await p.part('Node requests', async () => {
+    if (!nodeReqRes.ok) throw nodeReqRes.error
+    pending(p, 'node', rows(nodeReqRes.value?.pending))
+  })
   await p.part('Connected nodes', async () => {
-    nodes = rows((await p.optional('node.list'))?.nodes)
+    if (!nodeListRes.ok) throw nodeListRes.error
+    nodes = rows(nodeListRes.value?.nodes)
   })
   await p.part('Gateway presence', async () => {
-    const res = await p.optional('system-presence')
+    if (!presenceRes.ok) throw presenceRes.error
+    const res = presenceRes.value
     presence = rows(res?.items ?? res?.presence)
   })
   const self = p.host.deviceId?.()

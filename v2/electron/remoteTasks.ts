@@ -17,6 +17,38 @@ export class TasksDisabled extends Error {
 
 const base = '/api/plugins/hermes-hq-push'
 const seg = (id: string) => encodeURIComponent(id)
+const maxBatchConcurrency = 4
+
+async function runBounded<T>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T) => Promise<void>,
+  strictSmall = false,
+) {
+  let index = 0
+  let firstError: unknown
+  let failed = false
+  // Small selections (<= 3 items) execute serially so a conflict stops strictly at the first failure.
+  const count = strictSmall && items.length <= 3 ? Math.min(1, items.length) : Math.min(limit, items.length)
+  await Promise.all(
+    Array.from({ length: count }, async () => {
+      while (!failed) {
+        const i = index++
+        if (i >= items.length) break
+        try {
+          await worker(items[i])
+        } catch (error) {
+          if (!failed) {
+            failed = true
+            firstError = error
+          }
+          break
+        }
+      }
+    }),
+  )
+  if (failed) throw firstError
+}
 
 function translateTaskError(error: unknown): never {
   if (error instanceof GatewayHttpError) {
@@ -206,9 +238,9 @@ export function remoteTasks(
 
   async function reconcilePrep(profile: string, bots: (string | null | undefined)[]) {
     const unique = [...new Set(bots.filter((b): b is string => !!b && profiles.known(b)))]
-    for (const bot of unique) {
+    await runBounded(unique, maxBatchConcurrency, async (bot) => {
       await request(profile, `/tasks/prep-job/${seg(bot)}`, 'POST', {}, 30_000).catch(() => {})
-    }
+    })
   }
 
   const ops: { [K in keyof TaskOps]: (q: TaskOps[K][0]) => Promise<TaskOps[K][1]> } = {
@@ -392,14 +424,21 @@ export function remoteTasks(
           const touched: (string | null | undefined)[] = []
           let saved = 0
           try {
-            for (const item of change.items) {
-              const task = byId.get(item.id)!
-              if ('fields' in item) {
-                const anchor = await schedule(profile,item.fields,timezone,item,snapshot)
+            if (change.kind === 'batch') {
+              await runBounded(change.items, maxBatchConcurrency, async (item) => {
+                const task = byId.get(item.id)!
+                const anchor = await schedule(profile, item.fields, timezone, item, snapshot)
                 await request(profile, `/tasks/${seg(item.id)}`, 'PATCH', { rev: item.rev, ...item.fields, ...anchor })
-              } else await request(profile, `/tasks/${seg(item.id)}`, 'DELETE')
-              saved++
-              if (task.prep) touched.push(task.bot)
+                saved++
+                if (task.prep) touched.push(task.bot)
+              }, true)
+            } else {
+              await runBounded(change.items, maxBatchConcurrency, async (item) => {
+                const task = byId.get(item.id)!
+                await request(profile, `/tasks/${seg(item.id)}`, 'DELETE')
+                saved++
+                if (task.prep) touched.push(task.bot)
+              }, true)
             }
             await reconcilePrep(profile, touched)
             return await loadList(profile)
@@ -511,37 +550,51 @@ export function remoteTasks(
       if (!Array.isArray(raw.tasks)) throw Error('Refresh Tasks to try again.')
       const known = raw.tasks.map(item => record(record(item).source))
         .filter(source => source.kind === 'reminders').map(source => string(source.reminder_id)).filter(Boolean)
-      return { known: [...new Set(known)].sort(), repeats: Array.isArray(raw.repeats)
-        ? raw.repeats.filter((key): key is string => typeof key === 'string') : [...repeatRules] as string[] }
+      return {
+        raw,
+        known: [...new Set(known)].sort(),
+        repeats: Array.isArray(raw.repeats)
+          ? raw.repeats.filter((key): key is string => typeof key === 'string') : [...repeatRules] as string[],
+      }
     }
-    if (!rows) return { ...await read(), added: 0 }
+    if (!rows) {
+      const { known, repeats } = await read()
+      return { known, repeats, added: 0 }
+    }
     return serialized(async () => {
       if (!Array.isArray(rows) || rows.length < 1 || rows.length > 50) throw Error('Review the selected reminders again.')
-      const { known, repeats } = await read()
+      const { raw, known, repeats } = await read()
       const seen = new Set(known)
-      let added = 0
+      const pending: { id: string; clean: ReturnType<typeof validatedFields> }[] = []
       for (const { id, fields } of rows) {
         if (!id || id.length > 200 || !fields.title || (fields.repeat && !repeats.includes(fields.repeat)))
           throw Error('Review these reminders again.')
         if (seen.has(id)) continue
-        const clean = validatedFields({
-          title: fields.title,
-          ...(fields.notes && { notes: fields.notes }),
-          ...(fields.due && { due: fields.due }),
-          ...(fields.repeat && { repeat: fields.repeat }),
+        seen.add(id)
+        pending.push({
+          id,
+          clean: validatedFields({
+            title: fields.title,
+            ...(fields.notes && { notes: fields.notes }),
+            ...(fields.due && { due: fields.due }),
+            ...(fields.repeat && { repeat: fields.repeat }),
+          }),
         })
-        try {
+      }
+      const tz = Intl.DateTimeFormat().resolvedOptions().timeZone
+      let added = 0
+      try {
+        await runBounded(pending, maxBatchConcurrency, async ({ id, clean }) => {
           // A timed repeat keeps the calendar it was made in, as any task added here does.
-          const calendar = record((await schedule('default', clean, Intl.DateTimeFormat().resolvedOptions().timeZone)).source)
+          const calendar = record((await schedule('default', clean, tz, undefined, raw)).source)
           await request('default', '/tasks', 'POST', { ...clean, who: 'me', prep: false,
             source: { ...calendar, kind: 'reminders', reminder_id: id } })
-        } catch (error) {
-          if (!added) throw error
-          throw Error('Imported ' + added + ' of ' + rows.length + '. Review the rest and try again. ' +
-            (error instanceof Error ? error.message : ''))
-        }
-        seen.add(id)
-        added++
+          added++
+        }, true)
+      } catch (error) {
+        if (!added) throw error
+        throw Error('Imported ' + added + ' of ' + rows.length + '. Review the rest and try again. ' +
+          (error instanceof Error ? error.message : ''))
       }
       return { known: [], repeats, added }
     })

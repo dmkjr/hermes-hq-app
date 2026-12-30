@@ -3,6 +3,7 @@ import { folderName } from '../../shared/folderPath'
 import { useSessionChanges } from '../../sessionChanges'
 import { uiText } from '../../shared/localization'
 import { windowHidden, onVisibilityChange, offVisibilityChange } from '../../windowVisibility'
+import { startVisibleInterval } from '../../useVisibleInterval'
 import { inboxPage } from '../../shared/inbox'
 import {ordinaryChat} from '../../shared/sessionVisibility'
 import { useState, useEffect, useMemo, useRef } from 'react'
@@ -34,7 +35,7 @@ import { projectHolders, type SavedProject } from '../../shared/sessionProjects'
 import { stringList } from '../../shared/sync'
 import { ProjectOptions } from '../ProjectOptions'
 import { GatewayFolderPicker } from '../GatewayFolderPicker'
-import { DIRECTORY_CONCURRENCY, collect, fetchProjectsList, invalidateSessionCache, useDirectory, useGatewayScope } from '../sessionDirectory'
+import { DIRECTORY_CONCURRENCY, collect, fetchProjectsList, invalidateSessionCache, readProjectsSwr, useDirectory, useGatewayScope, writeProjectsSwr } from '../sessionDirectory'
 import { archiveProject, EditProject } from '../SavedProjects'
 import { ProjectLook } from '../SessionMarks'
 import { NewProjectLook, saveNewLook } from '../ProjectIconPicker'
@@ -56,25 +57,48 @@ export function Inbox({ bot, leave, openJobs }: FeatureProps & { openJobs?: () =
   const [unread, only] = useState(false)
   useEffect(() => {
     let timer: number | undefined
+    let dirty = false
+    let lastFocus = Date.now()
     // Focus and visibility can arrive together just after opening Inbox.
-    const refresh = () => {
+    const schedule = (delay: number) => {
       window.clearTimeout(timer)
-      if (!windowHidden()) timer = window.setTimeout(list.reload, 150)
+      if (windowHidden()) {
+        dirty = true
+        return
+      }
+      dirty = false
+      timer = window.setTimeout(list.reload, delay)
     }
-    const poll=window.setInterval(refresh,30000)
-    window.addEventListener('focus',refresh)
-    onVisibilityChange(refresh)
-    const stop = window.hq.listen((ev) => {
-      if (ev.kind === 'refresh' && ev.profile === profile && !ev.rooms && !ev.tasks && !ev.projects && !windowHidden()) {
+    const onFocus = () => {
+      if (windowHidden()) return
+      if (!dirty && Date.now() - lastFocus < 15_000) return
+      lastFocus = Date.now()
+      schedule(150)
+    }
+    const onVisible = () => {
+      if (windowHidden()) {
         window.clearTimeout(timer)
-        timer = window.setTimeout(list.reload, 700)
+        timer = undefined
+        return
+      }
+      if (dirty || Date.now() - lastFocus >= 15_000) {
+        lastFocus = Date.now()
+        schedule(150)
+      }
+    }
+    const stopPoll = startVisibleInterval(() => schedule(150), 30000, { runOnVisible: false })
+    window.addEventListener('focus', onFocus)
+    onVisibilityChange(onVisible)
+    const stop = window.hq.listen((ev) => {
+      if (ev.kind === 'refresh' && ev.profile === profile && ev.jobs) {
+        schedule(700)
       }
     })
     return () => {
       stop()
-      window.clearInterval(poll)
-      window.removeEventListener('focus',refresh)
-      offVisibilityChange(refresh)
+      stopPoll()
+      window.removeEventListener('focus', onFocus)
+      offVisibilityChange(onVisible)
       window.clearTimeout(timer)
     }
   }, [profile])
@@ -201,11 +225,19 @@ export function Projects({ bot, leave, go, protect,query:initialProject }: Featu
   const readOnly = useHQ((s) => !!s.host?.readOnly)
   const [picking, pick] = useState(false)
   const forceList = useRef(false)
-  const list = useResource(() => {
+  const list = useResource(async () => {
     const force = forceList.current
     forceList.current = false
-    return fetchProjectsList(owner, profile, force)
+    const res = await fetchProjectsList(owner, profile, force)
+    writeProjectsSwr(owner, profile, res)
+    return res
   }, [owner, profile], true)
+  const swrFallback = useMemo(() => {
+    if (list.value) return undefined
+    const cached = readProjectsSwr(owner)?.[profile]
+    return cached ? { projects: cached.projects, active_id: cached.active_id ?? undefined } : undefined
+  }, [owner, profile, list.value])
+  const listValue = list.value ?? swrFallback
   const reloadProjects = () => {
     forceList.current = true
     invalidateSessionCache({ scope: owner, profile, domain: 'projects' })
@@ -231,15 +263,15 @@ export function Projects({ bot, leave, go, protect,query:initialProject }: Featu
   }, [archivedKeys, profile])
   const [remove, confirm] = useState('')
   const action = useAction()
-  const current = list.value?.projects.find((p) => p.id === selected)
+  const current = listValue?.projects.find((p) => p.id === selected)
   const rows = useMemo(
     () =>
-      list.value?.projects.filter(
+      listValue?.projects.filter(
         (p) =>
           isArchived(p) === archived &&
           matchWords([p.name, p.slug, p.description, p.primary_path].join(' '), query),
       ),
-    [list.value, archived, query, isArchived],
+    [listValue, archived, query, isArchived],
   )
   function save() {
     if (!draft || !draft.name.trim()) return
@@ -308,7 +340,7 @@ export function Projects({ bot, leave, go, protect,query:initialProject }: Featu
     action.reset()
     edit(undefined)
   }
-  const active = current?.id === list.value?.active_id
+  const active = current?.id === listValue?.active_id
   const hidden = !!current && isArchived(current)
   function setArchived(item: ProjectInfo, on: boolean) {
     archiveProject(projectKey(item, profile), item.name, on)
@@ -550,7 +582,7 @@ export function Projects({ bot, leave, go, protect,query:initialProject }: Featu
           />
         </>
       ) : (
-        list.value && (
+        listValue && (
           <>
             <AgentSearch label={uiText("Search projects")} value={query} change={type} />
             <div className="directory-list">
@@ -569,7 +601,7 @@ export function Projects({ bot, leave, go, protect,query:initialProject }: Featu
                     action={() => view(p)}
                   >
                     {p.name}
-                    {list.value?.active_id === p.id ? ' · Active' : ''}
+                    {listValue?.active_id === p.id ? ' · Active' : ''}
                   </Row>
                 ))}
               </Section>

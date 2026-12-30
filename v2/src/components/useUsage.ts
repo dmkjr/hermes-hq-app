@@ -109,6 +109,8 @@ export function useUsageProfile(profile: string) {
   return useSyncExternalStore(subscribe, () => cache.profile(profile))
 }
 
+export const USAGE_RAIL_STARTUP_DELAY_MS = 1200
+
 function useReading<T>(
   slot: MeterRead<T>,
   enabled: boolean,
@@ -116,6 +118,7 @@ function useReading<T>(
   deadline?: (value: T, now: number) => number,
   visit?: string,
   wait = false,
+  startupDelay = 0,
 ) {
   const state = useSyncExternalStore(slot.subscribe, slot.snapshot)
   const pending = slot.pending ? state : undefined
@@ -124,10 +127,18 @@ function useReading<T>(
   })
   useEffect(() => {
     if (!enabled || wait) return
-    read()
+    let timer: number | undefined
+    if (startupDelay > 0 && state.at === 0 && !slot.snapshot().at) {
+      timer = window.setTimeout(read, startupDelay)
+    } else {
+      read()
+    }
     onVisibilityChange(read)
-    return () => offVisibilityChange(read)
-  }, [slot, enabled, pending, visit, wait])
+    return () => {
+      window.clearTimeout(timer)
+      offVisibilityChange(read)
+    }
+  }, [slot, enabled, pending, visit, wait, startupDelay])
   return enabled
     ? { ...state, loading: state.loading || !!pending }
     : { value: undefined, at: 0, loading: false, error: false }
@@ -191,18 +202,26 @@ function usePending(
     if (!live || !value || loading) return
     const delay = pendingDelay(value.providers ?? [], entry.pendingTries)
     if (delay === undefined) return
-    let timer: number
-    const read = () => {
+    let timer: number | undefined
+    const trigger = () => {
+      if (windowHidden()) return
+      offVisibilityChange(trigger)
       // Another open panel may already have asked again.
       if (entry.catalog.snapshot().value !== value || entry.catalog.pending || entry.catalog.snapshot().loading) return
-      if (windowHidden()) timer = window.setTimeout(read, delay)
-      else {
-        entry.pendingTries++
-        entry.catalog.invalidate()
-      }
+      entry.pendingTries++
+      entry.catalog.invalidate()
+    }
+    const read = () => {
+      timer = undefined
+      if (entry.catalog.snapshot().value !== value || entry.catalog.pending || entry.catalog.snapshot().loading) return
+      if (windowHidden()) onVisibilityChange(trigger)
+      else trigger()
     }
     timer = window.setTimeout(read, delay)
-    return () => window.clearTimeout(timer)
+    return () => {
+      window.clearTimeout(timer)
+      offVisibilityChange(trigger)
+    }
   }, [entry, live, value, loading])
   return loading || pendingDelay(value?.providers ?? [], entry.pendingTries) !== undefined
 }
@@ -247,6 +266,7 @@ export function useUsage(
   const online = useHQ((s) => s.status === 'online') && !offline && !entry.offline
   const live = online && source === 'providers'
   const status = useStatus(entry, online && source === 'status')
+  const startupDelay = quick && !settings ? USAGE_RAIL_STARTUP_DELAY_MS : 0
   const catalog = useReading(
     entry.catalog,
     live,
@@ -256,6 +276,8 @@ export function useUsage(
     },
     (value, now) => entry.acceptCatalog(value, now),
     sid,
+    false,
+    startupDelay,
   )
   const checking = usePending(entry, catalog, live)
   const listed = catalog.value?.providers ?? []

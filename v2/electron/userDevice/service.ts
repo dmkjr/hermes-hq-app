@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { accessSync, constants, statSync } from 'node:fs'
+import { access, stat } from 'node:fs/promises'
 import { delimiter, dirname, join } from 'node:path'
 import { validProfile } from '../connection'
 import type { ServerRequest } from '../../vendor/hermes/json-rpc-channel'
@@ -27,10 +28,23 @@ export function deviceExecEnv(base: NodeJS.ProcessEnv, cuaDriver: string | null)
 }
 export function findOnPath(command: string, path = process.env.PATH) {
   for (const dir of path?.split(delimiter) ?? []) {
+    if (!dir.startsWith('/')) continue
     const file = join(dir, command)
     try {
       accessSync(file, constants.X_OK)
-      if (dir.startsWith('/') && statSync(file).isFile()) return file
+      if (statSync(file).isFile()) return file
+    } catch { /* not here */ }
+  }
+  return null
+}
+
+export async function findOnPathAsync(command: string, path = process.env.PATH): Promise<string | null> {
+  for (const dir of path?.split(delimiter) ?? []) {
+    if (!dir.startsWith('/')) continue
+    const file = join(dir, command)
+    try {
+      await access(file, constants.X_OK)
+      if ((await stat(file)).isFile()) return file
     } catch { /* not here */ }
   }
   return null
@@ -81,6 +95,11 @@ export class UserDevices {
     })
   }
   private get facts() { return this.found ??= this.detect(this.settings.deviceId) }
+  /** Preloads device facts asynchronously so the first declaration avoids synchronous fs probing. */
+  async preloadFacts(loader: (deviceId: string) => Promise<DeviceFacts>) {
+    if (!this.found) this.found = await loader(this.settings.deviceId)
+    return this.found
+  }
   get deviceId() { return this.settings.deviceId }
 
   connect(host: DeviceHost) {

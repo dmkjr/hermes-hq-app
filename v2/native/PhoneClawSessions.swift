@@ -138,7 +138,7 @@ struct ClawMainCard: View {
         guard task == nil, now.timeIntervalSince(readAt) > 60 else { return }
         readAt = now
         task = Task { [weak self] in
-            let rows = try? await client.openClawCronJobs(timeout: .seconds(20))
+            let rows = try? await client.openClawCronJobs(timeout: .seconds(20), includeDisabled: false, limit: 50, maxPages: 2)
             guard let self, !Task.isCancelled else { return }
             task = nil
             loaded = true
