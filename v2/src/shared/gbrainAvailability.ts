@@ -9,7 +9,7 @@ export class GBrainStatusCache {
     if (flight) return flight
     const cached = this.entries.get(key)
     if (cached && now - cached.checked < this.ttl) return Promise.resolve(cached.value)
-    const task: Promise<boolean | undefined> = load().then(result => result.installed === true ? true : result.installed === false ? false : undefined,
+    const task: Promise<boolean | undefined> = load().then(result => result?.installed === true ? true : result?.installed === false ? false : undefined,
       () => undefined).then(value => {
       if (this.flights.get(key) !== task) return undefined
       this.entries.set(key, { value, checked: now })

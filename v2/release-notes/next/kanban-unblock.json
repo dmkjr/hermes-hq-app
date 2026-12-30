@@ -1,0 +1,16 @@
+{
+  "for": [
+    "mac",
+    "windows"
+  ],
+  "kind": "fixed",
+  "title": "Unblock on a Kanban card's menu",
+  "detail": "Right-click a blocked card and choose Unblock to review unblocking it, also when it still waits on other tasks. Before, HQ asked to move it to Ready.",
+  "test": "Right-click a blocked card, choose Unblock and check that the review says Unblock task.",
+  "prs": [
+    {
+      "number": 1600,
+      "by": "dmkjr"
+    }
+  ]
+}

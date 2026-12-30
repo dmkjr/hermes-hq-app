@@ -127,6 +127,10 @@ test('the menu offers only the steps a card can take, and each opens as a review
   // Every offered step has a review behind it.
   for (const status of ['blocked', 'triage', 'todo', 'done', 'ready', 'review', 'scheduled', 'running'])
     for (const lane of menuLanes(status)) assert(ask(status, { lane }), status + ' to ' + lane)
+  assert.deepEqual(ask('blocked', { action: 'unblock' }), { action: 'unblock', revision: 'r' })
+  assert.deepEqual(ask('scheduled', { action: 'unblock' }), { action: 'unblock', revision: 'r' })
+  assert.equal(ask('ready', { action: 'unblock' }), undefined)
+  assert.equal(ask('archived', { action: 'unblock' }), undefined)
   assert.deepEqual(ask('blocked', { action: 'delete' }), { action: 'delete', revision: 'r', from: 'blocked' })
   assert.deepEqual(ask('archived', { action: 'delete' }), { action: 'delete', revision: 'r' })
   assert.deepEqual(ask('todo', { action: 'archive' }), { action: 'archive', revision: 'r', from: 'todo' })

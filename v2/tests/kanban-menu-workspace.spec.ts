@@ -132,6 +132,17 @@ test('a card’s menu opens each change for review, an active card can be delete
     .toEqual({ id: 'sand', change: { action: 'assign', revision: 'r', assignee: 'atlas' } })
   await button('Board').click()
 
+  // Unblock is the card's own step, not a move to a stage.
+  await card('saw').click({ button: 'right' })
+  await item('Unblock').click()
+  await expect(page.getByRole('heading', { name: 'Unblock task' })).toBeVisible()
+  await page.screenshot({ path: info.outputPath('unblock.png'), scale: 'css' })
+  await button('Unblock task').click()
+  await expect
+    .poll(async () => (await sent()).task.at(-1))
+    .toEqual({ id: 'saw', change: { action: 'unblock', revision: 'r' } })
+  await button('Board').click()
+
   await card('saw').click()
   const facts = page.locator('section.section').filter({ hasText: 'Failed Runs in a Row' })
   await expect(facts).toContainText('Created ByAtlas')
