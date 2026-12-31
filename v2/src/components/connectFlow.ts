@@ -3,7 +3,7 @@ import type { Ops } from '../shared/types'
 import { errorText } from '../shared/identity'
 import { uiText } from '../shared/localization'
 import { get, toast } from '../store'
-import type { AppEntry } from './appDirectory'
+import { serverEntryId, type AppEntry } from './appDirectory'
 
 /* One sign-in at a time, kept outside the page. The person can close Connect Apps while
    the browser is open, and HQ still notices when the sign-in finishes. */
@@ -16,6 +16,8 @@ export type ConnectFlow = {
   revision?: string
   /** Hermes only: this sign-in also added the server, so cancelling removes it again. */
   added?: boolean
+  /** Hermes only: the server's name, when HQ chose it. */
+  server?: string
 }
 type State = {
   busy?: string
@@ -49,11 +51,11 @@ function stop() {
   stopListening?.()
   stopListening = undefined
 }
-function finish(app: AppEntry, profile: string) {
+function finish(app: AppEntry, profile: string, server?: string) {
   stop()
   // A page that is still open shows the connected app itself.
   if (!listeners.size) toast(uiText('%@ connected').replace('%@', () => app.name))
-  change({ done: { id: app.id, profile, count: ++count } })
+  change({ done: { id: server ? serverEntryId(server) : app.id, profile, count: ++count } })
 }
 /** True once the account is connected. */
 async function check(flow: ConnectFlow) {
@@ -80,13 +82,15 @@ async function poll() {
     const connected = await check(flow)
     if (state.flow !== flow) return
     failures = 0
-    if (connected) return finish(flow.app, flow.profile)
+    if (connected) return finish(flow.app, flow.profile, flow.server)
     if (Date.now() > expires) throw Error('The sign-in took too long. Try again.')
   } catch (error) {
     if (state.flow !== flow) return
     // The gateway can drop a single request while the person is still in the browser.
     if (++failures > 2 || /expired|did not finish|not approved|too long|could not accept/i.test(errorText(error))) {
       stop()
+      // A new app that never got its sign-in would sit half set up, so it is taken out again.
+      if (flow.added && flow.server) void removeServer(flow.profile, flow.server)
       return change({ error: { id: flow.app.id, text: errorText(error) } })
     }
   } finally {
@@ -102,7 +106,7 @@ async function open(flow: ConnectFlow) {
   else await composio({ action: 'open', revision: flow.revision!, ticket, host })
 }
 type Start = Omit<ConnectFlow, 'app' | 'profile'>
-async function start(app: AppEntry, profile: string, alias: string): Promise<Start | undefined> {
+async function start(app: AppEntry, profile: string, alias: string): Promise<Start | { ticket?: undefined; server?: string } | undefined> {
   if (app.source === 'nous') {
     const { flow } = await window.hq.call('nous', {
       action: 'begin', profile, slug: app.slug, reconnect: app.state === 'connected' || app.state === 'attention',
@@ -120,23 +124,33 @@ async function start(app: AppEntry, profile: string, alias: string): Promise<Sta
     return { ...flow, revision }
   }
   const list = async () => (await window.hq.call('mcpAccounts', { action: 'list', profile })).index
-  let servers = await list()
-  const added = !servers?.servers.some((row) => row.name === app.slug)
-  if (added) {
-    await window.hq.call('mcpAction', { action: 'add', profile, name: app.slug, preset: app.slug })
+  let servers: Awaited<ReturnType<typeof list>>
+  let name = app.slug
+  let added = false
+  if (app.url) {
+    const made = await window.hq.call('connectorDirectory', { action: 'add', profile, url: app.url })
+    name = made.server!
+    added = true
+    if (!made.signIn) return { server: name }
+  } else {
     servers = await list()
+    added = !servers?.servers.some((row) => row.name === app.slug)
   }
-  const server = servers?.servers.find((row) => row.name === app.slug)
+  if (added && !app.url) {
+    await window.hq.call('mcpAction', { action: 'add', profile, name: app.slug, preset: app.slug })
+  }
+  if (added) servers = await list()
+  const server = servers?.servers.find((row) => row.name === name)
   if (!servers || !server) throw Error('Hermes could not add this app. Refresh and try again.')
   if (!server.oauth || server.authenticated) return
   try {
     const { login } = await window.hq.call('mcpAccounts', {
-      action: 'start', profile, name: app.slug, revision: servers.revision,
+      action: 'start', profile, name, revision: servers.revision,
     })
     if (!login) throw Error('Sign-in did not start. Try again.')
-    return { ticket: login.ticket, host: login.host, added }
+    return { ticket: login.ticket, host: login.host, added, server: app.url && name }
   } catch (error) {
-    if (added) await removeServer(profile, app.slug)
+    if (added) await removeServer(profile, name)
     throw error
   }
 }
@@ -151,7 +165,7 @@ export async function connectApp(app: AppEntry, profile: string, alias = '') {
   try {
     const started = await start(app, profile, alias)
     if (scope() !== gateway) return change({})
-    if (!started) return finish(app, profile)
+    if (!started?.ticket) return finish(app, profile, started?.server)
     const flow: ConnectFlow = { app, profile, ...started }
     owner = gateway
     failures = 0
@@ -197,7 +211,7 @@ export function cancelConnect() {
       ? window.hq.call('nous', { action: 'stop', profile, slug: app.slug, ticket })
       : app.source === 'hermes'
         ? window.hq.call('mcpAccounts', { action: 'cancel', profile, ticket })
-            .finally(() => flow.added && removeServer(profile, app.slug))
+            .finally(() => flow.added && removeServer(profile, flow.server ?? app.slug))
         : composio({ action: 'cancel', ticket })
   void ended.catch(() => {})
 }

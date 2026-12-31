@@ -803,6 +803,7 @@ export type Ops = import('./diagnostics').DiagnosticsOps &
   import('../../electron/marketplace').MarketOps &
   import('../../electron/mcpPolicies').PolicyOps &
   import('../../electron/mcpAccounts').McpAccountOps &
+  import('../../electron/connectorDirectory').ConnectorDirectoryOps &
   import('../../electron/linkWallet').LinkOps &
   import('./vault').VaultOps &
   import('../../electron/browserPolicy').BrowserPolicyOps &

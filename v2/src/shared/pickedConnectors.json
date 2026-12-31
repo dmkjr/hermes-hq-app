@@ -1,0 +1,168 @@
+{
+  "showCommunity": true,
+  "apps": [
+    {
+      "name": "Notion",
+      "slug": "notion",
+      "url": "https://mcp.notion.com/mcp",
+      "description": "Search pages and organize notes"
+    },
+    {
+      "name": "Linear",
+      "slug": "linear",
+      "url": "https://mcp.linear.app/mcp",
+      "description": "Track issues and projects"
+    },
+    {
+      "name": "Stripe",
+      "slug": "stripe",
+      "url": "https://mcp.stripe.com/",
+      "description": "Look up payments and customers"
+    },
+    {
+      "name": "Atlassian",
+      "slug": "atlassian",
+      "url": "https://mcp.atlassian.com/v2/mcp",
+      "description": "Find Jira issues and Confluence pages"
+    },
+    {
+      "name": "Canva",
+      "slug": "canva",
+      "url": "https://mcp.canva.com/mcp",
+      "description": "Find and create designs"
+    },
+    {
+      "name": "Vercel",
+      "slug": "vercel",
+      "url": "https://mcp.vercel.com/",
+      "description": "Check deployments and logs"
+    },
+    {
+      "name": "Sentry",
+      "slug": "sentry",
+      "url": "https://mcp.sentry.dev/mcp",
+      "description": "Look into errors in your apps"
+    },
+    {
+      "name": "Zapier",
+      "slug": "zapier",
+      "url": "https://mcp.zapier.com/api/v1/connect",
+      "description": "Use the apps you set up in Zapier",
+      "icon": "https://zapier.com/favicon.ico"
+    },
+    {
+      "name": "Airtable",
+      "slug": "airtable",
+      "url": "https://mcp.airtable.com/mcp",
+      "description": "Read and update your bases"
+    },
+    {
+      "name": "monday",
+      "slug": "monday",
+      "url": "https://mcp.monday.com/mcp",
+      "description": "Follow boards and items"
+    },
+    {
+      "name": "Todoist",
+      "slug": "todoist",
+      "url": "https://ai.todoist.net/mcp",
+      "description": "Add and check off tasks"
+    },
+    {
+      "name": "Webflow",
+      "slug": "webflow",
+      "url": "https://mcp.webflow.com/mcp",
+      "description": "Update your Webflow sites"
+    },
+    {
+      "name": "Wix",
+      "slug": "wix",
+      "url": "https://mcp.wix.com/mcp",
+      "description": "Manage your Wix sites"
+    },
+    {
+      "name": "PayPal",
+      "slug": "paypal",
+      "url": "https://mcp.paypal.com/mcp",
+      "description": "Look up payments and invoices"
+    },
+    {
+      "name": "Intercom",
+      "slug": "intercom",
+      "url": "https://mcp.intercom.com/mcp",
+      "description": "Search customer conversations"
+    },
+    {
+      "name": "ClickUp",
+      "slug": "clickup",
+      "url": "https://mcp.clickup.com/mcp",
+      "description": "Find and update tasks"
+    },
+    {
+      "name": "Supabase",
+      "slug": "supabase",
+      "url": "https://mcp.supabase.com/mcp",
+      "description": "Look through your databases"
+    },
+    {
+      "name": "Cloudflare Docs",
+      "slug": "cloudflare_docs",
+      "url": "https://docs.mcp.cloudflare.com/mcp",
+      "description": "Search Cloudflare’s documentation",
+      "open": true,
+      "icon": "https://www.cloudflare.com/apple-touch-icon.png"
+    }
+  ],
+  "reserved": {
+    "gmail": ["google.com"],
+    "google": ["google.com"],
+    "github": ["github.com"],
+    "hubspot": ["hubspot.com"],
+    "asana": ["asana.com"],
+    "figma": ["figma.com"],
+    "slack": ["slack.com"],
+    "dropbox": ["dropbox.com"],
+    "outlook": ["microsoft.com"],
+    "microsoft": ["microsoft.com"],
+    "onedrive": ["microsoft.com"],
+    "spotify": ["spotify.com"],
+    "quickbooks": ["intuit.com"],
+    "openai": ["openai.com"],
+    "chatgpt": ["openai.com"],
+    "anthropic": [
+      "anthropic.com",
+      "claude.com"
+    ],
+    "claude": [
+      "anthropic.com",
+      "claude.com"
+    ],
+    "instagram": ["instagram.com"],
+    "facebook": ["facebook.com"],
+    "whatsapp": ["whatsapp.com"],
+    "linkedin": ["linkedin.com"],
+    "icloud": ["apple.com"],
+    "apple": ["apple.com"],
+    "amazon": [
+      "amazon.com",
+      "aws.com"
+    ],
+    "shopify": ["shopify.com"],
+    "salesforce": ["salesforce.com"],
+    "discord": ["discord.com"],
+    "telegram": ["telegram.org"],
+    "youtube": ["youtube.com"],
+    "netflix": ["netflix.com"],
+    "coinbase": ["coinbase.com"],
+    "venmo": ["venmo.com"],
+    "chase": ["chase.com"],
+    "jira": ["atlassian.com"],
+    "confluence": ["atlassian.com"],
+    "trello": [
+      "trello.com",
+      "atlassian.com"
+    ],
+    "nousresearch": ["nousresearch.com"],
+    "hermes": ["nousresearch.com"]
+  }
+}

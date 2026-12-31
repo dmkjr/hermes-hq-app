@@ -20,7 +20,16 @@ final class ConnectAppsList {
     var query = ""
     var category = ""
     var browsing = false
-    private(set) var groups: [AppDirectory.Group] = []
+    private(set) var mine: [AppEntry] = []
+    private(set) var popular: [AppEntry] = []
+    private(set) var ideas: [AppDirectory.Idea] = []
+    /// Connectors other people made that fit the search, from the bundled list.
+    private(set) var community: [AppEntry] = []
+    private(set) var communityTotal = 0
+    /// The search `community` answers.
+    private(set) var communityFor = ""
+    /// Community connectors this bot already has, by server name.
+    private var installed: [String: CommunityConnector] = [:]
     /// The app being connected, from the tap until its sign-in ended.
     private(set) var busy: String?
     private(set) var errors: [String: String] = [:]
@@ -30,6 +39,12 @@ final class ConnectAppsList {
     @ObservationIgnored private var serverFlow: McpSignIn?
     @ObservationIgnored private var work: Task<Void, Never>?
     @ObservationIgnored private var lastHomeReload: Date?
+    @ObservationIgnored private var directory: Task<ConnectorIndex?, Never>?
+    @ObservationIgnored private var identified: [McpServer]?
+    /// Community apps whose page is open. They aren't in `apps` until the bot has them.
+    @ObservationIgnored private var opened: [String: AppEntry] = [:]
+    /// A direct connector gets a new ID once the bot has it, and its open page follows.
+    private var became: [String: String] = [:]
 
     static var index: [String: String] { ComposioDirectoryCache.snapshot().index }
     static var slugs: [String: String] { ComposioDirectoryCache.snapshot().slugs }
@@ -60,18 +75,73 @@ final class ConnectAppsList {
         AppDirectory.Input(managed: managed?.apps ?? [], presets: presets ?? [], servers: capabilities.servers ?? [],
                            linked: composio.phase == .ready ? composio.connected ?? [] : [], composio: ConnectAppsFeature.isOn,
                            composioReady: composio.phase == .ready,
-                           hidden: composio.needsOwnApp.subtracting(composio.ownAuthConfigs))
+                           hidden: composio.needsOwnApp.subtracting(composio.ownAuthConfigs),
+                           picked: capabilities.servers == nil ? [] : PickedConnectors.shared.apps, community: installed)
     }
 
     func rebuild(_ input: AppDirectory.Input) {
         let snap = ComposioDirectoryCache.snapshot()
         apps = AppDirectory.merge(input, index: snap.index, slugs: snap.slugs)
         uniqueAppCount = Set(apps.map(\.appID)).count
-        groups = AppDirectory.groups(apps)
+        mine = AppDirectory.mine(apps)
+        popular = AppDirectory.popular(apps, 8)
+        ideas = AppDirectory.ideas(apps, 4)
+        identify(input.servers)
         categories = Set(apps.map(\.category)).filter { !$0.isEmpty }.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
     }
 
-    func app(_ id: String) -> AppEntry? { apps.first { $0.id == id } }
+    func app(_ id: String) -> AppEntry? {
+        became[id].flatMap { next in apps.first { $0.id == next } } ?? apps.first { $0.id == id } ?? opened[id]
+    }
+    func isPage(_ page: String, for id: String) -> Bool { page == id || became[page] == id }
+
+    // MARK: The community list
+
+    private func list() async -> ConnectorIndex? {
+        if directory == nil { directory = Task.detached(priority: .userInitiated) { ConnectorIndex.bundled() } }
+        return await directory?.value
+    }
+
+    /// The caller's task is cancelled when the person types on.
+    func findCommunity(_ query: String, limit: Int) async {
+        guard !query.isEmpty, category.isEmpty else { (community, communityTotal, communityFor) = ([], 0, query); return }
+        try? await Task.sleep(for: .milliseconds(150))
+        guard !Task.isCancelled, let list = await list(), !Task.isCancelled else {
+            if !Task.isCancelled { (community, communityTotal, communityFor) = ([], 0, query) }
+            return
+        }
+        let text = String(query.prefix(200))
+        let found = await Task.detached(priority: .userInitiated) { list.search(text, limit: limit) }.value
+        guard !Task.isCancelled else { return }
+        (community, communityTotal, communityFor) = (found.rows.map(AppDirectory.community), found.total, query)
+    }
+
+    /// Name the servers that came from the list. Most bots have none, and then the list isn't read.
+    private func identify(_ servers: [McpServer]) {
+        guard servers != identified else { return }
+        identified = servers
+        let own = servers.filter { server in
+            server.source == "config" && server.name != "composio" && server.url != nil
+                && !PickedConnectors.shared.apps.contains { CommunityConnector.same($0.url, server.url) }
+        }
+        guard !own.isEmpty, PickedConnectors.shared.showCommunity else { installed = [:]; return }
+        Task {
+            guard let list = await list() else { return }
+            let found = await Task.detached { own.compactMap { server in list.connector(at: server.url).map { (server.name, $0) } } }.value
+            guard identified == servers else { return }
+            installed = Dictionary(found, uniquingKeysWith: { first, _ in first })
+        }
+    }
+
+    func open(_ app: AppEntry) {
+        if app.by == .community, app.state == .available { opened[app.id] = app }
+        show?(app)
+    }
+
+    func ask(_ text: String) {
+        guard let bot else { return }
+        ConnectAppsChat.open(bot: bot, prefill: text, from: presenter) {}
+    }
 
     // MARK: Reading
 
@@ -142,6 +212,7 @@ final class ConnectAppsList {
         guard busy == nil, bot.id != capabilities.profile else { return }
         presets = nil
         errors = [:]
+        became = [:]
         capabilities.profile = bot.id
         Task { await loadPresets() }
     }
@@ -190,7 +261,7 @@ final class ConnectAppsList {
                 return
             }
             HQAnnounce.say("\(app.name) connected")
-            show?(app)
+            show?(self.app(app.id) ?? app)
         }
     }
 
@@ -231,8 +302,54 @@ final class ConnectAppsList {
         }
     }
 
+    /// Adds a connector from the list by its address, then signs in if it asks for that.
+    private func addListed(_ app: AppEntry, url: String, store: CapabilitiesStore, window: UIWindow?) async throws -> String? {
+        let profile = capabilities.profile
+        await capabilities.reloadServers()
+        guard profile == capabilities.profile, let servers = capabilities.servers else { return "Couldn’t reach your gateway. Try again." }
+        guard !servers.contains(where: { CommunityConnector.same(url, $0.url) }) else {
+            return "This Bot already has this connector. Refresh to see it."
+        }
+        let slugs = Self.slugs
+        let name = ConnectorIndex.serverName(app.by == .picked ? app.slug : app.name, url: url, taken: servers.map(\.name)) {
+            app.by == .community && ConnectorIndex.isKnownApp($0, slugs: slugs)
+        }
+        func add(signIn: Bool) async throws {
+            try await store.mcpAdd(name, config: signIn ? ["url": .string(url), "auth": "oauth"] : ["url": .string(url)], bearer: nil, profile: profile)
+        }
+        func undo() async { try? await store.mcpRemove(name, profile: profile); await capabilities.reloadServers() }
+        func finish() async {
+            await store.reloadMcp()
+            await capabilities.reloadServers()
+            became[app.id] = AppEntry.Source.hermes.rawValue + "-" + AppDirectory.id(name)
+        }
+        if app.by == .community || PickedConnectors.shared.apps.first(where: { $0.url == url })?.open == true {
+            // The list doesn't say who needs a sign-in, so let Hermes try without one first.
+            try await add(signIn: false)
+            let tried = try? await store.mcpTest(name, profile: profile, refresh: true)
+            if tried?.ok == true { await finish(); return nil }
+            await undo()
+            let asks = tried?.error?.range(of: #"\b401\b|authentication required|unauthorized"#, options: [.regularExpression, .caseInsensitive]) != nil
+            guard tried?.oauthNeeded == true || asks else { return "This connector isn’t answering right now. Nothing was added." }
+        }
+        try await add(signIn: true)
+        await capabilities.reloadServers()
+        guard profile == capabilities.profile, capabilities.servers?.contains(where: { $0.name == name }) == true else {
+            await undo()
+            return "Hermes couldn’t add this app. Refresh and try again."
+        }
+        let flow = McpSignIn(store: store)
+        serverFlow = flow
+        switch await flow.run(server: name, profile: profile, serverURL: url, window: window) {
+        case .signedIn: await finish(); return nil
+        case .cancelled: await undo(); return ""
+        case .failed(let reason): await undo(); return reason
+        }
+    }
+
     private func addServer(_ app: AppEntry, window: UIWindow?) async throws -> String? {
         guard let store = capabilities.store else { return "Couldn’t reach your gateway. Try again." }
+        if let url = app.url { return try await addListed(app, url: url, store: store, window: window) }
         let profile = capabilities.profile
         await capabilities.reloadServers()
         let added = capabilities.servers?.contains { $0.name == app.slug } != true
@@ -289,7 +406,6 @@ final class ConnectAppsListController: ConnectSearchHost<HQScaledRoot<ConnectApp
         navigationItem.largeTitleDisplayMode = .never
         model.presenter = self
         model.show = { [weak self] app in self?.open(app.id) }
-        listHost.rootView.content.open = { [weak self] id in self?.open(id) }
         let item = UIBarButtonItem(image: UIImage(systemName: "ellipsis"), menu: UIMenu(children: [
             UIDeferredMenuElement.uncached { [weak self] done in MainActor.assumeIsolated { done(self?.menuItems() ?? []) } }
         ]))
@@ -322,7 +438,7 @@ final class ConnectAppsListController: ConnectSearchHost<HQScaledRoot<ConnectApp
     private func open(_ id: String) {
         guard let navigationController else { return }
         // A sign-in that ends on the app's own page updates it in place.
-        if let page = navigationController.topViewController as? ConnectAppPageController, page.id == id { return }
+        if let page = navigationController.topViewController as? ConnectAppPageController, model.isPage(page.id, for: id) { return }
         guard navigationController.topViewController === self || navigationController.topViewController is ConnectAppPageController else { return }
         navigationController.pushViewController(ConnectAppPageController(model: model, id: id, router: router), animated: true)
     }
@@ -353,9 +469,7 @@ final class ConnectAppsListController: ConnectSearchHost<HQScaledRoot<ConnectApp
 struct ConnectAppsListView: View {
     @Bindable var model: ConnectAppsList
     let input: BotChatInput
-    var open: (String) -> Void = { _ in }
     @State private var shown = 60
-    @State private var expanded: [AppEntry.Source: Int] = [:]
 
     private var search: String { model.query.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var filtering: Bool { !search.isEmpty || !model.category.isEmpty || model.browsing }
@@ -381,9 +495,10 @@ struct ConnectAppsListView: View {
         .refreshable { await model.refresh() }
         .onChange(of: model.input, initial: true) { _, input in model.rebuild(input) }
         .onChange(of: search) { shown = 60 }
-        .onChange(of: search.isEmpty ? nil : results.first?.id, initial: true) {
+        .task(id: [search, model.category, String(shown)]) { await model.findCommunity(search, limit: shown) }
+        .onChange(of: first(results)?.id, initial: true) {
             input.onChange = { [weak model] text in if model?.query != text { model?.query = text } }
-            input.firstMatch(search.isEmpty ? nil : results.first) { open($0.id) }
+            input.firstMatch(first(results)) { model.open($0) }
         }
         .onChange(of: model.query, initial: true) { input.showSearchResults(for: model.query) }
         .sheet(item: $model.setup) { app in ConnectAppSetupSheet(model: model, app: app) }
@@ -391,27 +506,10 @@ struct ConnectAppsListView: View {
 
     private var results: [AppEntry] {
         let rows = model.category.isEmpty ? model.apps : model.apps.filter { $0.category == model.category }
-        return search.isEmpty ? AppDirectory.sorted(rows) : AppDirectory.search(rows, search)
+        return AppDirectory.oneEach(search.isEmpty ? AppDirectory.sorted(rows) : AppDirectory.search(rows, search))
     }
 
-    @ViewBuilder private func providerHeader(_ source: AppEntry.Source) -> some View {
-        let setup = model.composio.phase != .ready
-        VStack(alignment: .leading, spacing: dp(5)) {
-            HStack(spacing: dp(6)) {
-                Image(systemName: source.symbol).foregroundStyle(source == .composio ? Color.purple : Color.hqTint)
-                    .accessibilityHidden(true)
-                Text(LocalizedStringKey(source.title)).font(Font.hq(.headline)).foregroundStyle(Color.hqLabel)
-                Spacer(minLength: dp(4))
-                Text(source == .nous ? "Built into Hermes" : source == .hermes ? "One Bot" : setup ? "Project key" : "Key saved")
-                    .font(Font.hq(.caption, weight: .medium)).foregroundStyle(Color.hqLabel2)
-                    .padding(.horizontal, dp(7)).padding(.vertical, dp(3))
-                    .background(Color.hqLabel2.opacity(0.10), in: Capsule())
-            }
-            Text(LocalizedStringKey(source.explanation(bot: model.botName, setup: setup)))
-                .font(Font.hq(.subheadline)).foregroundStyle(Color.hqLabel2)
-                .fixedSize(horizontal: false, vertical: true)
-        }.textCase(nil)
-    }
+    private func first(_ results: [AppEntry]) -> AppEntry? { search.isEmpty ? nil : results.first ?? model.community.first }
 
     @ViewBuilder private var home: some View {
         if keyIssue {
@@ -424,25 +522,16 @@ struct ConnectAppsListView: View {
                         managed.nous.presenter = model.presenter
                         await managed.nous.refresh(profile: managed.profile)
                     }
-            } header: { providerHeader(.nous) }
+            } header: { HQSectionLabel { Text("Nous") } }
         }
-        ForEach(model.groups) { group in
-            let limit = max(expanded[group.id] ?? 0, group.previewCount)
-            Section {
-                ForEach(group.rows.prefix(limit), content: row)
-                if limit < group.rows.count {
-                    Button { expanded[group.id] = limit + 60 } label: {
-                        Text(expanded[group.id] == nil ? "All \(group.id.title) apps" : "Show more apps")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .foregroundStyle(Color.hqTint)
-                    .accessibilityIdentifier("connect-apps.browse-\(group.id.rawValue)")
-                }
-                if expanded[group.id] != nil {
-                    Button("Show fewer") { expanded[group.id] = nil }
-                        .frame(maxWidth: .infinity).foregroundStyle(Color.hqTint)
-                }
-            } header: { providerHeader(group.id) }
+        if !model.mine.isEmpty {
+            Section { ForEach(model.mine, content: row) } header: { HQSectionLabel { Text("Your apps") } }
+        }
+        if !model.ideas.isEmpty {
+            Section { ForEach(model.ideas, content: idea) } header: { HQSectionLabel { Text("Things \(model.botName) could do") } }
+        }
+        if !model.popular.isEmpty {
+            Section { ForEach(model.popular, content: row) } header: { HQSectionLabel { Text("Popular") } }
         }
         Section {
             if model.composio.connectedError != nil || composioFailed {
@@ -455,6 +544,28 @@ struct ConnectAppsListView: View {
             .buttonStyle(.plain)
             .accessibilityIdentifier("connect-apps.browse")
         }
+    }
+
+    private func idea(_ idea: AppDirectory.Idea) -> some View {
+        let ready = idea.app.state == .connected
+        return Button { if ready { model.ask(String(localized: String.LocalizationValue(idea.text))) } else { model.open(idea.app) } } label: {
+            HStack(spacing: dp(12)) {
+                ConnectAppMark(app: idea.app, size: 28)
+                VStack(alignment: .leading, spacing: dp(2)) {
+                    Text(LocalizedStringKey(idea.text)).foregroundStyle(Color.hqLabel)
+                    Group { if ready { Text(verbatim: idea.app.name) } else { Text("Connect \(idea.app.name) first") } }
+                        .font(Font.hq(.subheadline)).foregroundStyle(Color.hqLabel2)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.vertical, dp(4))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityIdentifier("connect-apps.idea-\(idea.app.appID)")
     }
 
     private var composioFailed: Bool { if case .failed = model.composio.phase { true } else { false } }
@@ -494,21 +605,60 @@ struct ConnectAppsListView: View {
                     .accessibilityIdentifier("connect-apps.popular")
             }
         }
-        ForEach(AppDirectory.groups(Array(results.prefix(shown)), searching: true)) { group in
-            Section { ForEach(group.rows, content: row) } header: { providerHeader(group.id) }
+        let community = results.count > shown || model.communityFor != search ? [] : model.community
+        let settled = !model.loading && model.communityFor == search
+        if !results.isEmpty {
+            Section { ForEach(results.prefix(shown), content: row) } header: {
+                HQSectionLabel { Text(LocalizedStringKey(!search.isEmpty ? "Best matches" : model.category.isEmpty ? "All apps" : model.category)) }
+            }
         }
-        Section {
-            if results.count > shown {
-                Button("Show more apps") { shown += 60 }.foregroundStyle(Color.hqTint)
+        if !community.isEmpty {
+            Section { ForEach(community, content: row) } header: {
+                VStack(alignment: .leading, spacing: dp(3)) {
+                    HQSectionLabel { Text("Community") }
+                    Text("Made by others, not reviewed by HQ").font(Font.hq(.subheadline)).foregroundStyle(Color.hqLabel2)
+                }.textCase(nil)
             }
-            if results.isEmpty, !model.loading {
-                Text("No matching apps").foregroundStyle(Color.hqLabel2).accessibilityIdentifier("connect-apps.none")
+        }
+        if results.count > shown || (!community.isEmpty && model.communityTotal > community.count) {
+            Section { Button("Show more apps") { shown += 60 }.foregroundStyle(Color.hqTint) }
+        }
+        if !search.isEmpty, settled, model.bot != nil {
+            Section {
+                VStack(alignment: .leading, spacing: dp(3)) {
+                    Text("Not here? It can still be done").foregroundStyle(Color.hqLabel)
+                    Text("\(model.botName) can try the website in its browser.").font(Font.hq(.subheadline)).foregroundStyle(Color.hqLabel2)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                Button("Ask \(model.botName) to do it") {
+                    model.ask(String(localized: "Use your browser to help me with this: \(search)"))
+                }
+                .foregroundStyle(Color.hqTint)
+                .accessibilityIdentifier("connect-apps.ask")
             }
+        }
+        if results.isEmpty, community.isEmpty, settled {
+            Section { Text("No matching apps").foregroundStyle(Color.hqLabel2).accessibilityIdentifier("connect-apps.none") }
         }
     }
 
     private func row(_ app: AppEntry) -> some View {
-        ConnectAppCell(model: model, app: app, showSource: filtering || expanded[app.source] != nil) { open(app.id) }
+        ConnectAppCell(model: model, app: app) { model.open(app) }
+    }
+}
+
+/// A community connector never borrows a known app's logo.
+struct ConnectAppMark: View {
+    let app: AppEntry
+    let size: CGFloat
+    var body: some View {
+        if let key = app.logoKey { AppLogo(slug: key, name: app.name, logo: app.logo, size: dp(size)) }
+        else {
+            Text(String(app.name.prefix(1)).uppercased()).font(Font.hqSystem(size: dp(size) * 0.5, weight: .semibold)).foregroundStyle(.white)
+                .frame(width: dp(size), height: dp(size))
+                .background(Color.hqTint, in: RoundedRectangle(cornerRadius: dp(size) * 0.24))
+                .accessibilityHidden(true)
+        }
     }
 }
 
@@ -516,17 +666,20 @@ struct ConnectAppsListView: View {
 struct ConnectAppCell: View {
     @Bindable var model: ConnectAppsList
     let app: AppEntry
-    let showSource: Bool
     let open: () -> Void
 
     var body: some View {
         HStack(spacing: dp(12)) {
             Button(action: open) {
                 HStack(spacing: dp(12)) {
-                    AppLogo(slug: app.slug, name: app.name, logo: app.logo, size: dp(34))
+                    ConnectAppMark(app: app, size: 34)
                     VStack(alignment: .leading, spacing: dp(2)) {
                         Text(app.name).foregroundStyle(Color.hqLabel)
-                        if showSource { words(app.source.via, Color.hqLabel2) }
+                        if app.by == .community, app.state == .available, let host = app.host {
+                            Text(verbatim: host).font(Font.hq(.subheadline)).foregroundStyle(Color.hqLabel2).lineLimit(1)
+                        } else {
+                            words(app.via, Color.hqLabel2)
+                        }
                         detail
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -536,9 +689,18 @@ struct ConnectAppCell: View {
             .buttonStyle(.plain)
             .accessibilityElement(children: .combine)
             .accessibilityIdentifier("app-row-\(app.id)")
-            ConnectAppAction(model: model, app: app, manage: open)
+            if app.by == .community, app.state == .available, model.busy != app.id {
+                // Connecting waits until the person has seen who runs it.
+                Button("Review", action: open).hqRowActionButtonStyle()
+                    .accessibilityLabel("Review \(app.name) from \(app.host ?? "")")
+                    .accessibilityIdentifier("app-review-\(app.id)")
+            } else {
+                ConnectAppAction(model: model, app: app, manage: open)
+            }
         }
         .padding(.vertical, dp(4))
+        // A list starts the line at the first words, which would be the letter of an app without a picture.
+        .alignmentGuide(.listRowSeparatorLeading) { _ in dp(34 + 12) }
     }
 
     @ViewBuilder private var detail: some View {
@@ -592,7 +754,7 @@ struct ConnectAppAction: View {
         } else if app.state == .connected || app.state == .pending {
             if !wide {
                 Button("Manage", action: manage).hqRowActionButtonStyle()
-                    .accessibilityLabel("Manage \(app.name) via \(app.source.title)")
+                    .accessibilityLabel("Manage \(app.name) via \(app.provider)")
                     .accessibilityIdentifier("app-manage-\(app.id)")
             }
         } else if app.state == .off {
@@ -604,7 +766,7 @@ struct ConnectAppAction: View {
                     .frame(maxWidth: wide ? .infinity : nil, minHeight: wide ? 30 : nil)
             }
             .disabled(model.busy != nil || model.readOnly)
-            .accessibilityLabel(again ? "Reconnect \(app.name) via \(app.source.title)" : app.setup ? "Set up \(app.name) via Composio" : "Connect \(app.name) via \(app.source.title)")
+            .accessibilityLabel(again ? "Reconnect \(app.name) via \(app.provider)" : app.setup ? "Set up \(app.name) via Composio" : "Connect \(app.name) via \(app.provider)")
             .accessibilityIdentifier("app-connect-\(app.id)")
             if wide { button.hqProminentButtonStyle() } else { button.hqRowActionButtonStyle() }
         }
@@ -678,6 +840,8 @@ struct ConnectAppPageView: View {
                 header(app)
                 if app.state == .connected { tryIt(app) }
                 if app.state != .available { access(app) }
+                let others = AppDirectory.otherWays(model.apps, app)
+                if !others.isEmpty, model.busy != app.id { otherWays(others) }
             }
         }
         .hqGroupedPage()
@@ -691,10 +855,11 @@ struct ConnectAppPageView: View {
     private func header(_ app: AppEntry) -> some View {
         Section {
             VStack(spacing: dp(10)) {
-                AppLogo(slug: app.slug, name: app.name, logo: app.logo, size: dp(72))
+                ConnectAppMark(app: app, size: 72)
                 Text(app.name).font(Font.hq(.title2, weight: .hqBold)).foregroundStyle(Color.hqLabel)
-                quiet(app.setup ? "Composio · Project key required" : app.source.via)
-                if app.state == .available || app.source == .composio { quiet(app.source.explanation(bot: model.botName, setup: app.setup)) }
+                if let host = app.host { quiet(app.via); Text(verbatim: host).font(Font.hq(.subheadline, weight: .medium)).foregroundStyle(Color.hqLabel) }
+                else { quiet(app.setup ? "Composio · Project key required" : app.via) }
+                if app.state == .available || app.source == .composio { quiet(app.explanation(bot: model.botName)) }
                 if model.waiting(app) {
                     quiet("Finish signing in in your browser. HQ notices when you’re done.")
                 } else if app.state == .connected {
@@ -754,6 +919,22 @@ struct ConnectAppPageView: View {
                 }
             } header: { HQSectionLabel { Text("Try it") } }
         }
+    }
+
+    private func otherWays(_ apps: [AppEntry]) -> some View {
+        Section {
+            ForEach(apps) { app in
+                Button { model.open(app) } label: {
+                    HStack {
+                        line(app.via, app.state == .connected ? "Connected" : app.setup ? "Project key required" : "")
+                        SettingsChevron()
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("app-other-\(app.id)")
+            }
+        } header: { HQSectionLabel { Text("Other ways to connect") } }
     }
 
     @ViewBuilder private func access(_ app: AppEntry) -> some View {

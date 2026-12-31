@@ -15,14 +15,6 @@ nonisolated struct AppEntry: Identifiable, Sendable, Equatable {
             }
         }
 
-        var symbol: String {
-            switch self {
-            case .nous: "person.crop.circle"
-            case .composio: "key"
-            case .hermes: "server.rack"
-            }
-        }
-
         var via: String {
             switch self {
             case .nous: "Via Nous"
@@ -42,9 +34,11 @@ nonisolated struct AppEntry: Identifiable, Sendable, Equatable {
         }
     }
     enum State: Int, Sendable { case connected, attention, pending, off, available }
+    /// HQ tried a picked app. Nobody at HQ has reviewed a community one.
+    enum Origin: Sendable { case picked, community }
 
     /// The app ID matches names and prompts. The connection ID routes actions and sign-in results.
-    var id: String { "\(source.rawValue)-\(appID)" }
+    var id: String { by == .community && state == .available ? "community-\(slug)" : "\(source.rawValue)-\(appID)" }
     var appID: String
     var source: Source
     /// The name the chosen method uses for this app.
@@ -56,8 +50,34 @@ nonisolated struct AppEntry: Identifiable, Sendable, Equatable {
     var issue: String?
     var account: String?
     var logo = ""
+    /// What its picture is kept under. Without one the app shows its first letter.
+    var logoKey: String?
     /// Connecting needs the one-time Composio key first.
     var setup = false
+    /// Connects straight to this address through the bot's own Hermes.
+    var url: String?
+    /// Who runs a direct connector, as its web address.
+    var host: String?
+    var by: Origin?
+
+    var via: String {
+        switch by {
+        case .picked: "Picked by HQ"
+        case .community: "Community"
+        case nil: source.via
+        }
+    }
+    /// The provider's name for VoiceOver, after "via".
+    var provider: String { host ?? source.title }
+
+    func explanation(bot: String) -> String {
+        switch by {
+        case .community:
+            String(localized: "\(host ?? name) runs this connector, and nobody at HQ has reviewed it. It sees whatever \(bot) sends it, so connect it only if you trust that site.")
+        case .picked: String(localized: "Connects \(bot) straight to this app. HQ checked that its sign-in opens.")
+        case nil: source.explanation(bot: bot, setup: setup)
+        }
+    }
 
     fileprivate var rank: Int {
         switch state {
@@ -117,6 +137,10 @@ nonisolated enum AppDirectory {
         var composioReady = false
         /// Apps Composio can't sign in to without the owner's own app.
         var hidden: Set<String> = []
+        /// Well-known apps that connect straight from Hermes. Empty while the bot's servers are loading.
+        var picked: [PickedConnectors.App] = []
+        /// Community connectors the bot already has, by server name.
+        var community: [String: CommunityConnector] = [:]
     }
 
     static func id(_ slug: String) -> String {
@@ -176,8 +200,23 @@ nonisolated enum AppDirectory {
         // Newer Hermes lists no presets, so a bot's own servers are read directly. Plugins manage theirs, and
         // "composio" is the project itself.
         let listed = Set(input.presets.map(\.name))
+        var have = Set<String>()
         for server in input.servers where server.source == "config" && server.name != "composio" && !listed.contains(server.name) {
-            if let app = hermes(AppPreset(server), server: server, index: index, slugs: slugs) { add(app) }
+            guard var app = hermes(AppPreset(server), server: server, index: index, slugs: slugs) else { continue }
+            if let pick = input.picked.first(where: { CommunityConnector.same($0.url, server.url) }) {
+                have.insert(pick.slug)
+                (app.name, app.host, app.by) = (pick.name, CommunityConnector.host(pick.url), .picked)
+                if app.about.isEmpty { app.about = pick.description }
+            } else if let from = input.community[server.name] {
+                (app.name, app.host, app.by) = (from.name, from.host, .community)
+                (app.logo, app.logoKey) = (from.icon, from.icon.isEmpty ? nil : from.url)
+                if app.about.isEmpty { app.about = from.about }
+            }
+            add(app)
+        }
+        for pick in input.picked where !have.contains(pick.slug) {
+            add(AppEntry(appID: id(pick.slug), source: .hermes, slug: pick.slug, name: pick.name, about: pick.description, state: .available,
+                         logo: pick.icon ?? "", url: pick.url, host: CommunityConnector.host(pick.url), by: .picked))
         }
         if input.composio {
             for toolkit in input.linked where toolkit.connected { add(composio(toolkit, ready: input.composioReady)) }
@@ -190,7 +229,9 @@ nonisolated enum AppDirectory {
             var app = app
             app.about = about[app.appID] ?? words[app.appID]?.about ?? app.about
             app.category = words[app.appID]?.category ?? ""
-            app.logo = words[app.appID]?.logo ?? ""
+            if app.by != .community { app.logo = words[app.appID]?.logo ?? "" }
+            // Only names HQ already knows are looked up, never what someone called their own server.
+            if app.logoKey == nil, slugs[app.appID] != nil || !app.logo.isEmpty { app.logoKey = slugs[app.appID] ?? app.slug }
             return app
         }
     }
@@ -231,46 +272,82 @@ nonisolated enum AppDirectory {
     static func sorted(_ apps: [AppEntry]) -> [AppEntry] {
         apps.sorted {
             let order = $0.name.localizedStandardCompare($1.name)
-            return order == .orderedSame ? $0.rank < $1.rank : order == .orderedAscending
+            if order != .orderedSame { return order == .orderedAscending }
+            return $0.rank != $1.rank ? $0.rank < $1.rank : $0.id < $1.id
         }
     }
 
-    struct Group: Identifiable, Sendable {
-        let id: AppEntry.Source
-        let rows: [AppEntry]
-        var previewCount: Int { max(3, rows.prefix { $0.state != .available }.count) }
+    static func community(_ row: CommunityConnector) -> AppEntry {
+        AppEntry(appID: "community", source: .hermes, slug: row.url, name: row.name, about: row.about, state: .available,
+                 logo: row.icon, logoKey: row.icon.isEmpty ? nil : row.url, url: row.url, host: row.host, by: .community)
     }
 
-    /// Keep search order within each provider and show the best match’s provider first.
-    static func groups(_ apps: [AppEntry], searching: Bool = false) -> [Group] {
-        let grouped = Dictionary(grouping: apps, by: \.source)
-        let builtIn = Set(apps.filter { $0.source == .nous }.map(\.appID))
-        var order = AppEntry.Source.allCases
-        if searching {
-            var seen = Set<AppEntry.Source>()
-            order = apps.compactMap { seen.insert($0.source).inserted ? $0.source : nil }
-        } else {
-            let urgent = Set(apps.filter { $0.state == .attention }.map(\.source))
-            order = order.filter(urgent.contains) + order.filter { !urgent.contains($0) }
-        }
-        return order.compactMap { source in
-            guard let rows = grouped[source] else { return nil }
-            if searching { return Group(id: source, rows: rows) }
-            let sortedRows = rows.sorted { left, right in
-                if left.rank != right.rank { return left.rank < right.rank }
-                if left.state == .available {
-                    // Give other services room to show apps that Nous doesn't offer.
-                    if source != .nous, builtIn.contains(left.appID) != builtIn.contains(right.appID) {
-                        return !builtIn.contains(left.appID)
-                    }
-                    let a = featuredOrder[left.appID] ?? Int.max, b = featuredOrder[right.appID] ?? Int.max
-                    if a != b { return a < b }
-                }
-                return left.name.localizedStandardCompare(right.name) == .orderedAscending
-            }
-            return Group(id: source, rows: sortedRows)
+    /// What the person already has, with anything that needs them first.
+    static func mine(_ apps: [AppEntry]) -> [AppEntry] {
+        apps.filter { $0.state != .available }.sorted {
+            if $0.rank != $1.rank { return $0.rank < $1.rank }
+            let order = $0.name.localizedStandardCompare($1.name)
+            return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
         }
     }
+
+    // Nous signs in with one tap, a direct connector needs no extra account, and Composio needs a key.
+    private static func ease(_ app: AppEntry) -> Int { app.source == .nous ? 0 : app.source == .hermes ? 1 : 2 }
+
+    /// One entry per app: every connection the person has, else the easiest way to connect it.
+    static func oneEach(_ apps: [AppEntry]) -> [AppEntry] {
+        let have = Set(apps.lazy.filter { $0.state != .available }.map(\.appID))
+        var best: [String: AppEntry] = [:]
+        for app in apps where app.state == .available && !have.contains(app.appID) {
+            if let current = best[app.appID], ease(current) <= ease(app) { continue }
+            best[app.appID] = app
+        }
+        return apps.filter { $0.state != .available || best[$0.appID]?.id == $0.id }
+    }
+
+    /// The same app through another provider.
+    static func otherWays(_ apps: [AppEntry], _ app: AppEntry) -> [AppEntry] {
+        apps.filter { $0.appID == app.appID && $0.id != app.id }.sorted { ease($0) < ease($1) }
+    }
+
+    /// Well-known apps to start with. The ones that connect without a key come first.
+    static func popular(_ apps: [AppEntry], _ count: Int) -> [AppEntry] {
+        let picks = Dictionary(uniqueKeysWithValues: PickedConnectors.shared.apps.enumerated().map { (id($0.element.slug), $0.offset) })
+        let ranked = oneEach(apps).compactMap { app -> (AppEntry, Int)? in
+            guard app.state == .available, let place = featuredOrder[app.appID] ?? picks[app.appID].map({ featured.count + $0 }) else { return nil }
+            return (app, place + (app.setup ? 1000 : 0))
+        }
+        return ranked.sorted { $0.1 < $1.1 }.prefix(count).map(\.0)
+    }
+
+    struct Idea: Identifiable, Sendable {
+        let app: AppEntry
+        let text: String
+        var id: String { app.id }
+    }
+
+    /// Things to ask for, from the person's own apps first.
+    static func ideas(_ apps: [AppEntry], _ count: Int) -> [Idea] {
+        var seen = Set<String>()
+        let from = mine(apps).filter { $0.state == .connected } + popular(apps, 20).filter { !$0.setup }
+        return Array(from.compactMap { app in
+            asks[app.appID].flatMap { seen.insert(app.appID).inserted ? Idea(app: app, text: $0) : nil }
+        }.prefix(count))
+    }
+    private static let asks = [
+        "gmail": "Summarize my unread email from today",
+        "googlecalendar": "What’s on my calendar tomorrow?",
+        "googledrive": "Find the latest version of our budget sheet",
+        "notion": "Find my notes about the product launch",
+        "github": "What pull requests are waiting for my review?",
+        "slack": "Catch me up on what I missed today",
+        "linear": "What issues are assigned to me?",
+        "dropbox": "Find the file I edited most recently",
+        "todoist": "What do I need to do today?",
+        "stripe": "How did this week’s payments compare with last week?",
+        "airtable": "List my bases and what each one is for",
+        "outlook": "Summarize my unread email from today",
+    ]
     private static let featuredOrder = Dictionary(uniqueKeysWithValues: featured.enumerated().map { ($0.element.id, $0.offset) })
 
     /// Names first, so typing "git" lists GitHub before an app that only mentions it.
@@ -280,7 +357,7 @@ nonisolated enum AppDirectory {
         return apps.compactMap { app -> (AppEntry, Int)? in
             let name = plain(app.name)
             let place = name.hasPrefix(text) ? 0 : name.split(separator: " ").contains { $0.hasPrefix(text) } ? 1
-                : name.contains(text) || app.appID.contains(text) ? 2 : plain(app.about + " " + app.category + " " + app.source.title).contains(text) ? 3 : 9
+                : name.contains(text) || app.appID.contains(text) ? 2 : plain(app.about + " " + app.category + " " + (app.host ?? "") + " " + app.source.title).contains(text) ? 3 : 9
             guard place < 9 else { return nil }
             // Something the person already uses first, then the well-known apps.
             let priority = app.state == .connected ? 0 : app.state != .available ? 10 : about[app.appID] != nil ? 20 : 30

@@ -132,7 +132,7 @@ test('connected apps, tool access, and skill switches reach the selected Bot', a
 }) => {
   await jasper(page)
   await accountAction(page, 'Connect apps')
-  const connected = page.locator('.app-list [data-provider="nous"] .app-cell').filter({ hasText: 'Manage' })
+  const connected = page.locator('.app-list [data-apps="mine"] .app-cell').filter({ hasText: 'Manage' }).filter({ hasText: 'Via Nous' })
   await expect(connected.locator('.app-name')).toHaveCount(1)
   await connected.locator('.app-name').click()
   await expect(page.locator('.app-detail')).toContainText('What they can do')

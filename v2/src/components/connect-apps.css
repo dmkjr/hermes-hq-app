@@ -97,40 +97,57 @@
   max-width: 160px;
 }
 
-.connect-apps-dialog .provider-heading,
-.connect-apps-dialog .provider-heading h3,
+.connect-apps-dialog .apps-heading {
+  margin: 20px 0 6px;
+  font-size: var(--type-heading);
+  font-weight: 600;
+}
+.connect-apps-dialog .apps-note {
+  margin: 0 0 8px;
+  color: var(--muted);
+  font-size: var(--type-control);
+}
 .connect-apps-dialog .provider-more {
   display: flex;
   align-items: center;
   gap: var(--gap-compact);
 }
-.connect-apps-dialog .provider-heading {
+.connect-apps-dialog .idea-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: var(--gap-standard);
+}
+.connect-apps-dialog .idea {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
   justify-content: space-between;
-  margin: 16px 0 6px;
-}
-.connect-apps-dialog .provider-heading h3 {
-  margin: 0;
-  font-size: var(--type-heading);
-  font-weight: 600;
-}
-.connect-apps-dialog .provider-heading svg {
-  color: var(--accent-ink);
-}
-.connect-apps-dialog [data-provider='composio'] .provider-heading svg {
-  color: var(--more-indigo);
-}
-.connect-apps-dialog .provider-heading span {
-  padding: 3px 8px;
+  gap: var(--gap-compact);
+  padding: 12px 14px;
+  border-radius: 12px;
   background: var(--hover);
+  font-size: var(--type-control);
+  text-align: left;
+}
+.connect-apps-dialog .idea small,
+.connect-fallback small {
   color: var(--muted);
   font-size: var(--type-caption);
-  border-radius: 8px;
 }
-.connect-apps-dialog .provider-scope {
-  margin: 0 0 8px;
-  color: var(--muted);
-  font-size: var(--type-control);
-  line-height: 1.4;
+.connect-fallback {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--gap-standard);
+  margin-top: 22px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+.connect-fallback > span {
+  display: grid;
+  gap: 2px;
 }
 .connect-apps-dialog .provider-more {
   color: var(--accent-ink);
@@ -142,9 +159,23 @@
   font-weight: 550;
 }
 .connect-apps-dialog .app-provider {
-  font-weight: 550;
-  color: var(--accent-ink);
+  color: var(--muted);
 }
-.connect-apps-dialog [data-provider='composio'] .app-provider {
-  color: var(--more-indigo);
+.brand.app-logo {
+  overflow: hidden;
+}
+.brand.app-logo img {
+  width: 68%;
+  height: 68%;
+  object-fit: contain;
+  border-radius: 14%;
+}
+.brand.app-letter {
+  border-color: transparent;
+  color: var(--on-solid);
+  font-size: var(--type-title);
+  font-weight: 600;
+}
+.app-detail .brand.app-letter {
+  font-size: var(--type-display);
 }

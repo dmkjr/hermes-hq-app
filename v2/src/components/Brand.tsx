@@ -57,6 +57,10 @@ import {
   SiWhatsapp,
   SiX,
   SiZendesk,
+  SiAtlassian,
+  SiWebflow,
+  SiWix,
+  SiZapier,
   SiZoom,
 } from 'react-icons/si'
 import { FaAws, FaGoogleDrive, FaLinkedin, FaSalesforce, FaSlack } from 'react-icons/fa'
@@ -94,6 +98,7 @@ const brands: Record<string, [IconType | LucideIcon, string]> = {
   apollo: [ContactRound, '#bc8709'],
   asana: [SiAsana, '#ff5a6c'],
   ashby: [Layers, '#6553b5'],
+  atlassian: [SiAtlassian, '#0052cc'],
   aws: [FaAws, '#ec912d'],
   basecamp: [SiBasecamp, '#1d2d35'],
   better_stack: [SiBetterstack, '#0c0b0e'],
@@ -106,6 +111,7 @@ const brands: Record<string, [IconType | LucideIcon, string]> = {
   clickhouse: [SiClickhouse, '#191919'],
   clickup: [SiClickup, '#8855ff'],
   cloudflare: [SiCloudflare, '#f38020'],
+  cloudflare_docs: [SiCloudflare, '#f38020'],
   coinbase_agents: [SiCoinbase, '#0061ff'],
   coinbase_wallet: [SiCoinbase, '#0052ff'],
   confluence: [SiConfluence, '#246ee7'],
@@ -172,13 +178,21 @@ const brands: Record<string, [IconType | LucideIcon, string]> = {
   turso: [SiTurso, '#138e89'],
   twitter: [SiX, '#0f1419'],
   vercel: [SiVercel, '#191919'],
+  webflow: [SiWebflow, '#146ef5'],
   whatsapp: [SiWhatsapp, '#1fa855'],
+  wix: [SiWix, '#0c6efc'],
   wispr_flow: [Mic, '#33302a'],
+  zapier: [SiZapier, '#ff4f00'],
   zendesk: [SiZendesk, '#03363d'],
   zoom: [SiZoom, '#0b5cff'],
 }
 /** The logo HQ has for an app by its plain name, such as "peopledatalabs" or "wisprflow". */
 export const brandFor = (app: string) => Object.keys(brands).find((slug) => slug.replaceAll('_', '') === app)
+/** Whether HQ has this app's real logo. Lucide marks are only symbols, and those are objects rather than functions. */
+export function hasLogo(slug: string) {
+  const id = slug.toLowerCase().replace(/_mcp$/, '')
+  return Object.hasOwn(brands, id) && typeof brands[id][0] === 'function'
+}
 export function Brand({ slug, skill = false }: { slug: string; skill?: boolean }) {
   const id = slug.toLowerCase().replace(/_mcp$/, '')
   const fallback = [AppWindow, Workflow, Boxes, ChartNoAxesCombined, Cloud, PencilRuler, ShoppingBag, Layers]

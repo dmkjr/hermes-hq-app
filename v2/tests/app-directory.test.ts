@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { AppData } from '../src/components/appDirectory'
-import { mergeApps, providerGroups, searchApps, signInLinks } from '../src/components/appDirectory'
+import { ideas, mergeApps, oneEach, otherWays, popularApps, searchApps, signInLinks, yourApps } from '../src/components/appDirectory'
 import type { Toolkit } from '../electron/composioApi'
 
 const nous = (slug: string, name: string) => ({ slug, name, description: 'About ' + name, category: 'Work' })
@@ -37,7 +37,7 @@ test('an app that already works keeps its connection, and an expired one never h
   const rows = find({ catalog, accounts: [account('gmail', 'expired')], linked, composioReady: true }, 'gmail')
   assert.deepEqual(rows.map((app) => [app.source, app.state]), [['nous', 'attention'], ['composio', 'connected']])
   assert.equal(searchApps(rows, 'gmail')[0].source, 'composio')
-  assert.equal(providerGroups(rows)[0].source, 'nous')
+  assert.equal(yourApps(rows)[0].source, 'nous')
   const [expired] = find({ catalog, accounts: [account('gmail', 'expired')] }, 'gmail')
   assert.deepEqual([expired.state, expired.issue], ['attention', 'Sign-in expired'])
   assert.equal(find({ linked: [toolkit('gmail', 'INITIATED')], composioReady: true }, 'gmail')[0].state, 'available')
@@ -66,14 +66,30 @@ test('servers a Bot already has show when Hermes lists no presets', () => {
     [['Linear', 'connected'], ['Studio Notes Demo', 'connected'], ['Notion', 'attention'], ['Stripe', 'off']])
   assert.equal(find({ presets: [preset('linear')], servers }, 'linear').filter((app) => app.source === 'hermes').length, 1)
 })
-test('provider previews lead with connected apps and search puts names first', () => {
-  const apps = mergeApps({ composioReady: true, nousReady: true, linked: [toolkit('gmail', 'ACTIVE')] })
-  const [group] = providerGroups(apps)
-  assert.equal(group.previewCount, 3)
-  assert.equal(group.rows[0].id, 'composio-gmail')
+test('the first page shows one entry per app, what the person has first, and search puts names first', () => {
+  const data = { composioReady: true, nousReady: true, installed: [], linked: [toolkit('gmail', 'ACTIVE')], catalog: [nous('notion', 'Notion'), nous('gmail', 'Gmail')] }
+  const apps = mergeApps(data)
+  assert.deepEqual(yourApps(apps).map((app) => app.id), ['composio-gmail'])
+  const each = oneEach(apps)
+  assert.deepEqual(each.filter((app) => app.appId === 'gmail').map((app) => app.id), ['composio-gmail'])
+  assert.deepEqual(each.filter((app) => app.appId === 'notion').map((app) => app.id), ['nous-notion'])
+  assert.deepEqual(each.filter((app) => app.appId === 'canva').map((app) => [app.id, app.by]), [['hermes-canva', 'picked']])
+  assert.deepEqual(otherWays(apps, each.find((app) => app.id === 'nous-notion')!).map((app) => app.source), ['hermes', 'composio'])
+  assert.equal(ideas(apps, 4)[0].app.id, 'composio-gmail')
+  assert.equal(new Set(popularApps(apps, 8).map((app) => app.appId)).size, 8)
+  // Without the Composio key, apps that need it come after the ones that don't.
+  const bare = popularApps(mergeApps({ composioReady: false, nousReady: false, installed: [] }), 30)
+  assert.ok(bare.findIndex((app) => app.setup) > bare.findLastIndex((app) => !app.setup))
   assert.equal(searchApps(apps, 'git')[0].appId, 'github')
   assert.equal(searchApps(apps, 'gmail')[0].id, 'composio-gmail')
   assert.deepEqual(searchApps(apps, 'no such app anywhere'), [])
+})
+test('picked apps wait until the gateway says what the Bot has, and an added one keeps its name', () => {
+  assert.equal(find({}, 'canva').some((app) => app.source === 'hermes'), false)
+  const server = { name: 'hotel_prices', transport: 'http', tools: 3, connected: true, disabled: false,
+    status: 'connected' as const, source: 'config' as const }
+  const [row] = find({ servers: [server], installed: [{ server: 'hotel_prices', name: 'Hotel Prices!', description: 'Rooms', url: 'https://hotels.example.com/mcp', host: 'hotels.example.com', picked: false }] }, 'hotelprices')
+  assert.deepEqual([row.name, row.by, row.host, row.state], ['Hotel Prices!', 'community', 'hotels.example.com', 'connected'])
 })
 
 test('sign-in links in a reply name an app only when it is certain', () => {

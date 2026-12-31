@@ -1,0 +1,7 @@
+{
+  "for": ["ios", "mac", "windows"],
+  "kind": "new",
+  "title": "Thousands more apps to connect",
+  "detail": "Connect Apps lists popular apps that connect in one step, and search covers over 39,000 community connectors. You see who runs one before you connect it.",
+  "test": "Open Connect Apps, search for something you want done, such as hotels, and review a result."
+}

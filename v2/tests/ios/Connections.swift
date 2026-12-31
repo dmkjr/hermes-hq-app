@@ -110,6 +110,23 @@ extension PhoneDock {
             app.navigationBars.buttons["BackButton"].firstMatch.tap()
             XCTAssertEqual(searchField.value as? String, "Gmail")
             app.buttons["connect-apps.search.cancel"].firstMatch.tap()
+            // A task finds connectors from the public list. Each says who runs it before it can be connected.
+            XCTAssertTrue(searchField.wait(for: \.isHittable, toEqual: true, timeout: 6))
+            searchField.tap()
+            searchField.typeText("find cheap hotels")
+            let review = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'app-review-community-'")).firstMatch
+            XCTAssertTrue(review.waitForExistence(timeout: 15))
+            XCTAssertTrue(app.staticTexts["Made by others, not reviewed by HQ"].firstMatch.exists)
+            XCTAssertFalse(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'app-connect-community-'")).firstMatch.exists)
+            shot("Community connectors")
+            review.tap()
+            let connect = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'app-connect-community-'")).firstMatch
+            XCTAssertTrue(connect.waitForExistence(timeout: 8))
+            XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'nobody at HQ has reviewed it'")).firstMatch.exists)
+            shot("Community connector")
+            app.navigationBars.buttons["BackButton"].firstMatch.tap()
+            XCTAssertEqual(searchField.value as? String, "find cheap hotels")
+            app.buttons["connect-apps.search.cancel"].firstMatch.tap()
         }
         func openComposio() {
             XCTAssertTrue(options.wait(for: \.isHittable, toEqual: true, timeout: 6))

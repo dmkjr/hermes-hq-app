@@ -51,7 +51,7 @@ struct AppDirectoryTests {
         let apps = AppDirectory.merge(.init(composioReady: true), index: index, slugs: slugs)
         #expect(AppDirectory.search(apps, "git").first?.appID == "github")
         #expect(AppDirectory.search(apps, "no such app anywhere").isEmpty)
-        #expect(AppDirectory.groups(apps).first?.rows.first?.id == "composio-gmail")
+        #expect(AppDirectory.popular(apps, 3).map(\.id) == ["composio-gmail", "composio-googlecalendar", "composio-notion"])
     }
 
     @Test func sharedSearchKeepsBothAccountsAndPrioritizesRepairs() {
@@ -60,10 +60,14 @@ struct AppDirectoryTests {
         project.source = .composio
         project.state = .attention
         let entries = [nous, project]
-        #expect(AppDirectory.groups(entries).map(\.id) == [.composio, .nous])
+        #expect(AppDirectory.mine(entries).map(\.id) == ["composio-gmail", "nous-gmail"])
+        // Providers answer in any order, so two connections in the same state keep one order.
+        var working = project
+        working.state = .connected
+        #expect(AppDirectory.mine([nous, working]) == AppDirectory.mine([working, nous]))
+        #expect(AppDirectory.oneEach(entries) == entries)
         let matches = AppDirectory.search(entries, "gmail")
         #expect(matches.map(\.id) == ["nous-gmail", "composio-gmail"])
-        #expect(AppDirectory.groups(matches, searching: true).flatMap(\.rows) == matches)
         #expect(AppDirectory.search(entries, "composio") == [project])
         var expired = nous
         expired.state = .attention

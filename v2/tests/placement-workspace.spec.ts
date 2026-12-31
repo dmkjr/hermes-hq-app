@@ -117,11 +117,11 @@ async function checkMarketplace(page: Page, entries: [string, string, string][],
           await expect(dialog.getByLabel('Install to Bot')).toHaveValue('jasper')
         else {
           await expect(dialog.getByRole('searchbox', { name: 'Search all apps' })).toBeFocused()
-          await expect(dialog.getByRole('heading', { name: 'Nous' })).toBeVisible()
-          await expect(dialog.getByRole('heading', { name: 'Composio' })).toBeVisible()
+          await expect(dialog.getByRole('heading', { name: 'Your apps' })).toBeVisible()
+          await expect(dialog.getByRole('heading', { name: 'Popular' })).toBeVisible()
           await dialog.getByRole('searchbox', { name: 'Search all apps' }).fill('GitHub')
           await expect(dialog.getByRole('button', { name: 'Connect GitHub · Via Nous' })).toBeVisible()
-          await expect(dialog.getByRole('button', { name: 'Set up GitHub · Via Composio' })).toBeVisible()
+          await expect(dialog.locator('[data-app="composio-github"]')).toHaveCount(0)
           await dialog.getByRole('searchbox', { name: 'Search all apps' }).fill('')
           await expect(dialog.getByLabel('Composio API key')).toHaveCount(0)
         }
@@ -188,7 +188,7 @@ test.describe('Marketplace', () => {
     )
   })
 
-  test('Connect Apps lists each connection under its provider and keeps the draft', async ({
+  test('Connect Apps lists an app once, offers its other providers and keeps the draft', async ({
     hq: { page, app, resize },
   }, info) => {
     await jasper(page)
@@ -217,8 +217,9 @@ test.describe('Marketplace', () => {
       await search.fill('GitHub')
       await expect(chooser.locator('[data-app="nous-github"]')).toHaveCount(1)
       await expect(chooser.locator('[data-app]').first()).toHaveAttribute('data-app', 'nous-github')
-      await expect(chooser.locator('[data-app="composio-github"]')).toHaveCount(1)
+      await expect(chooser.locator('[data-app="composio-github"]')).toHaveCount(0)
       await chooser.locator('[data-app="nous-github"]').click()
+      await expect(chooser.getByRole('button', { name: /^Via Composio/ })).toBeVisible()
       await chooser.getByRole('button', { name: 'Back to apps', exact: true }).click()
       await expect(search).toHaveValue('GitHub')
       await page.keyboard.press('Escape')

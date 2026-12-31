@@ -308,6 +308,8 @@ def assemble(src, mobile, *, profile=False):
             shutil.copy2(BASE / 'native' / name, src / 'App/Capabilities/PluginPages' / name)
         run('git', 'apply', '--directory=' + str(src.relative_to(BASE)), BASE / 'native/phone-page-actions.patch', cwd=BASE)
         shutil.copy2(BASE / 'src/shared/composioDirectory.json', src / 'App/Resources/composioDirectory.json')
+        for name in ('connectorDirectory.json.gz', 'pickedConnectors.json', 'blockedConnectors.json'):
+            shutil.copy2(BASE / 'src/shared' / name, src / 'App/Resources' / name)
         run('git', 'apply', '--directory=' + str(src.relative_to(BASE)), BASE / 'native/phone-openclaw.patch', cwd=BASE)
         shutil.copy2(BASE / 'native/PageQuickAction.swift', src / 'App/Kit/PageQuickAction.swift')
         shutil.copy2(BASE / 'native/PageActionSettings.swift', src / 'App/Settings/Appearance/PageActionSettings.swift')

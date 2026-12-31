@@ -53,6 +53,7 @@ await build({
 })
 await copyFile('assets/desktop-theme/hermes-hq-theme.js', 'dist/electron/hermes-hq-theme.js')
 await copyFile('src/tokens.css', 'dist/electron/dashboard-tokens.css')
+await copyFile('src/shared/connectorDirectory.json.gz', 'dist/electron/connectorDirectory.json.gz')
 await copyFile('scripts/plugin-host/host.css', 'dist/electron/dashboard.css')
 await copyFile('node_modules/@tailwindcss/browser/dist/index.global.js','dist/electron/dashboard-styles.js')
 

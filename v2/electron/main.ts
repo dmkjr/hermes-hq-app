@@ -163,6 +163,8 @@ import {ComposioGateway} from './composioGateway'
 import {connectorSignIn} from './connectorSignIn'
 import {NousAccounts} from './nousAccounts'
 import {McpAccounts} from './mcpAccounts'
+import {ConnectorDirectory} from './connectorDirectory'
+import {AppLogos} from './appLogos'
 import {LinkWallet} from './linkWallet'
 import {OnePasswordManager} from './onePassword'
 import {vaultManager} from './vault'
@@ -1645,6 +1647,7 @@ function desktop(id: string) {
     projectFile(dataRoot,safeStorage),()=>approveDevice('reveal'),url=>shell.openExternal(url),()=>!claw&&!readOnly&&!deviceReadOnly)
   const nous=new NousAccounts(serviceRpc,profile=>endpointOwner(profile),()=>[...hermes.profiles.rows.keys()],url=>shell.openExternal(url),url=>connectorSignIn(win??undefined,url))
   const mcpAccounts=new McpAccounts(serviceRpc,service,profile=>endpointOwner(profile),url=>shell.openExternal(url))
+  const connectors=new ConnectorDirectory(serviceRpc,undefined,testing&&!process.env.HQ_BOT_TEST_LOGOS?new AppLogos(async()=>undefined):undefined)
   const wallet=new LinkWallet(service,localOwnerRoot,url=>shell.openExternal(url))
   const passwords=new OnePasswordManager(service,localOwnerRoot,()=>approveDevice('vault'),vaultChanged)
   const providerAuth=new ProviderSignIns(service,localOwnerRoot,url=>shell.openExternal(url))
@@ -3590,6 +3593,7 @@ function desktop(id: string) {
     composio:q=>composio.run(q),
     nous:q=>nous.run(q),
     mcpAccounts:q=>mcpAccounts.run(q),
+    connectorDirectory:q=>connectors.run(q),
     linkWallet:q=>{
       if(!paymentsAvailable())throw Error(noPayments)
       return wallet.run(q)
