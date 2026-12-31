@@ -49,7 +49,7 @@ nonisolated final class TalkingMac: @unchecked Sendable {
         let ws = NWProtocolWebSocket.Options()
         ws.autoReplyPing = true
         parameters.defaultProtocolStack.applicationProtocols.insert(ws, at: 0)
-        listener = try NWListener(using: parameters, on: .any)
+        listener = try NWListener(using: parameters, on: FakeMac.freePort())
         listener.newConnectionHandler = { [weak self] in self?.accept($0) }
         port = try await withCheckedThrowingContinuation { continuation in
             let waiting = Locked<CheckedContinuation<UInt16, Error>?>(continuation)

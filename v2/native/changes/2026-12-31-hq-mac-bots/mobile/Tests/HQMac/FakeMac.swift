@@ -43,7 +43,7 @@ nonisolated final class FakeMac: @unchecked Sendable {
         let ws = NWProtocolWebSocket.Options()
         ws.autoReplyPing = answersPings
         parameters.defaultProtocolStack.applicationProtocols.insert(ws, at: 0)
-        listener = try NWListener(using: parameters, on: .any)
+        listener = try NWListener(using: parameters, on: Self.freePort())
         listener.newConnectionHandler = { [weak self] in self?.accept($0) }
         port = try await withCheckedThrowingContinuation { continuation in
             nonisolated(unsafe) var waiting: CheckedContinuation<UInt16, Error>? = continuation
@@ -59,6 +59,22 @@ nonisolated final class FakeMac: @unchecked Sendable {
     }
 
     deinit { listener?.cancel() }
+
+    /// A port nobody has on 127.0.0.1 either. `.any` may pick one that another app on this Mac holds there, and that
+    /// app then answers instead.
+    static func freePort() -> NWEndpoint.Port {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        defer { close(fd) }
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        var size = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let found = withUnsafeMutablePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, size) == 0 && getsockname(fd, $0, &size) == 0 }
+        }
+        return found ? NWEndpoint.Port(rawValue: UInt16(bigEndian: address.sin_port)) ?? .any : .any
+    }
 
     func stop() { queue.sync { listener.cancel(); sockets.values.forEach { $0.cancel() }; sockets = [:] } }
     var seen: [JSONValue] { queue.sync { connects } }
