@@ -704,6 +704,13 @@ export class HostStore {
     this.do('INSERT OR REPLACE INTO resumes(sid,provider,model,token,upto) VALUES(?,?,?,?,?)',
       sid, provider, model, token, upto)
   }
+  /** Every session an app holds for HQ. */
+  resumeTokens(provider: string) {
+    return this.all('SELECT DISTINCT token FROM resumes WHERE provider=?', provider).map((row) => text(row.token))
+  }
+  dropResumeToken(provider: string, token: string) {
+    this.do('DELETE FROM resumes WHERE provider=? AND token=?', provider, token)
+  }
   /** The apps start afresh from HQ's own rows. */
   dropResumes(sid: string) {
     this.do('DELETE FROM resumes WHERE sid=?', sid)

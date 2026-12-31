@@ -433,6 +433,16 @@ export class HQHost {
     this.recover()
     this.started = true
     this.pump()
+    void this.tidy()
+  }
+  /** Earlier versions let Codex save its copy of a chat, and the ChatGPT app listed it. HQ has the chat, so that copy goes. */
+  private async tidy() {
+    try {
+      const done = await this.deps.drivers.get('codex')?.tidy?.(this.store.resumeTokens('codex'))
+      if (!this.closing) for (const token of done ?? []) this.store.dropResumeToken('codex', token)
+    } catch {
+      // The next start tries again.
+    }
   }
   busy() {
     return this.active.size
@@ -2161,7 +2171,8 @@ export class HQHost {
         get history() {
           return (rows ??= history())
         },
-        message: { text: [missed, text].filter(Boolean).join('\n\n'), files },
+        message: { text, files },
+        missed: missed || undefined,
         folder: bot.folder,
         skills: skills?.places,
         tools,

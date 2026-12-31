@@ -32,8 +32,8 @@ export type CodexDeps = {
 
 const minute = 60_000
 const defaults = {
-  /** Codex uses memory while it waits, so it goes after this long without work. */
-  idleMs: 15 * minute,
+  /** Codex uses memory while it waits, so it goes after this long without work. Its chats go with it, so not too soon. */
+  idleMs: 60 * minute,
   /** No event at all for this long, with nothing running and nothing asked, means the reply is lost. */
   silentMs: 15 * minute,
   requestMs: minute,
@@ -56,6 +56,18 @@ const words = {
   start: 'Codex could not start. Open Terminal and run “codex” to see why.',
 }
 const plain = (text: string) => onThisComputer(text, process.platform)
+
+/** A thread ends with its process, so a new one often gets a copy. This much is still a small part of what a model holds. */
+const handoffLimit = 120_000
+
+/** `<thread>:<instructions>:<tools>:<marks>`. `h`: Codex never saved this thread. `1`: it was told of new instructions. */
+const tokenText = (thread: string, instructions: string, tools: string, updated: boolean) =>
+  [thread, instructions, tools, updated ? 'h1' : 'h'].join(':')
+function readToken(token = '') {
+  const [id, instructionsKey, tools, marks = ''] = token.split(':')
+  // HQ once let Codex save its threads, and those showed up in the ChatGPT app.
+  return { id, instructionsKey, tools, updated: marks.endsWith('1'), kept: !!id && !marks.startsWith('h') }
+}
 
 /** An answer from Codex that says no. */
 class CodexError extends Error {
@@ -449,14 +461,15 @@ class Run implements DriverRun {
       server.loaded.delete(this.thread)
       throw new CodexError(0, 'unknown field permissions')
     }
-    const [id, instructionsKey, oldTools, updated] = (input.resume ?? '').split(':')
-    // A thread keeps the tools it was made with. Others need a new one.
-    if (id && oldTools === toolsKey) {
+    const { id, instructionsKey, tools: oldTools, updated, kept } = readToken(input.resume)
+    // A thread keeps the tools it was made with. Others need a new one. A thread that is no longer open is gone, since
+    // Codex never saved it. HQ still has the chat, so a new one gets a copy.
+    if (id && oldTools === toolsKey && server.loaded.has(id)) {
       const attach = () => {
         this.thread = id
         // Once a change was sent, going back to the first text is a change too.
-        this.newInstructions = instructionsKey !== told || updated === '1'
-        this.token = [id, instructionsKey, toolsKey, ...(this.newInstructions ? ['1'] : [])].join(':')
+        this.newInstructions = instructionsKey !== told || updated
+        this.token = tokenText(id, instructionsKey, toolsKey, this.newInstructions)
         server.runs.set(id, this)
       }
       if (server.loaded.get(id) === key) {
@@ -470,24 +483,26 @@ class Run implements DriverRun {
         }))
         return false
       } catch (error) {
-        // Deleted, archived, or made with another provider. HQ still has the chat, so a new thread gets a copy.
         if (!(error instanceof CodexError)) throw error
       }
       if (input.signal.aborted) return true
     }
     held(await server.request('thread/start', {
       ...common,
+      // Codex shares its saved chats with the ChatGPT app and its own window. A Bot's chat belongs in HQ only.
+      ephemeral: true,
       developerInstructions: input.instructions,
       dynamicTools: tools.map((tool) => ({
         type: 'function', name: tool.name, description: tool.description, inputSchema: tool.inputSchema,
       })),
     }, undefined, (result) => {
       this.thread = string(fields(result.thread).id)
-      this.token = [this.thread, told, toolsKey].join(':')
+      this.token = tokenText(this.thread, told, toolsKey, false)
       server.loaded.set(this.thread, key)
       server.runs.set(this.thread, this)
     }))
     if (!this.thread) throw new CodexError(0, 'missing field thread')
+    if (id && kept) void server.request('thread/archive', { threadId: id }).catch(() => undefined)
     return true
   }
   private newInstructions = false
@@ -495,7 +510,7 @@ class Run implements DriverRun {
   private async startTurn(server: Server, fresh: boolean) {
     const { input } = this
     const access = accessFor(input, server.platform)
-    const before = fresh ? handoffText(input.history, 32_000) : ''
+    const before = fresh ? handoffText(input.history, handoffLimit) : (input.missed ?? '')
     this.lastEvent = this.now()
     await server.request('turn/start', {
       threadId: this.thread,
@@ -531,7 +546,7 @@ class Run implements DriverRun {
     // Codex can put a turn of its own in place of the one HQ asked for. The newest is the one that ends the reply.
     if (turn && !this.result) this.turn = turn
     if (!this.token) return
-    // Codex saves a thread with its first turn. Before that a token would lead nowhere.
+    // Codex holds nothing worth coming back to before the first turn.
     this.input.emit({ type: 'resume', token: this.token })
     this.token = ''
     this.setStarted(true)
@@ -1201,7 +1216,6 @@ export function createCodexDriver(deps: CodexDeps): Driver {
     if (closed) throw new Gone()
     if (server && !server.gone) return server
     return (opening ??= (async () => {
-      // Two of them would write to the same thread files.
       await closing
       const found = await deps.find(again)
       again = false
@@ -1407,6 +1421,24 @@ export function createCodexDriver(deps: CodexDeps): Driver {
       })
       void run.start(prepare)
       return run
+    },
+
+    async tidy(tokens) {
+      const kept = tokens.filter((token) => readToken(token).kept)
+      if (!kept.length) return []
+      return use(async (current) => {
+        const done: string[] = []
+        for (const token of kept) {
+          try {
+            await current.request('thread/archive', { threadId: readToken(token).id })
+          } catch (error) {
+            // Deleted or archived already. Anything else is tried again next time.
+            if (!(error instanceof CodexError)) return done
+          }
+          done.push(token)
+        }
+        return done
+      }).catch(() => [])
     },
 
     release(sid) {

@@ -638,7 +638,8 @@ test('an app’s session is resumed per model, hears what it missed and is dropp
   await send('Four')
   const back = appInputs.at(-1)!
   assert.equal(back.resume, 'thread-1')
-  assert.ok(back.message.text.includes('Three') && !back.message.text.includes('Two') && back.message.text.endsWith('Four'))
+  assert.ok(back.missed!.includes('Three') && !back.missed!.includes('Two'))
+  assert.equal(back.message.text, 'Four')
   assert.equal(back.history.length, 6)
   const before = host.store.getChat(main)!.sessionId
   await ask('sessions.reset', { key: main, agentId: 'otto', expectedSessionId: before })
@@ -879,13 +880,15 @@ test('a message the app never got is told to it next time', async (t) => {
     await until(() => appInputs.length > count)
     if (stop) await ask('chat.abort', { sessionKey: main })
     await until(() => !host.busy())
-    return appInputs.at(-1)!.message.text
+    return [appInputs.at(-1)!.missed ?? '', appInputs.at(-1)!.message.text]
   }
   await send('Hi')
   await send('My project is Juniper', true)
-  assert.match(await send('What is it called?'), /Juniper[\s\S]*What is it called\?$/)
+  const [missed, text] = await send('What is it called?')
+  assert.match(missed, /Juniper/)
+  assert.equal(text, 'What is it called?')
   await send('Stop midway', true)
-  assert.equal(await send('Go on'), 'Go on')
+  assert.deepEqual(await send('Go on'), ['', 'Go on'])
 })
 
 test('a message added to a try that had no room goes into the second one', async (t) => {

@@ -150,6 +150,8 @@ export type RunInput = {
   tools: HostTool[]
   guard: RunGuard
   resume?: string
+  /** What others wrote since that session last answered, as text. A new session gets `history` instead. */
+  missed?: string
   signal: AbortSignal
   emit(event: DriverEvent): void
 }
@@ -176,6 +178,8 @@ export interface Driver {
   prepare?(model: string, signal: AbortSignal): Promise<HQModel | undefined>
   /** Aborting `input.signal` stops it. `done` settles once its processes are gone. */
   run(input: RunInput): DriverRun
+  /** Puts away what earlier versions of HQ left in the app's own list of chats. Answers with the tokens it is done with. */
+  tidy?(tokens: string[]): Promise<string[]>
   /** Lets go of an app session that a chat no longer needs. */
   release?(sid: string): void
   close(): Promise<void>

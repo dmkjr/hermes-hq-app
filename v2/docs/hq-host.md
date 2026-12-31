@@ -163,6 +163,7 @@ What differs with Codex:
 - With Full access Codex asks nothing and HQ checks nothing, so HQ's own data is not refused either.
 - The folder is always marked untrusted in HQ's requests. Otherwise a `.codex` folder in a project starts programs outside the sandbox, and Codex saves the trust in the person's own settings.
 - A Codex that does not confirm the profile is too old and gets no message.
+- Codex shares its saved chats with the ChatGPT app, so HQ asks it to save none (`ephemeral`). A chat lives as long as the Codex process, an hour after the last reply. Then a new one gets a copy of HQ's rows (`handoffText`). Chats that earlier versions left in that list are archived once, at the next start (`tidy`).
 - Codex has no one switch for its own skills. HQ asks it for their names (`skills/list`) before each message and turns each one off for that thread, next to the list and the built-in ones. Without its name there, a skill still loads when a message says `$name`. Checked with 0.180 against a stand-in service (`HQ_REAL_CODEX=<path> npx tsx --test tests/hq-host-codex.test.ts`).
 - A person's own `AGENTS.md` in their Codex folder still reaches the Bot. Codex 0.180 has no setting for one process that leaves it out, and HQ does not change the person's files. Bots in Codex and Claude Code are told that such text is about other work (`prompt.ts`).
 

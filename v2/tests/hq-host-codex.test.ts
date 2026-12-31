@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
+import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
@@ -255,11 +256,15 @@ test('a folder’s own Codex settings are never trusted, and reading is held to 
   assert.equal(files[mac.home], undefined)
   assert.equal((files[':workspace_roots'] as Fields)['.'], 'write')
   assert.equal((files[':workspace_roots'] as Fields)['.codex'], 'read')
-  // Going back from Full access opens the thread again, so the limits are seen to hold.
+  // Going back from Full access starts a new thread in a new process, so the limits are seen to hold.
   const full = mac.go('hello', { access: 'full', sid: 'chat-2' })
   await full.run.done
-  await mac.go('hello', { access: 'folder', sid: 'chat-2', resume: full.token() }).run.done
-  assert.equal(mac.sent('thread/resume').at(-1)?.permissions, 'hq-bot')
+  const starts = mac.lines().filter((line) => line.start).length
+  await mac.go('hello', { access: 'folder', sid: 'chat-2', resume: full.token(), history: [row('Buy a blue lamp')] }).run.done
+  assert.equal(mac.lines().filter((line) => line.start).length, starts + 1)
+  assert.equal(mac.sent('thread/start').length, 3)
+  assert.equal(mac.sent('thread/start').at(-1)?.permissions, 'hq-bot')
+  assert.match(JSON.stringify(mac.sent('turn/start').at(-1)?.input), /Buy a blue lamp/)
   await mac.driver.close()
 
   const old = setup('unheld')
@@ -354,49 +359,65 @@ test('the final text wins over its pieces, and an answer that comes only at the 
   await driver.close()
 })
 
-test('a thread comes back after a restart, hears new instructions, and is replaced when lost', async () => {
-  const { driver, go, sent, home, folder } = setup()
+test('a chat is never saved in Codex, hears new instructions, and gets a copy after a restart', async () => {
+  const { driver, go, sent, home } = setup()
   const first = go('hello')
   await first.run.done
   const token = first.token()!
-  // A new process, as after HQ was closed.
-  await driver.close()
-  const next = createCodexDriver({
-    version: '1',
-    find: async () => ({ file: process.execPath, args: [fake], env: { HOME: home, FAKE_CODEX_LOG: join(home, 'log'), FAKE_CODEX_HOME: home } }),
-  })
-  const events: DriverEvent[] = []
-  const again = (resume: string | undefined, instructions: string, tools: RunInput['tools'] = [
-    { name: 'remember', description: 'Save a note', group: 'hq', inputSchema: { type: 'object' }, run: async () => ({ text: '' }) },
-  ]) => next.run({
-    run: 'r', bot: 'otto', sid: 'chat-1', model: 'lamp', instructions, history: [row('Buy a blue lamp')], message: { text: 'hello', files: [] }, folder,
-    tools, resume, signal: new AbortController().signal, emit: (event) => events.push(event),
-    guard: { access: 'ask', approve: async () => 'deny', question: async () => undefined },
-  }).done
-  const last = () => sent('turn/start').at(-1)!
-  const newest = () => events.flatMap((event) => (event.type === 'resume' ? [event.token] : [])).at(-1)
-  await again(token, 'You are Otto, and brief.')
-  assert.equal(sent('thread/resume').length, 1)
-  assert.match(JSON.stringify(last().additionalContext), /replace every earlier version.*and brief/)
-  assert.equal((last().input as unknown[]).length, 1)
-  // The usage of the turn before is not counted again.
-  assert.deepEqual(events.filter((event) => event.type === 'usage'), [{ type: 'usage', usage: { input: 100, output: 10, context: 110 } }])
-  // Back to the first text: Codex must hear that too.
-  await again(newest(), 'You are Otto.')
-  assert.match(JSON.stringify(last().additionalContext), /You are Otto\./)
+  const [thread] = token.split(':')
+  // The ChatGPT app lists what Codex saves.
+  assert.equal(sent('thread/start')[0].ephemeral, true)
+  assert.equal(existsSync(join(home, thread)), false)
 
-  rmSync(join(home, token.split(':')[0]))
-  await next.close()
-  const third = setup()
-  const lost = third.go('hello', { resume: token, history: [row('Buy a blue lamp')] })
-  assert.equal((await lost.run.done).reason, 'done')
-  assert.match(JSON.stringify(third.sent('turn/start')[0].input), /Buy a blue lamp/)
-  assert.notEqual(lost.token()!.split(':')[0], token.split(':')[0])
+  const last = () => sent('turn/start').at(-1)!
+  const history = [row('Buy a blue lamp')]
+  const next = go('hello', { resume: token, instructions: 'You are Otto, and brief.', history, missed: 'Someone else said hi' })
+  await next.run.done
+  assert.match(JSON.stringify(last().additionalContext), /replace every earlier version.*and brief/)
+  // The open thread knows the chat, except for what it missed.
+  assert.deepEqual((last().input as { text: string }[]).map((part) => part.text), ['Someone else said hi', 'hello'])
+  // Back to the first text: Codex must hear that too.
+  const back = go('hello', { resume: next.token(), history })
+  await back.run.done
+  assert.match(JSON.stringify(last().additionalContext), /You are Otto\./)
+  assert.equal((last().input as unknown[]).length, 1)
+  assert.equal(sent('thread/start').length, 1)
   // Other tools need a thread of their own.
-  const changed = third.go('hello', { resume: lost.token(), tools: [] })
+  const changed = go('hello', { resume: back.token(), tools: [], history })
   await changed.run.done
-  assert.equal(third.sent('thread/start').length, 2)
-  await third.driver.close()
+  assert.equal(sent('thread/start').length, 2)
+  assert.match(JSON.stringify(last().input), /Buy a blue lamp/)
+  await driver.close()
+
+  // A new process, as after HQ was closed.
+  const later = setup()
+  const again = later.go('hello', { resume: token, history, missed: 'Someone else said hi' })
+  assert.equal((await again.run.done).reason, 'done')
+  assert.equal(later.sent('thread/resume').length, 0)
+  assert.equal(later.sent('thread/archive').length, 0)
+  const heard = JSON.stringify(later.sent('turn/start')[0].input)
+  assert.match(heard, /Buy a blue lamp/)
+  // The copy has it already.
+  assert.doesNotMatch(heard, /Someone else/)
+  assert.notEqual(again.token()!.split(':')[0], thread)
+  await later.driver.close()
+})
+test('chats that an earlier HQ let Codex save are put away, and go on in HQ', async () => {
+  const { driver, go, sent, home } = setup()
+  writeFileSync(join(home, 'thread-old'), '')
+  const old = go('hello', { resume: 'thread-old:a:b', history: [row('Buy a blue lamp')] })
+  await old.run.done
+  assert.deepEqual(sent('thread/archive'), [{ threadId: 'thread-old' }])
+  assert.match(JSON.stringify(sent('turn/start')[0].input), /Buy a blue lamp/)
+  // One that is gone already counts as done. Threads that were never saved are left alone.
+  assert.deepEqual(await driver.tidy!(['thread-old:a:b:1', 'thread-lost:a:b', old.token()!]), ['thread-old:a:b:1', 'thread-lost:a:b'])
+  assert.equal(sent('thread/archive').length, 3)
+  await driver.close()
+  // Nothing to put away starts nothing.
+  const idle = setup()
+  assert.deepEqual(await idle.driver.tidy!([old.token()!]), [])
+  assert.deepEqual(idle.lines(), [])
+  await idle.driver.close()
 })
 
 test('a command shows exactly what will run, and a no is heard', async () => {
@@ -568,9 +589,10 @@ test('a crash settles every chat, and the next message starts again', async () =
   const [a, b] = await Promise.all([crash.run.done, other.run.done])
   assert.ok(a.reason === 'failed' && a.error.clean === false)
   assert.ok(b.reason === 'failed')
-  const after = go('hello', { resume: crash.token() })
+  const after = go('hello', { resume: crash.token(), history: [row('Buy a blue lamp')] })
   assert.equal((await after.run.done).reason, 'done')
-  assert.equal(sent('thread/resume').length, 1)
+  assert.equal(sent('thread/start').length, 3)
+  assert.match(JSON.stringify(sent('turn/start').at(-1)?.input), /Buy a blue lamp/)
   await driver.close()
 })
 test('silence ends a reply, but not while a command runs', async () => {
@@ -649,6 +671,7 @@ test('the real Codex tells its model about none of its own skills', { skip: !rea
     writeFileSync(join(dir, name, 'SKILL.md'), `---\nname: ${name}\ndescription: LISTED-${name}\n---\nLOADED-${name}\n`)
   }
   const seen: string[] = []
+  let states = 0
   const service = createServer((request, reply) => {
     let body = ''
     request.on('data', (part) => (body += part))
@@ -678,6 +701,17 @@ test('the real Codex tells its model about none of its own skills', { skip: !rea
     assert.ok(seen.length && seen.join().includes('Plans meals.'))
     assert.deepEqual(seen.join().match(/(?:LISTED|LOADED)-\w+|skills_instructions/g), null)
     assert.equal(readFileSync(join(own, 'config.toml'), 'utf8'), settings)
+    // Nothing is left for the ChatGPT app to list, which reads the same folder.
+    await driver.close()
+    const left = readdirSync(own, { recursive: true, withFileTypes: true }).filter((one) => one.isFile())
+    assert.deepEqual(left.filter((one) => /rollout|session_index|history/.test(one.name)).map((one) => one.name), [])
+    for (const one of left.filter((file) => /^state.*\.sqlite$/.test(file.name))) {
+      const db = new DatabaseSync(join(one.parentPath, one.name), { readOnly: true })
+      assert.equal(db.prepare('SELECT count(*) AS n FROM threads').get()!.n, 0)
+      db.close()
+    }
+    states = left.filter((file) => /^state.*\.sqlite$/.test(file.name)).length
+    assert.ok(states)
   } finally {
     await driver.close()
     service.closeAllConnections()
@@ -698,6 +732,8 @@ test('the real Codex takes messages, files and a no in the middle of a reply', {
     request.on('data', (part) => (body += part))
     request.on('end', async () => {
       if (!request.url!.includes('/responses')) return void reply.writeHead(404).end('{}')
+      // Codex may ask between the two messages below, and drops that request for a new one when the second arrives.
+      if (body.includes('Also the beans') && !body.includes('Look at these')) return void reply.writeHead(200, { 'content-type': 'text/event-stream' }).flushHeaders()
       seen.push(JSON.parse(body))
       reply.writeHead(200, { 'content-type': 'text/event-stream' })
       const send = (event: Item) => reply.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`)

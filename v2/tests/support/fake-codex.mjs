@@ -159,15 +159,19 @@ const methods = {
     if (mode === 'noskills') throw Error('Method not found')
     return { data: [{ cwd: cwds[0], skills: [{ name: 'their-own', path: '/x/SKILL.md', scope: 'user', enabled: true }, { name: 'builtin', scope: 'system', enabled: true }, { name: 'their-own', scope: 'repo' }], errors: [] }] }
   },
-  'thread/start': ({ cwd, permissions }) => {
+  'thread/archive': ({ threadId }) => {
+    if (!existsSync(file(threadId))) throw Error('no rollout found for thread id ' + threadId)
+    return {}
+  },
+  'thread/start': ({ cwd, permissions, ephemeral }) => {
     const id = 'thread-' + process.pid + '-' + (loaded.size + 1)
-    loaded.set(id, { cwd, totals: { input: 0, output: 0 } })
+    loaded.set(id, { cwd, ephemeral, totals: { input: 0, output: 0 } })
     setTimeout(() => tell('thread/started', { thread: { id } }))
     // An older version ignores a setting it does not know.
     return { thread: { id }, model: 'lamp', ...(permissions && mode !== 'unheld' ? { activePermissionProfile: { id: permissions, extends: null } } : {}) }
   },
   'thread/resume': ({ threadId, cwd, permissions }) => {
-    if (!existsSync(file(threadId))) throw Error('no rollout found for thread id ' + threadId)
+    if (!existsSync(file(threadId)) && !loaded.has(threadId)) throw Error('no rollout found for thread id ' + threadId)
     loaded.set(threadId, { cwd, totals: { input: 500, output: 50 } })
     // What the last turn used, said again.
     tell('thread/tokenUsage/updated', { threadId, turnId: 'before', tokenUsage: { total: { inputTokens: 500, outputTokens: 50 }, last: { inputTokens: 500, outputTokens: 50, totalTokens: 550 } } })
@@ -176,7 +180,8 @@ const methods = {
   'turn/start': ({ threadId, input }) => {
     const state = loaded.get(threadId)
     if (!state) throw Error('thread not found: ' + threadId)
-    writeFileSync(file(threadId), '')
+    // The ChatGPT app lists every thread that is saved.
+    if (!state.ephemeral) writeFileSync(file(threadId), '')
     const turn = (state.turn = 'turn-' + ++turns)
     const text = input.at(-1).text ?? ''
     // The start is told before the request is answered.
