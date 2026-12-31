@@ -302,4 +302,5 @@ export const openClawOperations = new Set<keyof Ops>([
 const openClawOnly: (keyof Ops)[] = [
   'clawUpdates', 'clawTheme', 'clawSide', 'clawAsk', 'clawFrame', 'clawLive',
 ]
-export const hqOperations = new Set<keyof Ops>([...[...openClawOperations].filter((key) => !openClawOnly.includes(key)), 'hqFile', 'waitingChats'])
+export const hqOperations = new Set<keyof Ops>([...[...openClawOperations].filter((key) => !openClawOnly.includes(key)), 'hqFile', 'hqFiles', 'waitingChats',
+  'branch', 'createProject', 'moveProjectChat'])

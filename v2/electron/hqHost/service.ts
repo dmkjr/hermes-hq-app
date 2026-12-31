@@ -9,6 +9,7 @@ import type { GatewayAccounts } from '../accounts'
 import type { Files } from '../files'
 import type { SecureCipher } from '../privateRecord'
 import { MacCertificate, pinOf, type MacIdentity } from './certificate'
+import { BotFiles } from './botFiles'
 import { HQChat } from './chat'
 import { findApp, type AppName } from './cli'
 import { createClaudeDriver } from './drivers/claude'
@@ -17,6 +18,7 @@ import { patientFetch } from './drivers/patient'
 import { HQHost } from './host'
 import { HostJobs } from './jobs'
 import { PhoneDoor, phonePort, type DoorDeps } from './listener'
+import { fullMethod, skillMethods } from './phoneBots'
 import { addressesOf, Phones, type ConfirmPhone, type Interfaces } from './phones'
 import { isPrivate, locate, nearSkills, realPlace, realRules, Refusal, visible, within, type Place, type Rules } from './policy'
 import { HostProviders } from './providers'
@@ -79,7 +81,7 @@ export type PhoneOptions = {
   linger?: number
 }
 type Confirm = (name: string) => Promise<boolean>
-type Core = { host: HQHost; jobs: HostJobs; skills: HostSkills }
+type Core = { host: HQHost; jobs: HostJobs; skills: HostSkills; files: BotFiles }
 
 const lingerMs = 20_000
 const failed = 'HQ couldn’t do that. Try again.'
@@ -207,6 +209,13 @@ export class HQHostService {
       throw invalid('HQ only opens files in this Bot’s own folder. Ask the Bot to put a copy there.')
     return { folder, path: found.path }
   }
+  /** The place of a file that this Bot's chat has, by the id in its list of files. */
+  chatFile(profile: string, sid: string, id: string) {
+    const { files } = this.on(false)
+    const found = files.find(sid, id)
+    if (found.agentId !== botID(profile)) throw new HostError('NOT_FOUND', 'This file is no longer in this chat.')
+    return { folder: found.folder, path: found.path }
+  }
   /** Where this Bot works, for reading the paths in its chats. */
   botFolder(profile: string) {
     return this.core?.host.bots.get(botID(profile))?.folder ?? ''
@@ -281,8 +290,10 @@ export class HQHostService {
       phone: (id) => (this.phones?.has(id) ? this.phones.asHost(id) : undefined),
       tools: (context) => [...work(context), ...recallTools(context), ...skills.tools(context), ...jobs.tools(context)],
       skills: (bot) => skills.forBot(bot),
+      copied: (from, to) => skills.copyBot(from, to),
     })
     let jobs: HostJobs, skills: HostSkills
+    const files = new BotFiles({ store: host.store, home: deps.home, dataDir: this.dir, platform: this.platform, shrink: deps.shrink })
     try {
       jobs = new HostJobs({ db: host.store.db, runner: host.runner, readOnly: deps.readOnly })
       skills = new HostSkills({
@@ -290,6 +301,12 @@ export class HQHostService {
         bots: () => host.bots.list(), trash: deps.trash, reveal: deps.showItemInFolder, env: deps.skillEnvironment ?? deps.environment,
       })
       host.addMethods(jobs.methods)
+      host.addMethods(skillMethods(host, skills))
+      host.addMethods(files.methods)
+      host.addMethods(fullMethod({
+        is: (phone) => this.supported().asHost(phone).full, set: (phone, full) => this.setFull(phone, full),
+        checkWritable: () => this.checkWritable(), emit: host.runner.emit, now: deps.phones?.now ?? Date.now,
+      }))
       host.listen((event, payload) => {
         if (event !== 'agents.changed' || payload.action !== 'deleted') return
         jobs.removeBot(string(payload.agentId))
@@ -301,7 +318,7 @@ export class HQHostService {
       void host.close()
       throw error
     }
-    return (this.core = { host, jobs, skills })
+    return (this.core = { host, jobs, skills, files })
   }
   /** Lets replies and schedules run. */
   private begin() {
@@ -421,6 +438,15 @@ export class HQHostService {
     if (!this.phones) throw invalid('Phones aren’t supported on this computer yet.')
     return this.phones
   }
+  /** Taking it away counts even when it can't be saved, so everyone hears of it either way. */
+  private setFull(id: string, full: boolean) {
+    try {
+      this.supported().setFull(id, full)
+    } finally {
+      this.core?.host.phoneChanged()
+      this.door?.tell(id)
+    }
+  }
   private async phoneList(): Promise<HQPhones> {
     const { phones, door } = this
     if (!phones) return { supported: false, on: false, mac: '', addresses: [], phones: [] }
@@ -526,11 +552,7 @@ export class HQHostService {
           if (!(await this.deps.phones!.confirmFull(name))) throw new HostError('CANCELLED', 'Nothing changed for this phone.')
           this.on()
         }
-        try {
-          phones.setFull(id, q.full === true)
-        } finally {
-          this.core?.host.phoneChanged()
-        }
+        this.setFull(id, q.full === true)
         return { phones: await this.phoneList() }
       }
       case 'removePhone':

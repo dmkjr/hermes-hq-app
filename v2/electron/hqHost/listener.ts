@@ -90,6 +90,9 @@ class Recent {
  * The door for phones. It is a second way to the same host as the windows: it says who is calling and keeps limits, and
  * the host decides what a phone may do.
  */
+/** What makes a Bot answer or fills the disk. A copy of a chat has a copy of each of its files. */
+const sends = ['chat.send', 'chat.rewind', 'sessions.branch']
+
 export class PhoneDoor {
   private readonly limits: typeof doorLimits
   private readonly http: HTTPServer
@@ -160,7 +163,15 @@ export class PhoneDoor {
     const now = JSON.stringify(info)
     if (now === this.told) return
     this.told = now
-    for (const caller of [...this.callers]) if (caller.phone) this.event(caller, 'hq.phone.info', info)
+    for (const caller of [...this.callers]) if (caller.phone) this.event(caller, 'hq.phone.info', this.info(caller, info))
+  }
+  /** Tells one phone, whose own rights changed. */
+  tell(phone: string) {
+    for (const caller of [...this.callers]) if (caller.phone === phone) this.event(caller, 'hq.phone.info', this.info(caller))
+  }
+  /** What a phone hears about this Mac, and whether it may use Bots with Full access. */
+  private info(caller: Caller, info = this.deps.info()): Fields {
+    return { ...info, full: caller.principal?.phone?.full === true }
   }
   private tick() {
     const now = this.deps.now()
@@ -250,11 +261,11 @@ export class PhoneDoor {
       return this.connect(caller, id, row(frame.params))
     }
     const { phone, principal } = caller
-    const slow = this.tooFast(phone, method === 'chat.send')
+    const slow = this.tooFast(phone, sends.includes(method))
     if (slow)
       return this.fail(caller, id, { code: 'RATE_LIMITED', message: 'Too many at once. Try again in a moment.', retryAfterMs: slow })
     try {
-      const reply = method === 'hq.phone.info' ? this.deps.info() : await this.deps.host.request(method, row(frame.params), principal!)
+      const reply = method === 'hq.phone.info' ? this.info(caller) : await this.deps.host.request(method, row(frame.params), principal!)
       this.write(caller, { type: 'res', id, ok: true, payload: reply ?? {} })
     } catch (error) {
       const known = error instanceof HostError
@@ -375,7 +386,7 @@ export class PhoneDoor {
     caller.timer = setInterval(() => this.ping(caller), this.limits.pingMs)
     caller.timer.unref()
     phones.sawNow(phone)
-    const info = this.deps.info()
+    const info = this.info(caller)
     this.write(caller, {
       type: 'res', id, ok: true,
       payload: { ...hello, auth: { ...row(hello.auth), ...(deviceToken ? { deviceToken } : {}) }, phone: info },

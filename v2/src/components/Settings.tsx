@@ -182,6 +182,8 @@ const launchOptions: [NonNullable<Preferences['launchPage']>, string][] = [
   ['jobs', 'Jobs'],
   ['last', 'Last page'],
 ]
+// HQ's own Bots have no bill of their own and no plugins.
+const gatewayAlerts = new Set<Category>(['billing', 'plugins'])
 const hermesOnlyAlerts = new Set<Category>(['groups', 'computer', 'tasks', 'inbox'])
 let cachedTimeZones: string[] | undefined
 function timeZones() {
@@ -1200,11 +1202,13 @@ function ChatBrowserTab() {
                 {uiText('Show Task Progress')}
               </Row>
             )}
-            <Switch
-              field="readableThoughts"
-              title={uiText('Show thinking summaries')}
-              detail={uiText('Show a separate disclosure for supported provider summaries.')}
-            />
+            {!hq && (
+              <Switch
+                field="readableThoughts"
+                title={uiText('Show thinking summaries')}
+                detail={uiText('Show a separate disclosure for supported provider summaries.')}
+              />
+            )}
           </Section>
           <Section title={uiText('Tool calls')}>
             <Switch title={uiText('Show tool steps')} field="showSteps" />
@@ -1502,7 +1506,7 @@ function NotificationsTab(props: PageProps) {
           </Section>
           <Section title={uiText('Notify me about')}>
             {(Object.keys(categories) as Category[])
-              .filter((key) => !claw || !hermesOnlyAlerts.has(key))
+              .filter((key) => (!claw || !hermesOnlyAlerts.has(key)) && (!hq || !gatewayAlerts.has(key)))
               .map((key) => (
                 <Row
                   key={key}

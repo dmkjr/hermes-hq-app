@@ -124,12 +124,12 @@ import { NotSent } from './NotSent'
 import { WithdrawSend } from './WithdrawSend'
 import { clawLook, isHQ } from '../shared/availability'
 import type { Attachment, Message } from '../shared/types'
-import { workSummary } from '../shared/chat-steps'
+import { onlyThought, workSummary } from '../shared/chat-steps'
 import { StepDisclosure, CopySteps } from './ToolOutput'
 import { attachmentOf, fileLinks, linkedPath, localLink } from '../shared/messages'
 import { isPicture } from '../shared/pictures'
 import { string } from '../shared/identity'
-import { newestReply, turnBoundary, type TurnAction } from '../shared/sessionTurns'
+import { newestReply, ownMessage, turnBoundary, type TurnAction } from '../shared/sessionTurns'
 import { turnTime } from '../shared/turnTime'
 import { turnSeconds } from '../turnMarks'
 import { ReviseTurn } from './ReviseTurn'
@@ -1199,7 +1199,7 @@ function StandaloneBubble(props: BubbleProps) {
           !s.host?.readOnly &&
           !thread.readonly &&
           !thread.archived &&
-          !!turnBoundary(thread, source.id, 'regenerate'),
+          !!turnBoundary(thread, source.id, 'regenerate', s.host?.hqCan?.rewind),
         canShare: s.host?.platform === 'darwin' || typeof navigator.share === 'function',
         showThought: s.prefs.readableThoughts,
         profile,
@@ -1271,6 +1271,7 @@ function BubbleView({
   bubbleState,
 }: Omit<BubbleProps, 'm'> & { source: Message; m: Message; bubbleState: ResolvedBubbleState }) {
   const ownHQ = useHQ((s) => isHQ(s.host))
+  const hqCan = useHQ((s) => s.host?.hqCan)
   const memoUpload = source.delivery && source.files?.find((file) => file.memo)?.upload
   const [at, menu] = useState<MenuPoint & { excerpt?: string; react?: boolean; link?: Action[] }>()
   const [reuse, confirmReuse] = useState<{ text: string; key: string; sid?: string }>()
@@ -1384,23 +1385,25 @@ function BubbleView({
   }
   const revisionActions: Action[] = []
   const reuseActions: Action[] = []
-  const thread = threadable && at && get().threads[key]
+  // HQ's own Bots know a message by another id, and have no reply threads.
+  const ownTurn = !chatKey && !child && !!sid && !!hqCan && (hqCan.rewind || hqCan.branch) && ownMessage(m)
+  const thread = (threadable || ownTurn) && at && get().threads[key]
   if (thread) {
-    if (!thread.readonly && !thread.archived && !m.protectedTurn)
+    if (!thread.readonly && !thread.archived && !m.protectedTurn && (!ownTurn || (hqCan?.branch && !thread.running)))
       reuseActions.push({
         label: uiText('Branch from here'),
         icon: GitBranch,
         action: () => void branchChat(key, m.id),
       })
-    if (turnBoundary(thread, m.id, 'edit'))
+    if (turnBoundary(thread, m.id, 'edit', hqCan?.rewind))
       revisionActions.push({ label: uiText('Edit and resend'), icon: Pencil, action: () => revise('edit') })
-    if (turnBoundary(thread, m.id, 'regenerate'))
+    if (turnBoundary(thread, m.id, 'regenerate', hqCan?.rewind))
       revisionActions.push({
         label: uiText('Regenerate reply'),
         icon: RotateCcw,
         action: () => revise('regenerate'),
       })
-    if (turnBoundary(thread, m.id, 'rewind'))
+    if (turnBoundary(thread, m.id, 'rewind', hqCan?.rewind))
       revisionActions.push({ label: uiText('Rewind to here'), icon: History, action: () => revise('rewind') })
   }
   if (at && !readOnly && !m.decision && !m.protectedTurn) {
@@ -1676,6 +1679,7 @@ function BubbleView({
     e.preventDefault()
     const link = linkMenu(e.target, key)
     if (link) return menu({ x: e.clientX, y: e.clientY, link })
+    if (onlyThought(m)) return
     showMenu({ x: e.clientX, y: e.clientY }, e.currentTarget)
   }
   if (m.update)
@@ -1796,7 +1800,7 @@ function BubbleView({
           title={m.time ? formatClock(m.time, language || '', tz || '', true) : ''}
           onContextMenu={context}
         >
-          {showThought && m.thought && (
+          {(showThought || ownHQ) && m.thought && (
             <details className="thought-detail" onToggle={(e) => setThoughtOpen(e.currentTarget.open)}>
               <summary>
                 {uiText('Thinking')}
@@ -1870,7 +1874,7 @@ function BubbleView({
             <TileDelivery threadKey={key} message={m} />
           ) : null}
         </div>
-        {!m.pending && (
+        {!m.pending && !onlyThought(m) && (
           <span className="message-actions">
             {allowReaction && (
               <Button
@@ -1909,7 +1913,7 @@ function BubbleView({
                 onClick={read}
               />
             )}
-            {canRegenerate && threadable && (
+            {canRegenerate && (threadable || ownTurn) && (
               <Button
                 plain
                 className="newest-only"

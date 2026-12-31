@@ -2,6 +2,7 @@ import { rememberFork } from './clawParents'
 import { forgetMetadata, cacheKey, sessionMarks, type Mark } from './sessionMetadata'
 export { sessionMarks, sessionListMarks } from './sessionMetadata'
 import { currentReadEpoch, gatewayScope, invalidateSessionCache, isCacheEpochValid } from './sessionReads'
+import { isHQ } from './shared/availability'
 import { uiText } from './shared/localization'
 import type {ClawSessionRequest} from './shared/clawSession'
 import {isTaskRow} from './shared/taskChatIndex'
@@ -12,6 +13,7 @@ import {threadLinks} from './shared/threads'
 import {allowedWhileWorking,reviewStamp} from './shared/sessionReview'
 import type { CanonicalSessionListRow } from '../vendor/hermes/gateway-contract.generated'
 import { keyFor, millis, storedId } from './shared/identity'
+import { ownAgain, ownMessage, ownTarget } from './shared/sessionTurns'
 import { emptyThread } from './shared/messages'
 import type { Thread } from './shared/types'
 import {
@@ -463,7 +465,8 @@ export async function branchChat(key: string, mid?: string, command?:{title:stri
     t.branch
   )
     return toast('Open a saved conversation and check access before branching.')
-  const { profile, sid, revision, generation } = t
+  const { profile, sid } = t
+  let { revision, generation } = t
   if (
     t.running ||
     t.submitting ||
@@ -474,11 +477,22 @@ export async function branchChat(key: string, mid?: string, command?:{title:stri
     lockedSession(profile, sid)
   )
     return toast('Wait for this chat to finish its current work.')
-  if (mid && (!row || !/^row:[1-9]\d*$/.test(mid) || row.pending || row.protectedTurn))
+  const own = state.host?.hqCan?.branch
+  if (mid && (own ? !row || !ownMessage(row) : !row || !/^row:[1-9]\d*$/.test(mid) || row.pending || row.protectedTurn))
     return toast('Choose a saved message to branch from.')
   const lock = keyFor(profile, sid)
   changes((s) => ({ busy: [...s.busy, lock] }))
   try {
+    let target = own && mid ? ownTarget(row) : undefined
+    if (own && mid && !target) {
+      // A message sent since the chat was opened gets its lasting id when the chat is read again.
+      await loadChat(key, true)
+      const fresh = get().threads[key]
+      target = fresh?.sid === sid ? ownTarget(ownAgain(t.rows, mid, fresh.rows)) : undefined
+      if (!target || fresh?.revision === undefined || fresh.running)
+        throw Error('This conversation changed. Open the chat again and choose the message.')
+      ;({ revision, generation } = fresh)
+    }
     const title =
       command?.title || row?.text || (t.requested ? t.title : state.bots.find((b) => b.id === profile)?.name) || 'Chat'
     const result = await window.hq.call('branch', {
@@ -489,7 +503,8 @@ export async function branchChat(key: string, mid?: string, command?:{title:stri
       revision,
       generation,
       title,
-      row: mid ? Number(mid.slice(4)) : undefined,
+      row: mid && !own ? Number(mid.slice(4)) : undefined,
+      ...(target ? { target } : {}),
     })
     const latest = get()
     if (command?.draft && latest.threads[key]?.draft===command.draft && latest.threads[key]?.sid===sid)
@@ -582,7 +597,20 @@ export async function branchListedChat(profile:string,row:SessionRow,fromDirecto
   }finally{release(lock, profile)}
 }
 
+// HQ's own Bots keep the project on the chat itself, so there is no folder and nothing to note on this Mac.
+async function moveOwnChat(profile:string,row:SessionRow,project:{id:string;name:string}){
+  const sid=storedId(row)
+  if(!sid||lockedSession(profile,sid)||get().host?.readOnly)return false
+  const lock=keyFor(profile,sid)
+  changes(s=>({busy:[...s.busy,lock]}))
+  try{
+    await window.hq.call('moveProjectChat',{profile,sid,project:project.id,name:project.name,directory:'',generation:0,revision:0})
+    return true
+  }finally{release(lock,profile)}
+}
+
 export async function moveListedChat(profile:string,row:SessionRow,project?:{id:string;name:string;path:string},notify=true){
+  if(isHQ(get().host))return project?moveOwnChat(profile,row,project):false
   let directory=project?.path
   if(!project){
     const folders=await window.hq.call('pick',{folder:true})

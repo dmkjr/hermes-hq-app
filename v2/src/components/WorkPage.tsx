@@ -9,7 +9,7 @@ import { startFiltered } from '../filteredStart'
 import { guardWorkspace, modal, navigate, openAgent, openSessionDraft, set, settings, startDraft, useHQ } from '../store'
 import type { Bot, Thread } from '../shared/types'
 import type { Workspace } from '../workspace'
-import { isHQ } from '../shared/availability'
+import { hasProjects, isHQ } from '../shared/availability'
 import { workspaceLabel } from '../workspaceLabel'
 import { ClawSections } from './agent/ClawSections'
 import type { FeatureProps } from './agent/AgentHub'
@@ -47,7 +47,7 @@ export default function WorkPage({
 }) {
   const bots = useHQ((s) => s.bots)
   const readOnly = useHQ(s => s.host?.readOnly)
-  const askProject = useHQ(s => s.host?.engine !== 'openclaw' && s.prefs.askNewProject !== false)
+  const askProject = useHQ(s => hasProjects(s.host) && s.prefs.askNewProject !== false)
   const recording = useHQ(s => !!s.recording)
   const hq = useHQ(s => isHQ(s.host))
   const { page, profile } = route
@@ -190,7 +190,7 @@ export default function WorkPage({
 }
 
 function Sessions({ bot, panel }: { bot: Bot; panel: boolean }) {
-  const projects = useHQ(s => s.host?.engine !== 'openclaw' && !s.prefs.hideSessionProjects)
+  const projects = useHQ(s => hasProjects(s.host) && !s.prefs.hideSessionProjects)
   const [choice, select] = useState<'Chats' | 'Projects'>('Chats')
   const view = projects ? choice : 'Chats'
   const [visited, visit] = useState(false)

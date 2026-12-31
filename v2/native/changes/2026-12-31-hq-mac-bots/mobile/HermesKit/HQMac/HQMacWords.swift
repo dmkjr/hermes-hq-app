@@ -72,6 +72,12 @@ nonisolated enum HQMacWords {
     }
     static var noAlerts: String { hqText("HQ can’t send alerts from your Mac yet. Open HQ to see what your Bots need.") }
     static var reconnecting: String { hqText("Reconnecting to your Mac…") }
+    static func deleteBot(_ name: String) -> String {
+        fill("%@’s notes, schedules and chats are deleted from your Mac. The files it made stay on your Mac. This can’t be undone.", name)
+    }
+    /// On the switch and before a Bot gets it.
+    static var addModels: String { hqText("Add models in HQ on your Mac.") }
+    static var fullMeans: String { hqText("A Bot with full access never asks. It can change or delete anything on your Mac.") }
     static func removedTitle(_ name: String) -> String { fill("%@ is no longer connected", name) }
     static var removedText: String { hqText("Its chats are gone from here. They are still on your Mac. To use its Bots again, scan a new code.") }
     static func signOut(_ lost: String) -> String {

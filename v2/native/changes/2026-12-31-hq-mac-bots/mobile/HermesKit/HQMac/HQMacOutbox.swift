@@ -15,6 +15,8 @@ nonisolated struct HQMacSend: Codable, Hashable, Identifiable, Sendable {
     /// The new chat it was written in, until the Mac made it. It is made under this name, so never twice.
     var place: String
     var profile: String
+    /// The project a new chat was written in.
+    var project: String?
     var text: String
     var shown: String
     var attachments: [DraftAttachment] = []
@@ -29,6 +31,7 @@ nonisolated struct HQMacSend: Codable, Hashable, Identifiable, Sendable {
 
     enum Gone: String, Codable, Sendable {
         case deleted, startedOver
+        static let changed = "This chat was changed, so your message was not sent."
         /// As the Mac says it when it refuses such a message.
         var words: String {
             self == .deleted ? "This chat was deleted, so your message was not sent." : "This chat was started over, so your message was not sent."
@@ -62,6 +65,8 @@ final class HQMacOutbox {
     private var taken: [String: [HQMacSend]] = [:]
     /// Never read, but the Mac's answer to the message itself is still on its way.
     private var unread: [String: HQMacSend.Gone] = [:]
+    /// Of those never read, the ones whose chat was changed and not started over.
+    private var rewound: Set<String> = []
     /// How often the Mac said that the chat was changing just then.
     private var changing: [String: Int] = [:]
     private let base: URL?
@@ -184,14 +189,27 @@ final class HQMacOutbox {
     // MARK: Taken, but never read
 
     /// The chat was started over or deleted while these waited there (`sessions.changed`).
-    func notRead(_ ids: [String], _ gone: HQMacSend.Gone, account: String) {
+    /// `changed`: something before them was edited or answered again, which leaves the rest of the chat as it was.
+    func notRead(_ ids: [String], _ gone: HQMacSend.Gone, changed: Bool = false, account: String) {
         load(account)
         for id in ids {
-            if sending.contains(id) { unread[id] = gone; continue }
+            if sending.contains(id) { unread[id] = gone; if changed { rewound.insert(id) }; continue }
             guard find(id, account) == nil, let at = taken[account]?.firstIndex(where: { $0.id == id }),
                   let send = taken[account]?.remove(at: at) else { continue }
+            if changed { rewound.insert(id) }
             putBack(send, gone, account)
         }
+    }
+
+    /// An edit, or a reply written again, is through. What was written here meanwhile belongs to the chat as it is now.
+    /// `now`: nil when nothing changed; a conversation of nil when nobody knows.
+    func chatChanged(_ chat: String, was: String, now: String??, account: String) {
+        if case .some(let session) = now {
+            for send in accounts[account] ?? [] where send.chat == chat && send.session == was && send.refused == nil {
+                change(send.id, account) { $0.session = session }
+            }
+        }
+        pump(account)
     }
 
     /// A reply took these up, so nobody has to ask about them any more.
@@ -210,7 +228,7 @@ final class HQMacOutbox {
         var send = send
         send.onMac = nil
         send.gone = gone
-        send.refused = gone.words
+        send.refused = rewound.remove(send.id) == nil ? gone.words : HQMacSend.Gone.changed
         accounts[account]?.removeAll { $0.id == send.id }
         accounts[account, default: []].append(send)
         save(account)
@@ -257,7 +275,7 @@ final class HQMacOutbox {
             for receipt in receipts {
                 guard let id = receipt["runId"]?.string, ids.contains(id) else { continue }
                 if receipt["state"]?.string == "cancelled", let gone = receipt["reason"]?.string.flatMap(HQMacSend.Gone.init) {
-                    notRead([id], gone, account: account)
+                    notRead([id], gone, changed: receipt["change"]?.string == "rewind", account: account)
                 } else if receipt["state"]?.string == "consumed" {
                     taken[account]?.removeAll { $0.id == id }
                     save(account)
@@ -297,6 +315,8 @@ final class HQMacOutbox {
         for send in accounts[account] ?? [] {
             let lane = send.chat ?? "new " + send.place
             if sending.contains(send.id) { seen.insert(lane); continue }
+            // Written after an edit, so it waits for the chat that the Mac makes of it.
+            if chats(send, account).contains(where: { $0.hq.changing != nil && send.refused == nil }) { seen.insert(lane); continue }
             // One that was refused, or that the person is asked about, holds up none of the later ones.
             guard send.refused == nil, !isOld(send), seen.insert(lane).inserted else {
                 if send.refused == nil, isOld(send) { tell(send, account) }
@@ -419,7 +439,8 @@ final class HQMacOutbox {
             return .later(.milliseconds(min(60_000, max(1000, error.openClaw?.retryAfterMs ?? 5000))))
         }
         switch error.openClaw?.code {
-        case "CHAT_GONE": return .gone(error.data?["reason"]?.string.flatMap(HQMacSend.Gone.init) ?? .deleted, error.message,
+        case "CHAT_GONE": return .gone(error.data?["reason"]?.string.flatMap(HQMacSend.Gone.init) ?? .deleted,
+                                         error.data?["change"]?.string == "rewind" && error.data?["read"]?.bool != true ? HQMacSend.Gone.changed : error.message,
                                          read: error.data?["read"]?.bool == true)
         case "CONFLICT": return .changing(error.message)
         default: return .refused(error.message)
@@ -428,11 +449,16 @@ final class HQMacOutbox {
 
     private func makeChat(for send: HQMacSend, _ account: String, _ client: OpenClawGatewayClient) async -> Result<String, any Error> {
         if let open = chats(send, account).first {
-            if let id = await open.ensureStoredId() { return .success(id) }
+            if let id = await open.ensureStoredId() {
+                if client.desk.projects.takeOutside(id) { open.hqKeptOutside() }
+                return .success(id)
+            }
             return .failure(open.createRefusal ?? RPCError.notSent(.connectionChanged))
         }
         do {
-            let made = try await SessionCreate.callWithoutFolder(client, ["profile": .string(send.profile), "idempotency_key": .string(send.place)],
+            var params: [String: JSONValue] = ["profile": .string(send.profile), "idempotency_key": .string(send.place)]
+            if let project = send.project { params["cwd"] = .string(HQMacProjects.folder(project)) }
+            let made = try await SessionCreate.callWithoutFolder(client, params,
                                                                  timeout: .seconds(20))
             guard let id = made["stored_session_id"]?.nonEmptyString ?? made["session_id"]?.nonEmptyString else {
                 return .failure(RPCError.notSent(.connectionChanged))

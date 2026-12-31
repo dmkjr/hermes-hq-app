@@ -3,7 +3,8 @@ import { folderActions } from './components/ChangedFiles'
 import { pinAction } from './components/Sidebar'
 import { branchChat, changeSession, type SessionRow } from './sessionActions'
 import { useSessionChanges } from './sessionChanges'
-import { canUseMicrophone, isOpenClaw } from './shared/availability'
+import { chatFileCount } from './chatFiles'
+import { canUseMicrophone, isHQ, isOpenClaw } from './shared/availability'
 import type { ChatCommand, ChatMenu } from './shared/chatMenu'
 import { storedId } from './shared/identity'
 import { protectedChat } from './shared/sessionReview'
@@ -50,9 +51,9 @@ export function chatMenuState(s: State, listed = useChatRow.getState()): ChatMen
     prompts: true,
     usage: !claw && !room && online,
     prices: !claw && !room && online,
-    files: folder,
+    files: folder || chatFileCount(bot.id, t.sid) > 0,
     changes: folder,
-    branch: !claw && !room && !!t.sid && !readonly && !t.archived && online,
+    branch: (!claw || !!host?.hqCan?.branch) && !room && !!t.sid && !readonly && !t.archived && online,
   }
   return {
     name: bot.name,
@@ -135,6 +136,7 @@ export function chatMenuAction(id: string) {
       return set({ modelPrices: true })
     case 'files':
     case 'changes':
+      if (id === 'files' && isHQ(s.host)) return modal('chatFiles')
       return folderActions(key)[id === 'files' ? 0 : 1]?.action?.()
     case 'branch':
       return void branchChat(key)

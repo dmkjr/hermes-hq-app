@@ -13,6 +13,16 @@ struct HQMacChat {
     var session: String?
     /// Names this chat before the Mac made it.
     var place = UUID().uuidString
+    /// The conversation the Mac is changing right now, for an edit or a reply written again.
+    var changing: String?
+    /// The id an edit or a reply written again was asked for under.
+    var asked: String?
+    /// What the change takes away, once the reply under way has stopped.
+    var cut: (() -> Void)?
+    /// Replies the chat holds from their first word to their last.
+    var whole: Set<String> = []
+    /// What the Bot calls the files of this chat, in its own words. Those words open them.
+    var files: [String] = []
 }
 
 extension LiveChatSession {
@@ -21,7 +31,8 @@ extension LiveChatSession {
     // MARK: Sending
 
     func hqSend(_ text: String, display: String?, attachments: [DraftAttachment]) {
-        let send = HQMacSend(id: HQMac.newSendId(), chat: storedSessionId, session: storedSessionId.flatMap(hqSession) ?? hq.session, place: hq.place, profile: profile, text: text,
+        let send = HQMacSend(id: HQMac.newSendId(), chat: storedSessionId, session: storedSessionId.flatMap(hqSession) ?? hq.session, place: hq.place, profile: profile,
+                             project: storedSessionId == nil ? HQMacProjects.id(folder: menus.cwd) : nil, text: text,
                              shown: display ?? text, attachments: attachments, written: Date())
         let scope = draftScope
         flushDeltas()
@@ -84,6 +95,17 @@ extension LiveChatSession {
         scheduleFlush()
     }
 
+    /// The chat's folder, when it has a real one. A project on the Mac is none.
+    var realFolder: String? { menus.cwd.flatMap { HQMacProjects.isMade($0) ? nil : $0 } }
+
+    /// The project was deleted before the Mac made this chat.
+    func hqKeptOutside() {
+        menus.cwd = nil
+        onNotice?(HQMacProjects.keptOutside)
+        changes.markState()
+        scheduleFlush()
+    }
+
     // MARK: Started over
 
     /// The Mac says that this chat was started over.
@@ -99,6 +121,45 @@ extension LiveChatSession {
     func hqNoteSession(_ page: HistoryPage) {
         if hqIsNewConversation(page) { hqClear() }
         if let now = page.hqSession { hq.session = now }
+        if page.openClawRun?["hasActiveRun"]?.bool == false {
+            hq.whole = Set(page.rows.filter { $0["role"]?.string == "assistant" }.flatMap { ($0[Hydration.idsKey]?.array ?? []).compactMap(\.string) })
+        }
+        hqNoteInfo(page)
+        if page.openClawRun?["hasActiveRun"]?.bool != true { hqReadFileNames() }
+    }
+
+    /// Asked once a reply is whole, and only when something in the chat reads like the name of a file.
+    private func hqReadFileNames() {
+        guard let files = hqFiles else { return }
+        Task { [weak self] in
+            await Task.yield()   // the page is on its way into the chat
+            guard self?.hqNamesFiles == true, let names = try? await files.list().files.filter({ $0.blocked == nil }).flatMap(\.written) else { return }
+            self?.hqNoteFiles(names)
+        }
+    }
+
+    private var hqNamesFiles: Bool {
+        messages.contains { $0.role == .assistant && $0.plainText.split(whereSeparator: \.isWhitespace).contains { word in
+            FileLinks.hasExtension(word.trimmingCharacters(in: .punctuationCharacters))
+        } }
+    }
+
+    func hqNoteFiles(_ names: [String]) {
+        var seen = Set<String>()
+        let names = names.filter { !$0.isEmpty && seen.insert($0).inserted }
+        guard names != hq.files else { return }
+        let changed = Set(names).symmetricDifference(hq.files)
+        hq.files = names
+        for message in messages where message.role == .assistant && changed.contains(where: message.plainText.contains) { hqLineChanged(message.id) }
+    }
+
+    /// Late news of a reply that is in the chat already, as the Mac saved it. Taken again, it would show twice.
+    func hqIsSaved(_ event: GatewayEvent) -> Bool {
+        guard event.type != "session.usage", let run = event.payload[HQMac.runKey]?.string, hq.whole.contains(run) else { return false }
+        // The end of the reply on screen still settles it. The next read joins the two.
+        if turn.busy, turn.userAnchorId.map({ HQMac.send(run, isOf: $0) }) ?? true { return false }
+        AppLog.trace("turn", "\(event.type) on \(logIds) is of a reply the chat holds already, dropped")
+        return true
     }
 
     /// Whether the saved copy is of the conversation the page belongs to. The numbers of a new one begin again, so a
@@ -114,8 +175,22 @@ extension LiveChatSession {
     /// The whole screen shows the new conversation, also when the old one was in the middle of a reply.
     func hqStartOver(_ page: HistoryPage, _ folded: HydratedPage) {
         AppLog.note("history", "\(logIds): the chat was started over on the Mac; everything shown is replaced")
+        // A reply that runs in the new conversation keeps what this phone heard of it.
+        let run = page.openClawRun?["runId"]?.string
+        let live = run != nil && turn.busy && turn.userAnchorId.map({ HQMac.send(run!, isOf: $0) }) == true
+            ? turn.streamId.flatMap { indexById[$0] }.map { messages[$0] } : nil
+        flushDeltas()
+        let heard = live.flatMap { indexById[$0.id] }.map { (messages[$0], metaById[messages[$0].id]) }
         applyFirstPage(page, folded)
         hqAdopt()
+        if let (reply, detail) = heard, indexById[reply.id] == nil {
+            turn.busy = true
+            turn.turnLive = true
+            appendMessage(reply)
+            metaById[reply.id] = detail
+            turn.streamId = reply.id
+            hqAnchor()
+        }
         if let gateway = client as? OpenClawGatewayClient, let stored = readSessionId {
             graftInflight(gateway.restoreChat(page.openClawRun, session: stored))
         }
@@ -147,6 +222,8 @@ extension LiveChatSession {
     func hqAccepted(_ bubble: String, answered: Bool = false) {
         guard indexById[bubble] != nil else { return }
         if hq.tail.contains(bubble), hq.accepted[bubble] == nil { hq.accepted[bubble] = Date() }
+        // A chat that began here was never read as a first page, which is what names the conversation otherwise.
+        if hq.session == nil { hq.session = storedSessionId.flatMap(hqSession) }
         updateMessage(bubble) { $0.isPending = false }
         if answered, hq.tail.contains(bubble) {
             hqTake([bubble])
@@ -353,6 +430,28 @@ extension LiveChatSession {
         changes.markState()
     }
 
+    /// The working reply took up a message, or the next one began, while this phone was away: `hq.taken` was missed, so
+    /// the page says it. What was written stays above the message.
+    func hqPassMissed(_ page: HistoryPage, _ folded: HydratedPage) {
+        guard account.isHQ, turn.busy, !turn.interrupted, page.openClawRun?["hasActiveRun"]?.bool == true else { return }
+        let settled = folded.messages.filter { !$0.storedInputIds.contains(HQMac.waitingMark) }
+        guard let at = hqPrompt(in: settled), let newest = settled[(at + 1)...].last(where: { $0.role == .user }) else { return }
+        AppLog.trace("turn", "read \(logIds): the running reply took up a message while away; live row \(AppLog.tag(turn.streamId)) sealed")
+        flushDeltas()
+        if let live = turn.streamId, let i = indexById[live] {
+            if messages[i].hasVisibleContent {
+                updateMessage(live) { m in m.isStreaming = false; LiveChatSession.sealTools(&m, summary: "Result unavailable") }
+            } else { removeMessage(live) }
+        }
+        turn.streamId = nil
+        turn.openPart = nil
+        turn.userAnchorId = newest.storedInputIds.map(HQMac.bubbleId(heard:)).first { indexById[$0] != nil } ?? aliases[newest.id] ?? newest.id
+        turn.anchorPromptKey = nil
+        turn.awaitingResponse = true
+        turn.sawAssistantPayload = false
+        changes.markState()
+    }
+
     /// The whole reply so far. What the open chat misses at the end is added, so its steps stay where they are.
     func hqCatchUp(_ text: String) -> Bool {
         let shown = turn.streamId.flatMap { indexById[$0] }.map { TranscriptMerge.texts(messages[$0].parts) } ?? ""
@@ -362,7 +461,7 @@ extension LiveChatSession {
     }
 
     /// The Mac put the message in the chat and answers it next.
-    private func hqBegin(_ id: String) {
+    func hqBegin(_ id: String) {
         guard !turn.busy || turn.stopTerminalPending else { return }
         settleFlags()
         turn.busy = true
@@ -452,5 +551,20 @@ extension LiveChatSession {
         guard let anchor = turn.userAnchorId else { return nil }
         let canonical = canonicalId(anchor)
         return fresh.lastIndex { $0.id == canonical || $0.storedInputIds.contains { HQMac.send($0, isOf: anchor) } }
+    }
+}
+
+nonisolated extension HQMac {
+    /// Messages as a list row tells them: a reply that worked in steps ("I'll check the notes first.", a tool, the answer)
+    /// is its last words, as the Mac's own rows say it, not every step run together.
+    static func lastWords(_ messages: [ChatMessage]) -> [ChatMessage] {
+        messages.map { message in
+            guard message.role == .assistant,
+                  let last = message.parts.lastIndex(where: { if case .text(let text) = $0 { !ChatText.trimmed(text).isEmpty } else { false } }),
+                  let tool = message.parts[..<last].lastIndex(where: { if case .tool = $0 { true } else { false } }) else { return message }
+            var short = message
+            short.parts = Array(message.parts[message.parts.index(after: tool)...])
+            return short
+        }
     }
 }

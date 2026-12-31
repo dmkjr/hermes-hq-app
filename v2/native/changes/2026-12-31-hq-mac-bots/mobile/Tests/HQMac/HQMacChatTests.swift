@@ -303,7 +303,7 @@ extension HQMacTests { @MainActor @Suite("Chats with a Bot on your Mac", .serial
         window.overrideUserInterfaceStyle = look
         window.rootViewController = UINavigationController(rootViewController: ChatViewController(session: o.chat))
         window.makeKeyAndVisible()
-        defer { window.isHidden = true }
+        defer { window.isHidden = true; window.rootViewController = nil }
         o.mac.event("exec.approval.requested", TalkingMac.request())
         let card = { self.descendants(window, HQMacApprovalCard.self).first }
         #expect(await BotsTest.waitUntil(.seconds(15)) {

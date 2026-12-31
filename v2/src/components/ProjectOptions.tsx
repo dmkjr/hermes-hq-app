@@ -130,13 +130,13 @@ export function ProjectOptions({
 
 // The names the iPhone gives each level.
 const effortNames: Record<string, string> = { none: 'Off', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max', ultra: 'Ultra', persistent: 'Persistent' }
-/** The few settings Home has: it is no folder, so nothing about code, looks or new chats. */
-export function HomeSettings({ id, close }: { id: string; close: () => void }) {
+/** The few settings Home has: it is no folder, so nothing about code, looks or new chats. The same goes for a `project` of HQ's own Bots. */
+export function HomeSettings({ id, project = false, close }: { id: string; project?: boolean; close: () => void }) {
   const [guide, showGuide] = useState(false)
-  return <Dialog header label={uiText('Home settings')} onClose={close}>
+  return <Dialog header label={uiText(project ? 'Project settings' : 'Home settings')} onClose={close}>
     <div className="dialog-body">
       <Section>
-        <ProjectDefaults id={id} name="" profile="" home />
+        <ProjectDefaults id={id} name="" profile="" home keeps={project} />
         <Row action={() => showGuide(true)}>{uiText('Icon Guide')}</Row>
       </Section>
       {guide && <ProjectIconGuide coding={false} close={() => showGuide(false)} />}
@@ -144,7 +144,7 @@ export function HomeSettings({ id, close }: { id: string; close: () => void }) {
   </Dialog>
 }
 
-function ProjectDefaults({ id, name, profile, home = false }: { id: string; name: string; profile: string; home?: boolean }) {
+function ProjectDefaults({ id, name, profile, home = false, keeps = !home }: { id: string; name: string; profile: string; home?: boolean; keeps?: boolean }) {
   const p = useHQ((s) => s.prefs.sessionPrefs)
   const [expand, open] = useState(false)
   const read = (field: string) => record(p[field])[id]
@@ -218,7 +218,7 @@ function ProjectDefaults({ id, name, profile, home = false }: { id: string; name
       >
         {uiText("Move merged chats to Done")}
       </Row>}
-      {!home && <Row
+      {keeps && <Row
         detail={uiText("Hide quiet chats in this project from Recent. Search and requests stay available.")}
         right={
           <Toggle

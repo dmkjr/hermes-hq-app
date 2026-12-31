@@ -1,3 +1,4 @@
+import { useChatFileList } from '../chatFiles'
 import { uiText } from '../shared/localization'
 import { errorWords } from '../shared/errorWords'
 import { useShallow } from 'zustand/react/shallow'
@@ -201,7 +202,9 @@ export function ChatPane({ bot, t, showInfo, covered }: { bot: Bot; t: Thread; s
   const clawCan=useClawSessionInfo(undefined,claw&&!!at)?.can
   const reads=useHQ(s=>readsAloud(s.prefs))
   const [readMenu, showReadMenu] = useState<MenuPoint>()
-  const hasFolder=!!(t.cwd||t.draftProject||t.projectId)
+  // HQ's own Bots list what they made. Their projects have no folder to browse.
+  const ownFiles=useChatFileList(t.profile,bot.members||t.loading?undefined:t.sid,!!t.running,t.rows.length)
+  const hasFolder=!hq&&!!(t.cwd||t.draftProject||t.projectId)
   const filesButton=hasFolder&&prefs.fileBrowser
   const botActions = at && botInfoActions(bot)
   const folders = (at||filesButton) && !claw && !bot.members ? folderActions(key) : []
@@ -457,7 +460,7 @@ export function ChatPane({ bot, t, showInfo, covered }: { bot: Bot; t: Thread; s
     !readOnly &&
     !t.readonly &&
     !t.archived &&
-    turnBoundary(t, newestReplyId, 'regenerate')
+    turnBoundary(t, newestReplyId, 'regenerate', host?.hqCan?.rewind)
   )
   let lastUserRowId: string | undefined
   let lastAssistantRowId: string | undefined
@@ -645,6 +648,8 @@ export function ChatPane({ bot, t, showInfo, covered }: { bot: Bot; t: Thread; s
           {!starting && !bot.members && <PullRequestMark thread={t} />}
           {filesButton&&folders[0]&&<Button plain icon={FolderOpen} label={uiText("Chat files")}
             title={uiText("Browse working folder")} onClick={()=>folders[0].action?.()}/>}
+          {ownFiles>0&&!starting&&<Button plain icon={FolderOpen} label={uiText("Files")} title={uiText("Files in this chat")}
+            aria-haspopup="dialog" onClick={()=>modal('chatFiles')}/>}
           {starting ? <SessionOptions bot={bot} thread={t} /> : <Button
             plain
             icon={MoreHorizontal}
@@ -689,10 +694,10 @@ export function ChatPane({ bot, t, showInfo, covered }: { bot: Bot; t: Thread; s
             ...(t.next || t.rows.length > 30 ? [{ label: uiText("Go to first message"), icon: ArrowUpToLine, hint: '⌘ Home', disabled: !!t.next && !online, action: () => void toStart() }] : []),
             ...(claw && !hq && t.sid ? [{ label: uiText("Side Chat"), hint: '/btw', disabled: !online, action: () => openSide(key) }] : []),
             ...(claw ? clawParentActions(t) : []),
-            ...(claw && t.requested && t.sid && !readOnly && !t.readonly && !t.archived && clawCan?.fork
+            ...(claw && !hq && t.requested && t.sid && !readOnly && !t.readonly && !t.archived && clawCan?.fork
               ? [{ label: uiText("Fork chat"), icon: GitBranch, disabled: !online || t.running, action: () => void forkClawChat(t) }] : []),
             ...(!bot.members ? [{ label: uiText("New chat"), icon: SquarePen, hint: '⌥ ⌘ N', action: newChat }] : []),
-            ...(!claw && !bot.members && t.sid && !t.readonly && !t.archived
+            ...((!claw || host?.hqCan?.branch) && !bot.members && t.sid && !t.readonly && !t.archived && !(hq && !t.rows.length)
               ? [{ label: uiText("Branch chat"), icon: GitBranch, action: () => void branchChat(key) }]
               : []),
             ...(((t.requested && t.sid) || canNameDraft) && !readOnly && !t.readonly
@@ -700,6 +705,7 @@ export function ChatPane({ bot, t, showInfo, covered }: { bot: Bot; t: Thread; s
               : []),
             ...(!claw ? threadActions(t, get().prefs) : []),
             ...(!bot.members ? [{ label: uiText("Read Replies Aloud"), icon: Volume2, choice: 'checkbox' as const, checked: reads, action: () => setReadReplies(!reads) }] : []),
+            ...(ownFiles > 0 ? [{ label: uiText("Files…"), icon: FolderOpen, action: () => modal('chatFiles') }] : []),
             ...(folders.length ? [{ label: uiText("Files"), icon: FolderOpen, sub: folders }] : []),
           ], viewingMenu(bot), botStatusActions(bot, true))}
           close={() => menu(undefined)}

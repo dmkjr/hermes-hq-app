@@ -129,7 +129,7 @@ export function FileViewer(){
   const claw=useHQ(s=>isOpenClaw(s.host))
   const hq=useHQ(s=>isHQ(s.host))
   const readOnly=useHQ(s=>s.host?.readOnly)
-  const own=hq&&file.id.startsWith('path:')
+  const own=hq&&(!!file.hqFile||file.id.startsWith('path:'))
   const gallery=index>=0&&photos.length>1
   const pin=origin?.pin
   const link=file.mime==='text/uri-list'
@@ -288,7 +288,7 @@ export function FileViewer(){
     </div>:path?<><span className="file-path ellipsis muted" title={path}>{path}</span>
       <button className="secondary" onClick={()=>void copy(path)}>{link?uiText("Copy link"):uiText("Copy path")}</button>
       {v&&v.size>0&&<small>{formatBytes(v.size)}</small>}
-      {!linked&&!link&&(!remote||own)&&!pin&&<button className="secondary" onClick={()=>void(own?window.hq.call('hqFile',{profile,sid:origin?.sid||viewer.sid||'',path:file.path!,action:'reveal'}):file.folderRef?window.hq.call('folderReveal',file.folderRef):window.hq.call('showFile',{path})).catch(toast)}>
+      {!linked&&!link&&(!remote||own)&&!pin&&<button className="secondary" onClick={()=>void(own?window.hq.call('hqFile',file.hqFile?{...file.hqFile,action:'reveal'}:{profile,sid:origin?.sid||viewer.sid||'',path:file.path!,action:'reveal'}):file.folderRef?window.hq.call('folderReveal',file.folderRef):window.hq.call('showFile',{path})).catch(toast)}>
         <FolderOpen size={15}/>{uiText("Show in Finder")}</button>}
     </>:undefined}>
     <div className="dialog-body">

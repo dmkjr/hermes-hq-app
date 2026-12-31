@@ -265,7 +265,7 @@ extension HQMacTests { @MainActor @Suite("Allowing what a Bot on your Mac asks",
         let card = HQMacApprovalCard()
         card.update(HQMacApprovalShown(approval: try #require(HQMacApproval(TalkingMac.request(), epoch: 1)), bot: "otto"))
         let window = window(card)
-        defer { window.isHidden = true }
+        defer { window.isHidden = true; window.rootViewController = nil }
         #expect(!card.canTap(.answer(.once)), "not in the moment it appears")
         card.readToTheEnd()   // it scrolls only at the largest text sizes
         #expect(await BotsTest.waitUntil(.seconds(5)) { card.canTap(.answer(.once)) && card.canTap(.answer(.deny)) })
@@ -276,7 +276,7 @@ extension HQMacTests { @MainActor @Suite("Allowing what a Bot on your Mac asks",
         let card = HQMacApprovalCard()
         card.update(HQMacApprovalShown(approval: try #require(HQMacApproval(TalkingMac.request(), epoch: 1)), bot: "otto"))
         let window = window(card)
-        defer { window.isHidden = true }
+        defer { window.isHidden = true; window.rootViewController = nil }
         func frames() -> [CGRect] {
             window.layoutIfNeeded()
             return card.descendants(UIButton.self).map { $0.convert($0.bounds, to: card) }
@@ -295,7 +295,7 @@ extension HQMacTests { @MainActor @Suite("Allowing what a Bot on your Mac asks",
         var shown = HQMacApprovalShown(approval: approval, bot: "otto")
         card.update(shown)
         let window = window(card)
-        defer { window.isHidden = true }
+        defer { window.isHidden = true; window.rootViewController = nil }
         try? await Task.sleep(for: .milliseconds(900))
         #expect(!card.wasRead && !card.canTap(.answer(.once)) && !card.canTap(.answer(.deny)))
         #expect(card.frame.minY >= 0, "all of it stays on the screen")

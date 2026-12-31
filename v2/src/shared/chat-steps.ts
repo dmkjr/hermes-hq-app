@@ -163,6 +163,11 @@ export function joinsPrevious(m: Message, last?: Message) {
   )
 }
 
+/** Thinking of HQ's own Bots, which is always shown folded. */
+const ownThought = (m: Message) => !!m.thought && /^(?:entry:claw:|reasoning\.delta-)/.test(m.id)
+/** A step that ran tools without a word. What the Bot thought still has a line. */
+export const onlyThought = (m: Message) => m.role === 'assistant' && ownThought(m) && !m.text.trim() && !m.files?.length
+
 export function chunks(rows: Message[], showSteps: boolean, activeRun?: string, options: Options = {}) {
   const groups: Chunk[] = []
   const live: Message[] = []
@@ -184,6 +189,8 @@ export function chunks(rows: Message[], showSteps: boolean, activeRun?: string, 
     if (saved.length && at >= 0) groups[at].saved = [...(groups[at].saved ?? []), ...saved]
     saved = []
   }
+  // One line for the thinking of all steps up to the next words, not a line for each.
+  let thinking: Chunk | undefined
   const imageAliases = new Set<string>()
   // Revise the visible receipt within this reply. Leave the original
   // tool rows intact for the inspector, and keep closure decisions separate.
@@ -211,7 +218,15 @@ export function chunks(rows: Message[], showSteps: boolean, activeRun?: string, 
     if (!m) continue
     if(changed&&(m.role==='user'||m.update||m.decision||m.author||m.role==='error'||
        (m.run&&changed.source?.run&&m.run!==changed.source.run)))finishFiles()
+    if (onlyThought(m) || (tucked.has(m) && ownThought(m))) {
+      const open: Chunk | undefined = thinking?.message?.run === m.run ? thinking : undefined
+      if (open) open.message = { ...m, text: '', thought: open.message!.thought + '\n\n' + m.thought }
+      else groups.push((thinking = { id: m.id, message: { ...m, text: '' }, join: false }))
+      last = m
+      continue
+    }
     if (tucked.has(m)) continue
+    if (m.role !== 'tool') thinking = undefined
     if(m.role!=='tool' && options.showCards!==false && !options.reveal && !m.pending && !(activeRun && m.run===activeRun) && !m.commentary){
       const cards=cardsFor(m)
       if(cards.length) {

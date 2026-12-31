@@ -18,10 +18,15 @@ import {
   summaryRequest,
   tokensIn,
 } from './prompt'
+import { hostExtras } from './extras'
 import type { HostRunner } from './jobs'
+import { HostProjects } from './projects'
+import { checkWindow, emojiOf, fullAccess, PhoneBots } from './phoneBots'
 import { closedWords, phoneEvents, phoneMethods, phoneOnly, phonePictures, phoneRequest, smallCopy, type Closed } from './phoneRules'
 import { SmallPictures, type Shown } from './pictures'
-import { HostStore, type StoredBot, type StoredChat, type StoredRun } from './store'
+import { HistoryChanges } from './rewind'
+import { HostStore, type GoneRun, type StoredBot, type StoredChat, type StoredRun } from './store'
+import { addThinking, carryThinking, noThinking, type Thinking } from './thinking'
 import {
   HostError,
   type AnsweredBy,
@@ -67,6 +72,9 @@ const slept = 'This Mac went to sleep before the reply was finished.'
 const closedFor = 60 * 60_000
 const closedMost = 200
 const limits = {
+  /** Of the steps in the middle of a reply. */
+  liveRows: 200,
+  liveSteps: MiB,
   text: MiB,
   instructions: 100_000,
   name: 80,
@@ -81,7 +89,7 @@ const limits = {
 }
 const events = [
   'chat', 'agent', 'sessions.changed', 'agents.changed', 'question.requested', 'question.resolved',
-  'exec.approval.requested', 'exec.approval.resolved', 'cron.changed', 'shutdown',
+  'exec.approval.requested', 'exec.approval.resolved', 'cron.changed', 'projects.changed', 'shutdown', 'hq.access.changed',
 ]
 
 /** The phone behind a request. Windows on this computer have none. */
@@ -105,6 +113,7 @@ type Step = {
   text: string
   calls: { id: string; name: string; input: unknown }[]
   ended: Set<string>
+  thinking: Thinking
   native?: unknown
   saved?: HostMessage
 }
@@ -161,6 +170,8 @@ type Active = {
   /** Requests that closed because the person had written, since the Bot last read something. */
   closed: number
   delta?: NodeJS.Timeout
+  /** Thinking that clients have yet to be sent. */
+  thought?: NodeJS.Timeout
   partial?: NodeJS.Timeout
   progress: Map<string, number>
   /** Calls without a result yet, by id. An app may write on while one is still running. */
@@ -194,9 +205,11 @@ const archivedChat = (by?: Caller) => by
 const missingBot = () => new HostError('NOT_FOUND', 'This Bot is no longer available. Refresh Bots and try again.')
 const changedChat = () => new HostError('CONFLICT', 'The conversation changed. Reopen it before continuing.')
 /** For a message meant for a chat that is not there any more. Every client goes by the code and shows the sentence. */
-const chatGone = (reason: 'deleted' | 'startedOver', read = false) => read
-  ? new HostError('CHAT_GONE', reason === 'deleted' ? 'Your Bot read this message before the chat was deleted.' : 'Your Bot read this message before the chat was started over.',
-    { code: 'CHAT_GONE', reason, read })
+const chatGone = (reason: GoneRun['reason'], read = false, change?: GoneRun['change']) => read
+  ? new HostError('CHAT_GONE',
+    change ? 'Your Bot read this message before the chat was changed.'
+      : reason === 'deleted' ? 'Your Bot read this message before the chat was deleted.' : 'Your Bot read this message before the chat was started over.',
+    { code: 'CHAT_GONE', reason, read, ...(change ? { change } : {}) })
   : new HostError('CHAT_GONE', reason === 'deleted' ? 'This chat was deleted, so your message was not sent.' : 'This chat was started over, so your message was not sent.',
     { code: 'CHAT_GONE', reason })
 /** Where a message goes. Every check before the chat is found must look at this one. */
@@ -210,8 +223,6 @@ const sha = (value: string) => createHash('sha256').update(value).digest('hex')
 /** Held while a whole Bot is being deleted. */
 const botLock = (bot: string) => 'bot:' + bot
 const mainOf = (bot: string) => 'agent:' + bot + ':main'
-const fullAccess = () =>
-  new HostError('FULL_ACCESS', 'This Bot has Full access, so a phone can only read it and stop it. Use it on your Mac.', { code: 'FULL_ACCESS' })
 /** Why a phone's message is never read, by the code it is saved with. */
 const refusals = {
   fullAccess: 'This Bot got Full access before it read this message, so it was not answered. Send it again on your Mac.',
@@ -225,7 +236,7 @@ const noticeRow = 'notice-'
 /** Tools that look at web pages: HQ's own, Claude Code's and Codex's. */
 const webTools = ['fetch_page', 'WebFetch', 'WebSearch', 'web_search']
 const controls = /[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g
-const newStep = (): Step => ({ text: '', calls: [], ended: new Set() })
+const newStep = (thinking = noThinking()): Step => ({ text: '', calls: [], ended: new Set(), thinking })
 
 /** `<provider>/<model>`, as every client writes a choice. */
 const choiceText = (choice?: { provider: string; model: string }) => (choice ? choice.provider + '/' + choice.model : '')
@@ -245,9 +256,11 @@ const saidIn = ({ text, files }: Pick<HostMessage, 'text' | 'files'>) => text.tr
 const titleOf = (message: Pick<HostMessage, 'text' | 'files'>) => firstTitle(message.text) || saidIn(message).slice(0, 60)
 const wireEffort = (effort?: string) => (effort === 'none' ? 'off' : effort || null)
 
+const visible = /[^\p{C}\p{Z}\p{Default_Ignorable_Code_Point}\u2800]/u
 function checkName(value: unknown) {
   const name = label(value).replace(controls, ' ').replace(/\s+/g, ' ')
-  if (!name || name.length > limits.name) throw invalid('Choose a name of up to ' + limits.name + ' characters.')
+  // A name nobody can see would leave a gap wherever HQ speaks of this Bot.
+  if (!visible.test(name) || name.length > limits.name) throw invalid('Choose a name of up to ' + limits.name + ' characters.')
   return name
 }
 function checkInstructions(value: unknown) {
@@ -351,6 +364,9 @@ export class HQHost {
   private readonly sending = new Map<string, Promise<unknown>>()
   private readonly waiters = new Map<string, (end: Awaited<ReturnType<JobRunner['run']>>) => void>()
   private readonly small: SmallPictures
+  private readonly projects: HostProjects
+  private readonly phoneBots: PhoneBots
+  private readonly past: HistoryChanges<Pictures>
   /** Clients drop what has a lower number, so a reply that begins again goes on counting. */
   private readonly counted = new Map<string, number>()
   /** Chats being reset or deleted. */
@@ -364,6 +380,48 @@ export class HQHost {
     this.log = deps.log ?? (() => {})
     this.small = new SmallPictures(deps.shrink)
     this.store = new HostStore(deps.dir)
+    this.projects = new HostProjects({
+      store: this.store, now: this.now, emit: (event, payload) => this.emit(event, payload), moved: (chat) => this.changed(chat, 'patch'),
+    })
+    this.phoneBots = new PhoneBots({
+      store: this.store, drivers: deps.drivers, now: this.now, notes: this.notes, about: this.aboutPerson,
+      bot: (id) => this.bot(id),
+      create: (draft, more) => this.createBot(draft, more),
+      save: (id, revision, change) => this.saveBot(id, revision, change),
+      remove: (id, still) => this.removeBot(id, false, still),
+      full: (phone) => this.fullPhone(phone),
+      avatar: async (picture) => (await this.small.avatars([picture]))[0],
+      emit: (event, payload) => this.emit(event, payload),
+    })
+    this.past = new HistoryChanges({
+      store: this.store,
+      now: this.now,
+      ready: () => {
+        if (this.closing) throw new HostError('UNAVAILABLE', 'HQ is closing.')
+        this.checkWritable()
+      },
+      chat: (p) => this.chat(p),
+      held: (sid) => this.held(sid),
+      lock: (sid, work) => this.locking([sid], work),
+      stop: (sid) => this.stopReply(sid),
+      answering: (sid) => this.active.get(sid)?.row.seq,
+      forgetAnswers: (sid) => this.forgetAnswers(sid),
+      release: (sid, providers) => providers.forEach((provider) => this.deps.drivers.get(provider)?.release?.(sid)),
+      calledOff: (run, chat) => this.calledOff(run, chat),
+      row: (chat) => this.sessionRow(chat),
+      changed: (chat, action, more) => this.changed(chat, action, more),
+      shown: (files) => this.shown(files),
+      addUserRow: (run) => this.addUserRow(run),
+      say: (run, waiting, shown) => this.saySent(run, waiting, shown),
+      title: titleOf,
+      said: saidIn,
+      folder: (chat) => this.attachmentFolder(chat),
+      fileName: safeFileName,
+      places: (chat) => ({ attached: this.attachmentPath(chat) || undefined, unread: this.unreadFiles(chat.sid) }),
+      archived: (by) => archivedChat(by as Caller | undefined),
+      gone: ({ reason, change }) => chatGone(reason, true, change),
+      removeFolder: (chat) => this.removeAttachments(chat),
+    })
     this.register()
   }
 
@@ -476,9 +534,9 @@ export class HQHost {
       type: 'hello-ok',
       protocol: 4,
       server: { version: this.deps.version, connId, product: 'hq' },
-      features: principal?.phone
-        ? { methods: Object.keys(phoneMethods).filter((name) => this.methods.has(name) || phoneOnly.has(name)), events: [...phoneEvents] }
-        : { methods: [...this.methods.keys()].filter((name) => !phoneOnly.has(name)), events: [...events] },
+      features: { extras: [...hostExtras], ...(principal?.phone
+        ? { methods: Object.keys(phoneMethods).filter((name) => this.methods.has(name) || name === 'hq.phone.info'), events: [...phoneEvents] }
+        : { methods: [...this.methods.keys()].filter((name) => !phoneOnly.has(name)), events: [...events] }) },
       policy: {
         tickIntervalMs: 30_000,
         maxPayload: 64 * MiB,
@@ -494,10 +552,11 @@ export class HQHost {
     }
   }
   /** `scope` may also be written as `operator.read`. */
-  addMethods(methods: Record<string, { scope: Scope | `operator.${Scope}`; run(params: Fields, by?: Caller): unknown }>) {
+  addMethods(methods: Record<string, { scope: Scope | `operator.${Scope}`; readOnly?: boolean; run(params: Fields, by?: Caller): unknown }>) {
     for (const [name, method] of Object.entries(methods))
       this.methods.set(name, {
         scope: method.scope.replace(/^operator\./, '') as Scope,
+        readOnly: method.readOnly,
         run: (params, by) => method.run(params, by),
       })
   }
@@ -506,6 +565,7 @@ export class HQHost {
     const { phone } = principal
     // The same answer for what a phone may not do and what does not exist.
     if (phone && !Object.hasOwn(phoneMethods, name)) throw new HostError('FORBIDDEN', 'This isn’t available on your phone.')
+    if (phone && this.deps.phone && !this.deps.phone(phone.id)) throw removedPhone()
     const method = this.methods.get(name)
     if (!method || (!phone && phoneOnly.has(name))) throw new HostError('UNKNOWN_METHOD', 'unknown method: ' + name.slice(0, 80))
     const has = (scope: Scope) => principal.scopes.has('operator.' + scope)
@@ -544,7 +604,10 @@ export class HQHost {
   /** Whether a phone may only read and stop a Bot. A reply that began with Full access keeps it to its end. */
   private barred(phone: string, bot: string, sid = '') {
     const full = this.store.getBot(bot)?.access === 'full' || this.active.get(sid)?.bot.access === 'full'
-    return full && !(this.deps.phone ? this.deps.phone(phone) : this.phones.get(phone))?.full
+    return full && !this.fullPhone(phone)
+  }
+  private fullPhone(id: string) {
+    return !!(this.deps.phone ? this.deps.phone(id) : this.phones.get(id))?.full
   }
   /** Whether the phone that sent this was removed since. Kept with the message too, as the list of phones may not be saved. */
   private phoneGone({ phone, code }: Pick<StoredRun, 'phone' | 'code'>) {
@@ -608,27 +671,39 @@ export class HQHost {
       'sessions.search': (p) => this.sessionsSearch(p),
       'chat.history': (p, by) => this.history(p, by),
       'models.list': () => this.modelsList(),
+      'projects.list': () => this.projects.list(),
       'question.list': () => ({ questions: this.openQuestions().map((q) => q.view) }),
       'question.get': (p) => ({ question: this.asked(p).view }),
       'exec.approval.list': (_, by) => ({ approvals: this.openApprovals().map((a) => (by ? phoneRequest(a.view) : a.view)) }),
       'hq.approval.status': (p) => this.approvalStatus(p),
+      'hq.bot.get': (p, by) => this.phoneBots.get(p, by!),
+      'hq.notes.get': (p) => this.phoneBots.notes(p),
+      'hq.about.get': (_, by) => this.phoneBots.about(by!),
     })
     add('write', {
       'sessions.create': (p, by) => this.sessionCreate(p, by),
       'sessions.patch': (p, by) => this.sessionPatch(p, by),
       'chat.send': (p, by) => this.send(p, by),
+      'projects.create': (p) => this.projects.create(p),
+      'projects.update': (p) => this.projects.update(p),
+      'hq.notes.save': (p, by) => this.phoneBots.saveNotes(p, by!),
+      'hq.about.save': (p, by) => this.phoneBots.saveAbout(p, by!),
+      'chat.rewind': (p, by) => this.past.rewind(p, by),
+      'sessions.branch': (p, by) => this.past.branch(p, by),
     })
     // Stopping, refusing and skipping stay possible on a read-only computer.
     add('write', { 'chat.abort': (p) => this.abort(p) }, true)
     add('questions', { 'question.resolve': (p, by) => this.questionResolve(p, by) }, true)
     add('approvals', { 'approval.resolve': (p, by) => this.approvalResolve(p, by) }, true)
     add('admin', {
-      'agents.create': (p) => this.agentCreate(p),
-      'agents.update': (p) => this.agentUpdate(p),
-      'agents.delete': (p) => this.agentDelete(p),
+      'agents.create': (p, by) => (by ? this.phoneBots.create(p, by) : this.agentCreate(p)),
+      'agents.update': (p, by) => (by ? this.phoneBots.update(p, by) : this.agentUpdate(p)),
+      'agents.duplicate': (p, by) => this.phoneBots.duplicate(p, by),
+      'agents.delete': (p, by) => (by ? this.phoneBots.remove(p, by) : this.agentDelete(p)),
       'agents.files.set': (p) => this.fileSet(p),
       'sessions.delete': (p, by) => this.sessionDelete(p, by),
       'sessions.reset': (p, by) => this.sessionReset(p, by),
+      'projects.delete': (p) => this.projects.remove(p),
     })
   }
 
@@ -712,7 +787,7 @@ export class HQHost {
     if (inside(real(this.deps.dir), path)) throw invalid('HQ keeps its own data in that folder. Choose another one.')
     return folder
   }
-  private createBot(draft: HQBotDraft, more: { emoji?: string; description?: string } = {}) {
+  private createBot(draft: HQBotDraft, more: { emoji?: string; description?: string; avatar?: string; copyOf?: string } = {}) {
     this.checkWritable()
     const name = checkName(draft.name)
     const model = checkChoice(draft.model)
@@ -726,6 +801,7 @@ export class HQHost {
     const bot = this.store.tx(() => {
       const made = this.store.addBot({ id, name, instructions, access, folder, model, ...more }, at)
       this.store.addChat({ sid: mainOf(id), bot: id, kind: 'main' }, at)
+      if (more.copyOf) this.deps.copied?.(more.copyOf, id)
       return made
     })
     this.log('botCreated', { provider: model.provider, access })
@@ -768,7 +844,7 @@ export class HQHost {
     this.emit('agents.changed', { action: 'updated', agentId: id })
     return this.bot(id)
   }
-  private async removeBot(id: string, files: boolean) {
+  private async removeBot(id: string, files: boolean, still = () => {}) {
     this.checkWritable()
     const bot = this.bot(id)
     const last = () => {
@@ -783,6 +859,7 @@ export class HQHost {
       notRead = lost
       // Another one may have gone while this one's replies were stopping.
       last()
+      still()
       const all = chats()
       for (const sid of all) this.forget(sid)
       this.store.removeBot(id, lost)
@@ -810,6 +887,7 @@ export class HQHost {
     return {
       id: bot.id,
       name: bot.name,
+      revision: bot.revision,
       description: bot.description,
       identity: { name: bot.name, theme: bot.description, emoji: bot.emoji, avatar },
       ...(bot.model ? { model: { primary: choiceText(bot.model) } } : {}),
@@ -840,15 +918,16 @@ export class HQHost {
     if (label(p.workspace)) throw invalid('Choose a Bot’s folder in HQ, after creating it.')
     const model = p.model ? choiceOf(p.model) : this.store.bots()[0]?.model
     if (!model) throw invalid('Choose a model for this Bot.')
-    const bot = this.createBot({ name: string(p.name), model }, { emoji: Array.from(label(p.emoji)).slice(0, 8).join('') })
+    const bot = this.createBot({ name: string(p.name), model }, { emoji: emojiOf(p.emoji) })
     return { ok: true, agentId: bot.id, name: bot.name, workspace: bot.folder }
   }
   private agentUpdate(p: Fields): Fields {
     const bot = this.bot(p.agentId)
     if (p.workspace !== undefined) throw invalid('Choose a Bot’s folder in HQ.')
+    checkWindow(p)
     const change: Parameters<HQHost['saveBot']>[2] = {}
     if (p.name !== undefined) change.name = string(p.name)
-    if (p.emoji !== undefined) change.emoji = Array.from(label(p.emoji)).slice(0, 8).join('')
+    if (p.emoji !== undefined) change.emoji = emojiOf(p.emoji)
     if (p.avatar !== undefined) {
       const avatar = p.avatar === null ? '' : label(p.avatar)
       if (avatar.length >= limits.avatar || (Array.from(avatar).length > 8 && !picture.test(avatar)))
@@ -861,7 +940,7 @@ export class HQHost {
       // The effort belongs to the model it was chosen for.
       change.model = model.provider === bot.model?.provider && model.model === bot.model.model ? bot.model : model
     }
-    if (Object.keys(change).length) this.saveBot(bot.id, bot.revision, change)
+    if (Object.keys(change).length) this.saveBot(bot.id, typeof p.expectedRevision === 'number' ? p.expectedRevision : bot.revision, change)
     return { ok: true, agentId: bot.id }
   }
   private async agentDelete(p: Fields): Promise<Fields> {
@@ -975,6 +1054,7 @@ export class HQHost {
       ...(chat.kind === 'job' ? { kind: 'cron' } : {}),
       ...(chat.label ? { label: chat.label } : {}),
       ...(chat.derived ? { derivedTitle: chat.derived } : {}),
+      ...(chat.project ? { projectId: chat.project } : {}),
       ...(choice ? modelFields(choice) : {}),
       ...(chat.model ? { modelOverride: chat.model } : {}),
       thinkingLevel: wireEffort(choice?.effort),
@@ -1063,7 +1143,7 @@ export class HQHost {
       const options = this.chatOptions(p, by)
       this.store.tx(() => {
         const made = this.chat({ key, agentId: bot.id }, true)
-        this.store.saveChat(made.sid, { ...options, extra })
+        this.store.saveChat(made.sid, { ...options, ...this.projects.place(p.projectId, made.kind), extra })
       })
       this.changed({ sid: key, bot: bot.id }, 'create')
     }
@@ -1072,13 +1152,13 @@ export class HQHost {
   private sessionPatch(p: Fields, by?: Caller): Fields {
     const chat = this.chat(p)
     // Other settings were left out. Saying that they were saved would be wrong.
-    if (by && !['label', 'archived', 'pinned', 'model', 'unread'].some((name) => p[name] !== undefined)) throw invalid('This setting can’t be changed on your phone.')
+    if (by && !['label', 'archived', 'pinned', 'model', 'unread', 'thinkingLevel', 'icon', 'color', 'snoozedUntil', 'projectId'].some((name) => p[name] !== undefined)) throw invalid('This setting can’t be changed on your phone.')
     // Its words would reach a Bot that never asks.
-    if (p.label !== undefined || p.model !== undefined) by?.check(chat.bot, chat.sid)
+    if (p.label !== undefined || p.model !== undefined || p.thinkingLevel !== undefined) by?.check(chat.bot, chat.sid)
     this.checkVersion(chat, p)
     const known = new Set([
       'key', 'sessionKey', 'agentId', 'sessionId', 'expectedSessionId', 'expectedLifecycleRevision', 'expectedMarkedUnreadAt',
-      'label', 'model', 'thinkingLevel', 'archived', 'pinned', 'unread', 'icon', 'color', 'category', 'snoozedUntil',
+      'label', 'model', 'thinkingLevel', 'archived', 'pinned', 'unread', 'icon', 'color', 'category', 'snoozedUntil', 'projectId',
     ])
     if (Object.keys(p).some((key) => !known.has(key))) throw invalid('This setting isn’t available for this chat.')
     const change = this.chatOptions(p, by)
@@ -1088,6 +1168,7 @@ export class HQHost {
       change.archived = p.archived === true
     }
     if (p.pinned !== undefined) change.pinned = p.pinned === true
+    Object.assign(change, this.projects.place(p.projectId, chat.kind))
     if (p.unread !== undefined) {
       // Reading a chat here must not clear a newer mark from another window.
       if (p.unread !== true && p.expectedMarkedUnreadAt !== undefined && (p.expectedMarkedUnreadAt ?? 0) !== chat.unreadAt)
@@ -1114,12 +1195,13 @@ export class HQHost {
     if (chat.kind === 'main') throw invalid('A Bot’s main chat can’t be deleted. Reset it instead.')
     this.checkVersion(chat, p)
     let notRead: string[] = []
-    await this.holding([chat.sid], async (lost) => {
+    await this.emptying(chat, by, async (lost) => {
       this.forget(chat.sid)
       this.store.removeChat(chat.sid, (notRead = lost), this.now())
+      // Before anyone can send here again, or their new file would go too.
+      await this.removeAttachments(chat)
     })
     this.changed(chat, 'delete', { reason: 'deleted', notRead })
-    await this.removeAttachments(chat)
     return { ok: true, key: chat.sid, deleted: true }
   }
   private async sessionReset(p: Fields, by?: Caller): Promise<Fields> {
@@ -1127,26 +1209,40 @@ export class HQHost {
     by?.check(chat.bot, chat.sid)
     this.checkVersion(chat, p)
     let notRead: string[] = []
-    await this.holding([chat.sid], async (lost) => {
+    await this.emptying(chat, by, async (lost) => {
       this.forget(chat.sid)
       this.store.resetChat(chat.sid, this.now(), (notRead = lost))
+      await this.removeAttachments(chat)
     })
     this.changed(chat, 'reset', {
       reason: 'startedOver', sessionId: this.store.getChat(chat.sid)?.sessionId, previousSessionId: chat.sessionId, notRead,
     })
-    await this.removeAttachments(chat)
     return { ok: true, key: chat.sid, reset: true, entry: this.sessionRow(this.store.getChat(chat.sid)!) }
   }
   private held(sid: string) {
     return this.locked.has(sid) || this.locked.has(botLock(/^agent:([^:]+):/.exec(sid)?.[1] ?? ''))
   }
   /** Stops what these chats are doing and keeps new messages out until `work` is done. It gets the messages nobody read. */
-  private async holding(sids: string[], work: (lost: string[]) => Promise<void>) {
+  private holding(sids: string[], work: (lost: string[]) => Promise<void>) {
+    return this.locking(sids, async () => work((await Promise.all(sids.map((sid) => this.stopChat(sid)))).flat()))
+  }
+  /** The same for one chat that a phone may have asked about. */
+  private emptying(chat: StoredChat, by: Caller | undefined, work: (lost: string[]) => Promise<void>) {
+    return this.locking([chat.sid], async () => {
+      // A phone can be removed, or lose this Bot, while the reply stops. Then what others sent here still waits.
+      const unread = by ? await this.stopReply(chat.sid) : []
+      by?.here()
+      by?.check(chat.bot, chat.sid)
+      return work([...new Set([...unread, ...(await this.stopChat(chat.sid))])])
+    })
+  }
+  /** Keeps new messages out of these chats until `work` is done. */
+  private async locking<T>(sids: string[], work: () => Promise<T>): Promise<T> {
     if (sids.some((sid) => this.locked.has(sid))) throw changedChat()
     for (const sid of sids) this.locked.add(sid)
     try {
       await Promise.allSettled(sids.map((sid) => this.sending.get(sid)))
-      await work((await Promise.all(sids.map((sid) => this.stopChat(sid)))).flat())
+      return await work()
     } finally {
       for (const sid of sids) this.locked.delete(sid)
       this.pump()
@@ -1165,14 +1261,26 @@ export class HQHost {
     }
     return [...waiting, ...(active?.runs ?? [])].flatMap(({ run, job }) => (job || this.store.getRun(run)?.heard ? [] : [run]))
   }
+  /** Ends the reply under way and leaves what waits where it is. Returns the messages it was given and never read. */
+  private async stopReply(sid: string): Promise<string[]> {
+    const active = this.active.get(sid)
+    if (!active) return []
+    this.halt(active, 'stopped')
+    await active.done
+    return active.runs.flatMap(({ run, job }) => (job || this.store.getRun(run)?.heard ? [] : [run]))
+  }
   private unreadFiles(sid: string) {
     return join(this.deps.dir, 'unread-files', sha(sid).slice(0, 24))
   }
   private forget(sid: string) {
     this.quietly(() => rmSync(this.unreadFiles(sid), { recursive: true, force: true }))
+    this.forgetAnswers(sid)
+    for (const provider of this.store.resumeProviders(sid)) this.deps.drivers.get(provider)?.release?.(sid)
+  }
+
+  private forgetAnswers(sid: string) {
     this.remembered.delete(sid)
     this.web.delete(sid)
-    for (const provider of this.store.resumeProviders(sid)) this.deps.drivers.get(provider)?.release?.(sid)
   }
 
   // --------------------------------------------------------------- History
@@ -1210,6 +1318,7 @@ export class HQHost {
       const gone = this.store.goneRun(id, sid)
       return gone && {
         runId: id, state: gone.read ? 'consumed' : 'cancelled', queued: false, ...(gone.read ? {} : { cancelled: true }), code: 'CHAT_GONE', reason: gone.reason,
+        ...(gone.change ? { change: gone.change } : {}),
       }
     }
     const receipts = wanted.length
@@ -1238,9 +1347,38 @@ export class HQHost {
       defaults: bot?.model
         ? { ...modelFields(bot.model), contextWindow: this.known(bot.model)?.context ?? null }
         : {},
-      ...(active ? { inFlightRun: { runId: active.run.run, text: written(active), startedAt: active.started, ...(active.above ? { above: active.above.text } : {}) } } : {}),
+      ...(active ? { inFlightRun: { runId: active.run.run, text: written(active), startedAt: active.started, ...(active.above ? { above: active.above.text } : {}),
+        ...this.stepsSoFar(active),
+        // Only what was sent, so that the next piece goes on from here.
+        ...(active.step.thinking.told ? { thinking: active.step.thinking.text.slice(0, active.step.thinking.told) } : {}) } } : {}),
       inputReceipts: receipts,
     }
+  }
+  /**
+   * The steps of the reply under way that the page leaves out, as they will be in it. A call that still runs has no
+   * result. The present step's thinking is left out, because `thinking` has it. When they are too many, the newest are in.
+   */
+  private stepsSoFar({ run, above, step }: Active): { steps?: Fields[] } {
+    const groups: Fields[][] = []
+    for (const row of this.store.runMessages(run.sid, run.run)) {
+      if (row.role === 'user' || row.seq <= (above?.seq ?? 0)) continue
+      const { thinking: _thinking, ...rest } = row
+      const present = row.id === step.saved?.id
+      const messages = this.wireRows(present ? rest : row, new Map())
+      if (present) for (const one of messages) one.__openclaw = { ...record(one.__openclaw), present }
+      if (row.role === 'assistant' || !groups.length) groups.push(messages)
+      else groups.at(-1)!.push(...messages)
+    }
+    let rows = 0
+    let size = 0
+    const first = groups.findLastIndex((messages) => {
+      rows += messages.length
+      size += Buffer.byteLength(JSON.stringify(messages))
+      return rows > limits.liveRows || size > limits.liveSteps
+    })
+    // The newest step always comes, whatever its size.
+    const steps = groups.slice(Math.min(first + 1, groups.length - 1)).flat()
+    return steps.length ? { steps } : {}
   }
   /** What a person sent that has no place in the chat yet, as the rows it will become. */
   private unplaced(sid: string): HostMessage[] {
@@ -1249,7 +1387,7 @@ export class HQHost {
       .map((run, i) => ({ ...this.userRow(run), seq: seq + 1 + i }))
   }
   /** Pictures small enough to show, by path. When they are too many, the newest are in. */
-  private async pictures(rows: HostMessage[], phone: boolean) {
+  private async pictures(rows: Pick<HostMessage, 'files'>[], phone: boolean) {
     const found: Pictures = new Map()
     let room = phone ? phonePictures : 24 * MiB
     if (phone) {
@@ -1276,6 +1414,12 @@ export class HQHost {
     }
     return found
   }
+  /** What windows and phones are shown of files that are sent once more. */
+  private async shown(files: HostFile[]): Promise<Pictures> {
+    if (!files.length) return new Map()
+    const [large, small] = await Promise.all([this.pictures([{ files }], false), this.smaller(files)])
+    return new Map(files.map(({ path }) => [path, { ...large.get(path), small: small.get(path) }]))
+  }
   private wireRows(row: HostMessage, pictures: Pictures, waiting = false): Fields[] {
     const meta = (id = row.id) => ({ seq: row.seq, id, runId: row.run })
     const base = { timestamp: row.at }
@@ -1297,7 +1441,7 @@ export class HQHost {
           role: 'user',
           content: [...(row.text ? [{ type: 'text', text: row.text }] : []), ...files],
           idempotencyKey: row.run,
-          __openclaw: { ...meta(), idempotencyKey: row.run, sent: { id: row.run, ...(waiting ? { waiting } : {}) } },
+          __openclaw: { ...meta(), idempotencyKey: row.run, sent: { id: row.run, ...(waiting ? { waiting, ...(this.store.getRun(row.run)?.phone ? { phone: true } : {}) } : {}) } },
         },
       ]
     }
@@ -1315,11 +1459,12 @@ export class HQHost {
       ]
     // Clients draw a row's steps above its text, but the text came first. So each part is a message of its own.
     const parts: Fields[] = []
+    const thinking = row.thinking ? [{ type: 'thinking', thinking: row.thinking }] : []
     if (row.text.trim())
       parts.push({
         ...base,
         role: 'assistant',
-        content: [{ type: 'text', text: row.text }],
+        content: [...thinking, { type: 'text', text: row.text }],
         ...(row.usage ? { usage: wireUsage(row.usage) } : {}),
         __openclaw: meta(),
       })
@@ -1327,7 +1472,10 @@ export class HQHost {
       parts.push({
         ...base,
         role: 'assistant',
-        content: row.calls.map((call) => ({ type: 'toolCall', id: call.id, name: call.name, arguments: call.input })),
+        content: [
+          ...(parts.length ? [] : thinking),
+          ...row.calls.map((call) => ({ type: 'toolCall', id: call.id, name: call.name, arguments: call.input })),
+        ],
         __openclaw: meta(row.id + ':calls'),
       })
     if (row.ended === 'failed' || row.ended === 'interrupted')
@@ -1427,7 +1575,7 @@ export class HQHost {
     }
     // Its chat is gone, but the Bot had read it. Saying “not sent” would make the person send it twice.
     const gone = this.store.goneRun(id, sid)
-    if (gone?.read) throw chatGone(gone.reason, true)
+    if (gone?.read) throw chatGone(gone.reason, true, gone.change)
     if (this.held(sid)) throw changedChat()
     // Before the chat is made, and again below: access can be raised while files are saved.
     by?.check(botOf(sid), sid)
@@ -1648,21 +1796,10 @@ export class HQHost {
       return { name: item.fileName, mime, image, bytes }
     })
     const bot = this.bot(chat.bot)
-    const [folder, ...parts] = this.attachmentPath(chat)!
     this.checkBotFolder(bot)
     const saved: HostFile[] = []
     try {
-      let dir = folder
-      for (const part of parts) {
-        dir = join(dir, part)
-        await mkdir(dir, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
-          if (error.code !== 'EEXIST') throw error
-        })
-        // A Bot can write here. A link would lead the person's files somewhere else.
-        if (!(await lstat(dir)).isDirectory()) throw Error('Not a folder')
-        // Attachments don't belong in the person's own project history.
-        if (part === '.hq') await writeFile(join(dir, '.gitignore'), '*\n', { flag: 'wx', mode: 0o600 }).catch(() => {})
-      }
+      const dir = await this.attachmentFolder(chat)
       const used = new Set(readdirSync(dir).map((name) => name.toLowerCase()))
       for (const file of ready) {
         const name = safeFileName(file.name, used)
@@ -1677,10 +1814,26 @@ export class HQHost {
       throw new HostError('UNAVAILABLE', 'HQ couldn’t save these files in the Bot’s folder. Check the folder and this Mac’s free space.')
     }
   }
+  private async attachmentFolder(chat: Pick<StoredChat, 'sid' | 'bot'>) {
+    const [folder, ...parts] = this.attachmentPath(chat)!
+    this.checkBotFolder(this.bot(chat.bot))
+    let dir = folder
+    for (const part of parts) {
+      dir = join(dir, part)
+      await mkdir(dir, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'EEXIST') throw error
+      })
+      // A Bot can write here. A link would lead the person's files somewhere else.
+      if (!(await lstat(dir)).isDirectory()) throw Error('Not a folder')
+      // Attachments don't belong in the person's own project history.
+      if (part === '.hq') await writeFile(join(dir, '.gitignore'), '*\n', { flag: 'wx', mode: 0o600 }).catch(() => {})
+    }
+    return dir
+  }
   private async dropFiles(files: HostFile[]) {
     for (const file of files) await rm(file.path, { force: true }).catch(() => {})
   }
-  private async removeAttachments(chat: StoredChat) {
+  private async removeAttachments(chat: Pick<StoredChat, 'sid' | 'bot'>) {
     const path = this.attachmentPath(chat)
     if (!path) return
     try {
@@ -1735,7 +1888,10 @@ export class HQHost {
   }
   private cancel(run: StoredRun) {
     this.store.saveRun(run.run, { state: 'cancelled', ended: this.now() })
-    const chat = this.store.getChat(run.sid)
+    this.calledOff(run, this.store.getChat(run.sid))
+  }
+  /** Everyone who waits for this message hears that nothing will come. */
+  private calledOff(run: StoredRun, chat?: StoredChat) {
     this.emit('chat', {
       runId: run.run, sessionKey: run.sid, agentId: chat?.bot, sessionId: chat?.sessionId, seq: this.count(run.run) + 1,
       state: 'aborted', message: assistant(''),
@@ -2032,7 +2188,7 @@ export class HQHost {
     const told = (summary: string) =>
       botInstructions({
         name: bot.name, instructions: bot.instructions, memory: this.store.getBot(bot.id)?.memory ?? bot.memory, about: this.store.about(),
-        skills: skills?.text, folder: bot.folder, access: bot.access, now: this.now(), summary,
+        skills: skills?.text, folder: bot.folder, access: bot.access, app: isApp(choice.provider), now: this.now(), summary,
       })
 
     if (isApp(choice.provider)) {
@@ -2123,6 +2279,8 @@ export class HQHost {
     return this.store
       .messages(chat.sid, after, before.seq)
       .filter((row) => !row.id.startsWith(noticeRow) && !refused.has(row.run) && (row.role !== 'assistant' || row.text.trim() || row.calls?.length))
+      // What a Bot thought is for the person. No model gets it back.
+      .map(({ thinking: _thinking, ...row }) => row)
   }
   /** The end of a run, or of our patience with one that was stopped. */
   private async settled(run: DriverRun, signal: AbortSignal, active: Active): Promise<DriverEnd> {
@@ -2253,6 +2411,7 @@ export class HQHost {
     this.emit('chat', { ...this.about(active), ...fields })
   }
   private toolEvent(active: Active, data: Fields) {
+    this.tellThinking(active)
     this.emit('agent', { ...this.about(active), stream: 'tool', data })
   }
   private about(active: Active) {
@@ -2377,7 +2536,23 @@ export class HQHost {
         return
       case 'thinking':
         active.touched = true
+        if (!event.delta) return
+        // Words that came before it are shown before it.
+        if (active.delta) this.flush(active)
+        if (active.step.calls.length || active.step.native !== undefined) this.nextStep(active)
+        addThinking(active.step.thinking, event.delta)
+        if (active.step.thinking.text.length > active.step.thinking.told) active.thought ??= setTimeout(() => this.tellThinking(active), 150)
     }
+  }
+  /** Pieces of a moment go out together. Always ahead of the words, step or end that follows them. */
+  private tellThinking(active: Active) {
+    clearTimeout(active.thought)
+    active.thought = undefined
+    const { thinking } = active.step
+    const delta = thinking.text.slice(thinking.told)
+    if (!delta || active.over) return
+    thinking.told = thinking.text.length
+    this.emit('agent', { ...this.about(active), stream: 'thinking', data: { delta } })
   }
   private wrote(active: Active) {
     // Many small pieces become one update, since each carries the whole text.
@@ -2396,6 +2571,7 @@ export class HQHost {
     clearTimeout(active.delta)
     active.delta = undefined
     if (active.over) return
+    this.tellThinking(active)
     const text = written(active)
     if (text === active.sent) return
     const more = text.startsWith(active.sent)
@@ -2407,6 +2583,7 @@ export class HQHost {
     const { step, run, provider, model } = active
     const row = {
       text: step.text,
+      ...(step.thinking.text.trim() ? { thinking: step.thinking.text.trim() } : {}),
       ...(step.calls.length ? { calls: step.calls.map((call) => ({ ...call })) } : {}),
       ...(step.native !== undefined && provider && model ? { native: { provider, model, content: step.native } } : {}),
       ...(ended ? { ended } : {}),
@@ -2423,9 +2600,13 @@ export class HQHost {
   }
   private nextStep(active: Active) {
     const { step } = active
-    if (step.text.trim() || step.calls.length) this.saveStep(active)
+    const kept = step.text.trim() || step.calls.length
+    if (kept) {
+      this.tellThinking(active)
+      this.saveStep(active)
+    }
     if (step.text.trim()) active.steps.push(step.text.trimEnd())
-    active.step = newStep()
+    active.step = newStep(kept ? undefined : carryThinking(step.thinking))
     if (!active.open.size) this.placeTaken(active)
   }
 
@@ -2457,6 +2638,7 @@ export class HQHost {
       return false
     }
     clearTimeout(active.delta)
+    clearTimeout(active.thought)
     clearTimeout(active.partial)
     this.unwatch(active)
     this.denyAll(chat.sid)

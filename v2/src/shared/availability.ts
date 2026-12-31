@@ -32,6 +32,14 @@ export function clawLook(host?: HostInfo) {
   return isOpenClaw(host) && !isHQ(host)
 }
 
+/** OpenClaw arranges chats its own way: Pinned, Needs you, Snoozed, Recent. HQ's own Bots use the Hermes list. */
+export const clawList = clawLook
+
+/** Projects hold chats of several Bots. OpenClaw has none, and an older HQ on the Mac does not have them yet. */
+export function hasProjects(host?: HostInfo) {
+  return !clawList(host) && (!isHQ(host) || !!host?.hqCan?.projects)
+}
+
 export function canOpenPreference(host: HostInfo | undefined, tab: string) {
   if (tab === 'Device Access') return host?.platform === 'darwin' && !isOpenClaw(host)
   // An iPhone or iPad uses the Bots that HQ runs on a Mac.

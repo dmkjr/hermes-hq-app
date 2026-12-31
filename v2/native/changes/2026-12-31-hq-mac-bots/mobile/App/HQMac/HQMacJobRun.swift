@@ -5,7 +5,7 @@ import UIKit
 extension JobDetailModel {
     /// True: the job runs on the Mac, and the tap was answered here.
     func openedOnMac(_ run: CronRun, job: CronJob, on navigation: UINavigationController) -> Bool {
-        guard store.editsOnMac, let services else { return false }
+        guard store.onMac, let services else { return false }
         guard let key = run.ocSessionKey, !key.isEmpty else { return true }
         let session = SessionSummary(id: key, profile: job.owner, title: store.title(job), preview: nil,
                                      lastActive: run.lastActive.map { Date(timeIntervalSince1970: $0) }, source: "cron",

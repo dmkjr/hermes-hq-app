@@ -31,6 +31,7 @@ import { allowedWhileWorking, checkListed } from '../src/shared/sessionReview'
 import type {
   Bot,
   Chat,
+  ChatProject,
   DesktopEvent,
   Message,
   Ops,
@@ -39,6 +40,7 @@ import type {
   Question,
   Receipt,
   RpcName,
+  HostInfo,
 } from '../src/shared/types'
 import type {
   CanonicalSessionListRow,
@@ -48,6 +50,8 @@ import type { Files } from './files'
 import type { Upload } from './uploads'
 import type { Recovery } from './recovery'
 import { recoveryKind } from '../src/shared/timeline'
+import { hqCan } from '../src/shared/hqCan'
+import { waitingFrom } from '../src/shared/hqSending'
 
 type Decision = ReturnType<typeof decisionInfo>
 
@@ -142,6 +146,39 @@ function usage(value: unknown): Usage | undefined {
 }
 // Pagination counts gateway records, not the number of bubbles they produce.
 // OpenClaw row IDs stay in the entry: namespace to avoid exposing Hermes rewind.
+/**
+ * The steps of a reply under way as rows that its next events go on with, and how much of its text stands among them.
+ * What was said before steps that are too old to be listed is drawn above them.
+ */
+function soFar(pending: Fields, rows: Message[]): { rows: Message[]; said: number } {
+  const run = label(pending.runId)
+  const text = textOf(pending)
+  const above = string(pending.above).length
+  // As the text has them, before anything is taken out for show.
+  const written = new Map(list(pending.steps).map(record).map((message) => [
+    'entry:claw:' + label(record(message.__openclaw).id),
+    list(message.content).map(record).filter((part) => part.type === 'text').map((part) => string(part.text)).join('').trim(),
+  ]))
+  let said = above
+  let lead = ''
+  let words = false
+  const live = rows.map((row): Message => {
+    if (row.role === 'tool') {
+      const { outcomeUnavailable, ...rest } = row
+      return { ...rest, run, id: 'tool:' + run + ':' + (row.callId || row.id), ...(outcomeUnavailable ? { pending: true } : {}) }
+    }
+    const own = written.get(row.id)
+    const at = own ? text.indexOf(own, said) : -1
+    if (own && at >= 0) {
+      if (!words) lead = text.slice(above, at).trim()
+      words = true
+      said = at + own.length
+    }
+    return { ...row, run }
+  })
+  if (lead) live.unshift({ id: 'entry:claw:' + run + ':before', role: 'assistant', text: lead, time: live[0].time, run })
+  return { rows: live, said }
+}
 function transcript(data: Fields, offset: number, byMessage: Map<string, unknown[]>, failed: (row: Fields) => string): Page {
   if (!Array.isArray(data.messages)) throw Error('OpenClaw couldn’t load this conversation.')
   const rows: Message[] = []
@@ -349,6 +386,8 @@ export class OpenClawChat {
   private policy: Fields = {}
   private methods = new Set<string>()
   private granted?: Set<string>
+  /** What HQ's own Bots offer in chats. Never set for OpenClaw. */
+  can?: HostInfo['hqCan']
   private recentEvents: ({ id: number; name: string; at: number; raw?: Fields; payload?: unknown } | undefined)[] =
     new Array(MAX_RECENT_EVENTS)
   private recentHead = 0
@@ -368,7 +407,7 @@ export class OpenClawChat {
   private questionVersion=0
   private gatewayListCache = new Map<string, GatewayListCacheEntry>()
   protected approvals = new Map<string, { chat: Session; kind:ApprovalFamily; question: Question; revision?: string }>()
-  private finished = new Set<string>()
+  protected finished = new Set<string>()
   private summaries?: { until: number; request: Promise<Fields> }
   private rosterFlight?: { directory: boolean | 'words'; promise: Promise<Bot[]>; stale?: true; next?: Promise<Bot[]> }
   private forksCache?: { store: OpenClawChat['forks']; data: Record<string, string>; hasFile: boolean }
@@ -377,7 +416,7 @@ export class OpenClawChat {
   readonly analytics = new ClawAnalytics()
   private epoch = randomUUID()
   private wireScope: object = {}
-  private ticket = 0
+  protected ticket = 0
   private rosterVersion = 0
 
   constructor(
@@ -603,7 +642,7 @@ export class OpenClawChat {
       this.hasProfile(profile) && this.owned(profile, sid) && chat?.profile === profile && chat.revision > 0
     )
   }
-  private bot(profile: string) {
+  protected bot(profile: string) {
     const bot = this.bots.get(profile)
     if (!bot || !this.wire?.ready) throw Error('Reconnect to OpenClaw and select an available Bot.')
     return bot
@@ -792,7 +831,7 @@ export class OpenClawChat {
       if (!profile || !this.bots.has(profile) || !this.owned(profile, sid)) continue
       if (!visibleLinkedChat(row, profile) || hidden(row) || sessionWake(row) > Date.now()) continue
       const group = groups.get(profile) ?? []
-      group.push(sessionRow(row, sid === this.bots.get(profile)?.session))
+      group.push(this.listed(row, sid === this.bots.get(profile)?.session))
       groups.set(profile, group)
     }
     const rows: SidebarBatch['rows'] = new Map()
@@ -829,7 +868,11 @@ export class OpenClawChat {
     return rev
   }
 
-  private rememberEntry(sid: string, row: Fields) {
+  /** A chat as the lists show it. */
+  protected listed(row: Fields, main: boolean): Listed {
+    return sessionRow(row, main)
+  }
+  protected rememberEntry(sid: string, row: Fields) {
     this.entries.delete(sid)
     this.entries.set(sid, row)
     while (this.entries.size > MAX_ENTRIES) {
@@ -905,6 +948,7 @@ export class OpenClawChat {
     this.greeting = {protocol:typeof hello.protocol==='number'?hello.protocol:undefined,server:string(record(hello.server).version)||undefined,
       method:string(granting.method)||undefined,role:string(granting.role)||undefined,tick:typeof tick==='number'&&Number.isFinite(tick)?tick:undefined}
     this.methods = new Set(list(record(hello.features).methods).map(string))
+    this.can = this.anytime ? hqCan(hello.features) : undefined
     const scopes = record(hello.auth).scopes
     this.granted=Array.isArray(scopes)?new Set(scopes.map(string)):undefined
     const legacyOrAdmin = !Array.isArray(scopes) || scopes.includes('operator.admin')
@@ -1086,7 +1130,7 @@ export class OpenClawChat {
       // The full list keeps a snoozed chat, marked with its wake time, for the Snoozed section.
       const asleep = sid !== bot.session && sessionWake(row)>Date.now()
       if (asleep && !search && (linked || live || scope === 'unread' || scope === 'pinned')) continue
-      const info = sessionRow(row, sid === bot.session)
+      const info = this.listed(row, sid === bot.session)
       if (
         (live && !info.running) ||
         (scope === 'unread' && !info.unread) ||
@@ -1102,7 +1146,7 @@ export class OpenClawChat {
     for(const [sid,match] of snippets){
       const prior=this.entries.get(sid)
       const row={...match,...(wrongAgent(prior?.agentId,profile)?{}:prior),key:sid}
-      const info=sessionRow(row,sid===bot.session)
+      const info=this.listed(row,sid===bot.session)
       info.preview=string(match.preview)
       if(!title(row)&&sid!==bot.session){
         info.title=info.preview
@@ -1144,7 +1188,7 @@ export class OpenClawChat {
       throw Error(changed)
     return data
   }
-  private async readPage(profile: string, sid: string, offset: number, chat?: Session) {
+  protected async readPage(profile: string, sid: string, offset: number, chat?: Session) {
     const method = 'session.reactions.list'
     const canRead = this.methods.has(method) && this.tools(profile).allows('read', method)
     const cached = offset > 0 ? chat?.reactions : undefined
@@ -1271,6 +1315,7 @@ export class OpenClawChat {
     const chat = this.session(profile, sid)
     const reading = (chat.reading = ++this.ticket)
     const start = chat.seq
+    const working = chat.run?.id
     try {
       const {data,page} = await this.readPage(profile,sid,0,chat)
       if (chat !== this.opened.get(sid) || chat.reading !== reading) throw Error(changed)
@@ -1311,16 +1356,30 @@ export class OpenClawChat {
       // Events delivered while the renderer is loading are replayed there.
       // Don't let a stale history response resurrect a run that just finished.
       const seq = chat.seq
-      if (seq === start) {
-        const pending = record(data.inFlightRun)
+      const pending = record(data.inFlightRun)
+      const now = label(pending.runId)
+      // HQ's own Bots run in this process, so what they say about a reply under way is newer than every event so far.
+      const newest = this.anytime && !!now && (!working || working === now) && (!chat.run || chat.run.id === now)
+      if (seq === start || newest) {
         const currentIds = list(info.activeRunIds)
         const run = label(pending.runId) || (currentIds.length === 1 ? label(currentIds[0]) : '')
         if (run && !this.finished.has(run)) {
           if (chat.run && chat.run.id !== run) this.finish(chat)
           const active = this.start(chat, run)
-          const text = textOf(pending)
-          // The page has what it said above a message it took up, and nothing of what it said since.
-          if (active && this.anytime) active.beforeTool = reply(string(pending.above), true).trimEnd() || undefined
+          let text = textOf(pending)
+          // The page has what it said above a message it took up, and `steps` what it said and did since.
+          if (active && this.anytime) {
+            const { rows, said } = soFar(pending, this.liveSteps(chat, pending))
+            page.rows.splice(waitingFrom(page.rows), 0, ...rows)
+            active.beforeTool = reply(text.slice(0, said), true).trimEnd() || undefined
+            if (rows.length && !text.slice(said).trim()) {
+              // Its words all stand above its last step. A new one starts a bubble of its own.
+              active.raw = text
+              active.shown = ''
+              active.cleaner?.reset()
+              text = ''
+            }
+          }
           if (active && text && text.startsWith(active.raw)) this.stream(chat, active, text, true)
         } else if (info.hasActiveRun === false && chat.run) this.finish(chat)
       }
@@ -1359,7 +1418,7 @@ export class OpenClawChat {
         running: !!chat.run,
         revision: chat.revision,
         generation: chat.generation,
-        seq: start,
+        seq: newest ? seq : start,
         epoch: this.epoch,
         ...selected,
         modelSession: true,
@@ -1379,6 +1438,11 @@ export class OpenClawChat {
       }
       throw error
     }
+  }
+
+  /** The rows of `inFlightRun.steps`, by the ids history has. */
+  protected liveSteps(_chat: Session, pending: Fields) {
+    return transcript({ messages: list(pending.steps) }, 0, new Map(), (row) => this.rowFailure(row)).rows
   }
 
   /** Which chat each fork made on this Mac came from. Some gateways leave it out of the list. */
@@ -1430,7 +1494,7 @@ export class OpenClawChat {
     return { sid: parent, main: false, title: listed ? sessionTitle(listed, false) : undefined }
   }
 
-  private async patch(profile: string, sid: string, changes: Fields) {
+  protected async patch(profile: string, sid: string, changes: Fields) {
     this.bot(profile)
     if (!this.writable) throw Error(readOnly)
     const listed = this.entries.get(sid)
@@ -1471,7 +1535,7 @@ export class OpenClawChat {
     if (listed) {
       const row = this.entries.get(sid)
       if (!row || (row.archived && archived !== true) || this.opened.get(sid)?.run) throw Error(changed)
-      checkListed(listed, sessionRow(row, false))
+      checkListed(listed, this.listed(row, false))
     }
     await this.patch(profile, sid, { label: title.trim() })
     return title.trim()
@@ -1481,7 +1545,7 @@ export class OpenClawChat {
     const chat = this.opened.get(sid)
     const row = this.entries.get(sid)
     if (sid === this.bot(profile).session || chat?.run && !allowedWhileWorking(action) || !row) throw Error(changed)
-    checkListed(q.listed, sessionRow(row, false), action)
+    checkListed(q.listed, this.listed(row, false), action)
     const patch =
       action === 'archive' || action === 'restore'
         ? { archived: action === 'archive' }
@@ -1719,13 +1783,19 @@ export class OpenClawChat {
     this.rememberEntry(sid, { ...response, ...choice })
     return created
   }
+  /** What makes a new chat start in a project. */
+  protected placed(project?: ChatProject): Fields {
+    if (project) throw Error(unavailable)
+    return {}
+  }
   /** Open the chat a draft is for before its first message, so its own settings have somewhere to live. */
   async startChat({ profile, id, fresh, project }: Ops['startChat'][0]): Promise<Ops['startChat'][1]> {
     const bot = this.bot(profile)
     if (!this.writable) throw Error(readOnly)
-    if (!/^[\w-]{8,128}$/.test(id) || project) throw Error(unavailable)
+    if (!/^[\w-]{8,128}$/.test(id) || (project && fresh !== true)) throw Error(unavailable)
+    const place = this.placed(project)
     const sid = fresh === true ? 'agent:' + profile + ':hq-' + id.toLowerCase() : bot.session!
-    const chat = fresh === true ? await this.create(profile, sid, id) : this.chat(profile, sid, true)
+    const chat = fresh === true ? await this.create(profile, sid, id, place) : this.chat(profile, sid, true)
     this.summaries = undefined
     return { sid, revision: chat.revision, generation: chat.generation, modelSession: true }
   }
@@ -1738,9 +1808,11 @@ export class OpenClawChat {
     const text = this.memoText(input)
     if (!/^[\w.:-]{1,128}$/.test(id) || (!text.trim() && !input.files.length))
       throw Error('Write a message or add a file.')
-    if (input.seedThread || input.project || input.threadNote || input.page || input.roomThread || input.cardSource)
+    if (input.seedThread || input.threadNote || input.page || input.roomThread || input.cardSource)
       throw Error(unavailable)
+    const place = this.placed(input.project)
     const fresh = input.fresh && !input.sid
+    if (input.project && !fresh && !input.sid) throw Error(unavailable)
     const sid = fresh ? 'agent:' + profile + ':hq-' + id.toLowerCase() : input.sid || bot.session!
     const prior = fresh ? undefined : this.chat(profile, sid, true)
     const revision = prior?.revision
@@ -1782,7 +1854,7 @@ export class OpenClawChat {
           : {}
         if (this.bot(profile) !== bot) throw Error(changed)
         upload?.signal.throwIfAborted()
-        await this.create(profile, sid, id, choice)
+        await this.create(profile, sid, id, { ...choice, ...place })
       }
       chat = this.chat(profile, sid, true)
       if (this.anytime) {
@@ -1929,7 +2001,7 @@ export class OpenClawChat {
     this.publish(chat, 'message.start', {}, id)
     return run
   }
-  private finish(chat: Session) {
+  protected finish(chat: Session) {
     if (chat.run) {
       if (chat.run.flushTimer) {
         clearTimeout(chat.run.flushTimer)
@@ -1947,7 +2019,7 @@ export class OpenClawChat {
     run.beforeTool = undefined
     return text
   }
-  private flushStream(chat: Session, run: Run, restore = false) {
+  protected flushStream(chat: Session, run: Run, restore = false) {
     if (run.flushTimer) {
       clearTimeout(run.flushTimer)
       run.flushTimer = undefined
@@ -2020,7 +2092,7 @@ export class OpenClawChat {
     timer.unref?.()
     this.usageTimers.set(profile, { timer, accounts, pending: false })
   }
-  private event(name: string, payload: Fields) {
+  protected event(name: string, payload: Fields) {
     // Terminal output is high volume and belongs to its own window.
     if (name !== 'terminal.data' && /^[a-z][a-z0-9.-]{0,95}$/i.test(name)) {
       this.recentEvents[this.recentHead] = {

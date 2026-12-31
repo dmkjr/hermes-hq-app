@@ -88,6 +88,8 @@ export type BotEdit = Partial<
 }
 export type RoomFile = Required<Omit<W.GroupsAttachmentDownloadParams, 'profile'>>
 export interface Attachment {
+  /** A file in the list of one of HQ's own Bots. Its id is all a window needs. */
+  hqFile?: { profile: string; sid: string; id: string }
   taskFile?: import('./tasks').TaskFile
   memo?: import('./voiceMemo').Memo
   indexed?: import('./artifacts').ArtifactRef
@@ -633,10 +635,25 @@ export type HostInfo = {
     pluginBrowse: boolean
     pluginPages: boolean
   }
+  /** What HQ's own Bots can do in chats, once connected. Nothing here means the controls are left out. */
+  hqCan?: { projects: boolean; rewind: boolean; branch: boolean; files: boolean; thinking: boolean }
   account?: { user: string; provider: string }
   gatewayPrefill?: { address: string; name: string }
   zone: string
 }
+/** A file one of HQ's own Bots made, or that a chat with it names or was sent. */
+export type HQListedFile = {
+  id: string
+  sid: string
+  name: string
+  mime: string
+  size: number
+  at: number
+  kind: 'made' | 'named' | 'sent'
+  state: 'ok' | 'missing' | 'tooLarge'
+  picture: boolean
+}
+export type HQFileList = { files: HQListedFile[]; more: boolean }
 export type ChatRef = { profile: string; sid?: string }
 // `folder` starts the chat in the folder `key`, which nobody saved as a project.
 export type ChatProject = { id: string; name: string; key?: string; folder?: boolean }
@@ -942,8 +959,13 @@ export type Ops = import('./diagnostics').DiagnosticsOps &
     tileSnapshot: [import('./tiles').TileSnapshot, Uint8Array | undefined]
     artifactList: [import('./artifacts').ArtifactQuery, import('./artifacts').ArtifactResult]
     remotePreview: [import('./artifacts').ArtifactRef & Followed, FilePreview & { path: string }]
-    /** A file in the folder of a Bot that HQ runs, named in one of its chats. */
-    hqFile: [import('./artifacts').ArtifactRef & { action: 'preview' | 'reveal' }, (FilePreview & { path: string }) | undefined]
+    /** A file of a chat with a Bot that HQ runs: by its `id` in the chat's list, or by the path the chat names. */
+    hqFile: [
+      { profile: string; sid: string; path?: string; id?: string; action: 'preview' | 'reveal' },
+      (FilePreview & { path: string }) | undefined,
+    ]
+    /** The files of a chat, or of all chats of a Bot that HQ runs. */
+    hqFiles: [{ profile: string; sid?: string }, HQFileList]
     historyThumbnail: [{ ticket: string }, string | undefined]
     replyImage: [import('./artifacts').ArtifactRef, FilePreview | undefined]
     artifactPreview: [import('./artifacts').ArtifactRef & Followed, FilePreview & { path: string }]
@@ -1135,7 +1157,15 @@ export type Ops = import('./diagnostics').DiagnosticsOps &
     branch: [
       { profile: string; parent: string; id: string; title: string } & (
         | { kind?: 'reply'; row: number; expected?: string; fromQueue?: string; independent?: boolean }
-        | { kind: 'chat'; row?: number; generation: number; revision: number; archived?: boolean }
+        | {
+            kind: 'chat'
+            row?: number
+            /** HQ's own Bots: the message to copy up to, as `Message.id`. Without it, the whole chat. */
+            target?: string
+            generation: number
+            revision: number
+            archived?: boolean
+          }
       ),
       ReplyLink,
     ]
@@ -1165,8 +1195,24 @@ export type Ops = import('./diagnostics').DiagnosticsOps &
             revision: number
             generation: number
           }
+        | {
+            /** HQ's own Bots: edit a message, answer it again, or go back to before it. All in one step. */
+            action: 'revise'
+            way: 'edit' | 'again' | 'back'
+            /** `Message.id`. Left out only for `again`, which then means the newest reply. */
+            target?: string
+            /** `edit`: the new words. */
+            text?: string
+            /** `Message.run` of the newest message of the person this window shows that no longer waits. */
+            lastSent?: string
+            /** `edit` and `again`: a new UUID. The same one repeats a request whose answer was lost. */
+            id?: string
+            revision: number
+            generation: number
+          }
       ),
-      { revision: number; generation: number },
+      // `run` and `status` name the message sent by `edit` or `again`. `text` and `files` are what `back` took out.
+      { revision: number; generation: number; run?: string; status?: 'started' | 'queued'; text?: string; files?: string[] },
     ]
     searchMessages: [
       {

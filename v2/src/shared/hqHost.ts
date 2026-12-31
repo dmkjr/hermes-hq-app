@@ -50,8 +50,48 @@ export type HQBot = {
   /** Goes up on every save. A stale save is refused. */
   revision: number
 }
+/**
+ * HQ's own projects have no folder. Lists compare chats by folder, so each project gets a made-up one inside the app. It is
+ * never shown, opened or sent.
+ */
+const projectFolder = /^\/hq-projects\/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i
+export const hqProjectFolder = (id: string) => '/hq-projects/' + id
+/** The project a made-up folder stands for, or nothing for a real one. */
+export const hqProjectID = (path?: string | null) => projectFolder.exec(path ?? '')?.[1]
 /** Text a person and a Bot can both change. `revision` is a digest of `text`; a stale save is refused. */
 export type HQNotes = { text: string; revision: string; limit: number }
+
+/** A file of a chat: what its Bot made or named, and what the person sent. `id` says which one, and nothing about where it is. */
+export type HQChatFile = {
+  id: string
+  sessionKey: string
+  agentId: string
+  /** The row where it was last made, named or sent. */
+  messageId: string
+  name: string
+  mime: string
+  size: number
+  at: number
+  kind: 'made' | 'named' | 'sent'
+  picture: boolean
+  /** `tooLarge` is over 20 MiB. */
+  state: 'ok' | 'missing' | 'tooLarge'
+  /** How the Bot's text calls it, word for word, so that those words can open it. */
+  written: string[]
+  /** Only for windows on this Mac. */
+  path?: string
+}
+/** A skill as one Bot has it, for a phone. */
+export type HQChatSkill = {
+  name: string
+  description: string
+  on: boolean
+  /** On for every Bot, also those made later. */
+  everyone: boolean
+  scripts: boolean
+  revision: string
+  problem?: string
+}
 
 /** Which Bots may use a skill. `all` includes Bots made later. */
 export type HQSkillBots = 'all' | string[]

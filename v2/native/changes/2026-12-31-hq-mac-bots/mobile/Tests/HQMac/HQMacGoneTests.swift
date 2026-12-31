@@ -282,7 +282,7 @@ extension HQMacTests { @MainActor @Suite("When your Mac changed something meanwh
         let window = UIWindow(windowScene: scene)
         window.rootViewController = UINavigationController(rootViewController: screen)
         window.makeKeyAndVisible()
-        defer { window.isHidden = true }
+        defer { window.isHidden = true; window.rootViewController = nil }
         mac.event("exec.approval.requested", TalkingMac.request("ask-1", ["title": "Send an email", "always": true, "cwd": "", "notes": [],
                                                                          "description": .string(Self.email), "command": .string(Self.email)]))
         #expect(await BotsTest.waitUntil(.seconds(10)) { !window.descendants(HQMacApprovalCard.self).isEmpty })

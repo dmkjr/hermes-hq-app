@@ -35,6 +35,7 @@ async function read(
     if (!result.preview) throw Error('Reopen the attachment in Tasks.')
     return result.preview
   }
+  if (file.hqFile) return (await window.hq.call('hqFile', { ...file.hqFile, action: 'preview' }))!
   if (file.indexed) return window.hq.call('artifactPreview', { ...file.indexed, ...(follow || {}) })
   if (file.folderRef) return window.hq.call('folderPreview', file.folderRef)
   if (pin)

@@ -9,6 +9,21 @@ import './sessions.css'
 
 const labels = { edit: 'Edit and resend', regenerate: 'Regenerate reply', rewind: 'Rewind chat' }
 
+/** What happens to a chat of one of HQ's own Bots, and what does not. */
+function ownHint(action: TurnAction, count: number) {
+  return [
+    count > 1
+      ? uiText('This message and everything after it will be removed from the chat.')
+      : uiText('This message will be removed from the chat.'),
+    action === 'edit'
+      ? uiText('Your edited message will be sent in its place.')
+      : action === 'regenerate'
+        ? uiText('The same message will be sent again.')
+        : uiText('Its text goes back into the message box.'),
+    uiText('Files and other changes the Bot made stay as they are.'),
+  ].join(' ')
+}
+
 export function ReviseTurn({
   threadKey,
   mid,
@@ -22,7 +37,10 @@ export function ReviseTurn({
 }) {
   const [expected] = useState(() => get().threads[threadKey])
   const thread = useHQ((s) => s.threads[threadKey])
-  const boundary = expected && turnBoundary(expected, mid, action)
+  const own = !!useHQ((s) => s.host?.hqCan?.rewind)
+  const boundary = expected && turnBoundary(expected, mid, action, own)
+  // The same request again, after an answer that got lost, never sends the message twice.
+  const [request, newRequest] = useState(() => crypto.randomUUID())
   const [text, edit] = useState(boundary?.target.text ?? '')
   const [busy, working] = useState(false)
   const [error, fail] = useState('')
@@ -33,13 +51,13 @@ export function ReviseTurn({
     thread.revision !== expected.revision ||
     thread.generation !== expected.generation
       ? 'This conversation changed. Refresh it and review the turn again.'
-      : turnBlocker(thread)
+      : turnBlocker(thread, own ? action : undefined)
   const submit = async () => {
     if (busy || blocked) return
     working(true)
     fail('')
     try {
-      await reviseTurn(threadKey, mid, action, text, expected)
+      await reviseTurn(threadKey, mid, action, text, expected, undefined, request)
       close()
     } catch (e) {
       fail(errorText(e))
@@ -61,7 +79,7 @@ export function ReviseTurn({
           </button>
           <button
             className="primary"
-            disabled={busy || !!blocked || (action === 'edit' && !text.trim())}
+            disabled={busy || !!blocked || (action === 'edit' && !text.trim() && !(own && boundary?.target.files?.length))}
             onClick={() => void submit()}
           >
             {busy ? uiText("Updating…") : labels[action]}
@@ -80,12 +98,15 @@ export function ReviseTurn({
                 data-focus
                 value={text}
                 disabled={busy}
-                onChange={(e) => edit(e.target.value)}
+                onChange={(e) => {
+                  edit(e.target.value)
+                  newRequest(crypto.randomUUID())
+                }}
               />
             ) : (
               <p>{short(boundary.target.text || 'Message with attachments', 240)}</p>
             )}
-            <p className="hint">
+            {own ? <p className="hint">{ownHint(action, boundary.count)}</p> : <p className="hint">
               {uiText("Hermes will permanently remove")}{' '}
               {boundary.count === 1
                 ? 'this request'
@@ -97,7 +118,7 @@ export function ReviseTurn({
                   ? " " + uiText("The same request will be sent again.")
                   : ''}{' '}
               {uiText("This won’t undo actions already taken by tools.")}
-            </p>
+            </p>}
           </>
         )}
         {!busy && (error || blocked) && (

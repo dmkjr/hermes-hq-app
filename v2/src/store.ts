@@ -94,7 +94,7 @@ import {
 } from './shared/notifications'
 import { draftNotice, type ReadyDraft } from './shared/draftNotice'
 import { insertReceipt, restoreQuestion, withToolExplanation } from './shared/questions'
-import { slashTurn, turnBlocker, turnBoundary, type TurnAction } from './shared/sessionTurns'
+import { ownAgain, ownTarget, slashTurn, turnBlocker, turnBoundary, type TurnAction } from './shared/sessionTurns'
 import { rememberPages, usePages, closeTab, browserEvent, newTab, startPages, relinkBrowser } from './browser'
 import { pageCommand } from './pageCommands'
 import { clawWorkSection } from './shared/clawSections'
@@ -244,6 +244,8 @@ export type Modal =
   | 'library'
   | 'profile'
   | 'skills'
+  | 'newProject'
+  | 'chatFiles'
   | 'renameChat'
   | 'renameGatewayChat'
   | 'agent'
@@ -3291,6 +3293,8 @@ export async function loadChat(
         roomThread: payload.roomThread,
       })
     }
+    for (const [id, { sid, message }] of unsent)
+      if (sid === chat.sid && !restored.some((m) => m.id === id)) restored.push(message)
     let committed = false
     update(key, (old) => {
       if (isSuperseded()) {
@@ -3498,6 +3502,52 @@ export async function loadChat(
     }
   }
 }
+/** HQ's own Bots change a chat in one step: the message goes, and what replaces it is already sent. */
+async function reviseOwn(key: string, mid: string, action: TurnAction, text: string, thread: Thread, id: string) {
+  const reason = turnBlocker(thread, action)
+  if (reason) throw Error(reason)
+  if (!turnBoundary(thread, mid, action, true)) throw Error('Select a saved request in this conversation.')
+  const target = thread.rows.find((m) => m.id === mid)
+  if (action === 'edit' && !text.trim() && !target?.files?.length) throw Error('Enter a message before sending.')
+  const way = action === 'regenerate' ? 'again' : action === 'rewind' ? 'back' : 'edit'
+  let current = thread
+  let row = target
+  // A message sent since the chat was opened gets its lasting id when the chat is read again.
+  if (way !== 'again' && !ownTarget(row)) {
+    await loadChat(key, true)
+    current = get().threads[key]
+    row = current?.sid === thread.sid ? ownAgain(thread.rows, mid, current.rows) : undefined
+    if (!ownTarget(row) || current.revision === undefined || current.running)
+      throw Error('This conversation changed. Refresh it and review the turn again.')
+  }
+  const { profile, sid, revision, generation } = current
+  update(key, { submitting: true })
+  let result
+  try {
+    result = await window.hq.call('sessionAction', {
+      action: 'revise',
+      way,
+      profile,
+      sid: sid!,
+      ...(way === 'again' ? {} : { target: ownTarget(row) }),
+      ...(way === 'edit' ? { text: text.trim() } : {}),
+      ...(way === 'back' ? {} : { id }),
+      // One that was not sent is only here.
+      lastSent: current.rows.findLast((m) => m.role === 'user' && !m.waiting && !m.delivery && !!m.run)?.run,
+      revision: revision!,
+      generation,
+    })
+  } finally {
+    update(key, { submitting: false })
+    replay(key)
+  }
+  if (get().threads[key]?.sid !== sid) return
+  if (way === 'back') {
+    if (result.text && !get().threads[key].draft) setDraft(result.text, key)
+    if (result.files?.length) toast(uiText('Add these files again if you need them: ') + result.files.join(', '))
+  }
+  await loadChat(key, true)
+}
 export async function reviseTurn(
   key: string,
   mid: string,
@@ -3505,6 +3555,7 @@ export async function reviseTurn(
   text: string,
   expected: Pick<Thread, 'sid' | 'revision' | 'generation'>,
   command?: { count: number; retry: boolean; draft: string },
+  request: string = crypto.randomUUID(),
 ) {
   const thread = get().threads[key]
   if (
@@ -3522,6 +3573,7 @@ export async function reviseTurn(
     throw Error('Reconnect and finish any active work first.')
   if (command && (thread.draft !== command.draft || slashTurn(thread, command.count)?.target.id !== mid))
     throw Error('Review the command and the original draft again.')
+  if (get().host?.hqCan?.rewind) return reviseOwn(key, mid, action, text, thread, request)
   const reason = turnBlocker(command ? { ...thread, draft: '' } : thread)
   if (reason) throw Error(reason)
   const boundary = turnBoundary(thread, mid, action)
@@ -4271,6 +4323,40 @@ function clearSentDraft(id: string) {
 function forgetRetry(id: string) {
   clearSentDraft(id)
   retries.delete(id)
+  unsent.delete(id)
+}
+/** The last messages to HQ's own Bots, in case their chat is changed before they are read. */
+const accepted = new Map<string, { payload: Outgoing; time: number }>()
+/** Messages such a change took away. They stay in their chat, here only, until they are sent again or dismissed. */
+const unsent = new Map<string, { sid: string; message: Message }>()
+function notSent({ profile, sid, payload }: ChatFrame) {
+  const at = eventKey(profile, sid)
+  const thread = at ? get().threads[at] : undefined
+  const reason = string(payload.text)
+  for (const id of (Array.isArray(payload.runs) ? payload.runs : []).map(string)) {
+    const row = thread?.rows.find((m) => m.role === 'user' && (m.run ?? m.id) === id)
+    const known = accepted.get(id)
+    const sent = known?.payload ?? retries.get(id)
+    // After a restart only the bubble has the words. Its files have to be chosen again.
+    if ((!sent && !row) || removedSends.has(id)) continue
+    const files = sent?.files ?? (row?.files ?? []).map((f) => ({ ...f, missing: true }))
+    const send: Outgoing = { ...(sent ?? { profile, id, text: row!.text }), sid, files, fresh: false, outbox: undefined }
+    accepted.delete(id)
+    retries.set(id, send)
+    const message: Message = {
+      ...(row ?? {
+        role: 'user', time: known?.time ?? Date.now(), ...(voiceRecordMessage(send.text) ?? { text: requestText(send.text) }),
+      }),
+      id, run: id, files, waiting: undefined, delivery: 'failed', result: reason,
+    }
+    unsent.set(id, { sid, message })
+    if (at && thread?.sid === sid)
+      update(at, (t) => ({
+        ...t,
+        rows: row ? t.rows.map((m) => (m.id === row.id ? message : m)) : [...t.rows, message],
+      }))
+  }
+  if (at && at === get().key && reason) toast(reason)
 }
 const removedSends = new Set<string>()
 const openSends = new Set<string>()
@@ -4464,7 +4550,8 @@ function promoteDraft(key: string, from: Pick<Thread, 'profile' | 'draftTitle'>,
   const source: Thread = {
     ...finished,
     requested: sid,
-    projectId: (finished.draftProject?.folder ? undefined : finished.draftProject?.id) ?? finished.projectId,
+    // A chat with one of HQ's own Bots can move between projects, also from a phone. Its row says where it is.
+    projectId: isHQ(get().host) ? undefined : (finished.draftProject?.folder ? undefined : finished.draftProject?.id) ?? finished.projectId,
     draftProject: undefined,
     draftTitle: undefined,
   }
@@ -4774,6 +4861,7 @@ export async function send(
   if (selection) selection.admitted = true
   // Only the first dispatch takes the message out of the queue. A retry belongs to the recovery journal.
   retries.set(id, { ...payload, outbox: undefined })
+  unsent.delete(id)
   // A quiet validation is older than this send. Its eventual response
   // cannot replace the receipt, and deferred events belong to the send.
   if (!live && loading.delete(key)) reloadAfter.add(key)
@@ -4832,6 +4920,12 @@ export async function send(
       if (queuedSends.size > 100) queuedSends.delete(queuedSends.keys().next().value!)
     }
     if (withdrawnSends.has(id)) return
+    // Its chat was changed before this answer came.
+    if (unsent.has(id)) return clearSentDraft(id)
+    if (own && receipt.status !== 'unknown') {
+      accepted.set(id, { payload: { ...payload, sid: receipt.sid }, time: optimistic.time })
+      if (accepted.size > 50) accepted.delete(accepted.keys().next().value!)
+    }
     if (receipt.status !== 'unknown') {
       if (payload.seedThread && linked) setLink(linked[0], { seeded: false })
       if (note) for (const ref of note.refs) setLink(ref, { pendingNote: false })
@@ -6111,6 +6205,7 @@ export function receive(ev: DesktopEvent) {
     if (ev.state === 'online') resumeProfile(ev.profile)
     return
   }
+  if (ev.kind === 'chat' && ev.type === 'message.unsent') return notSent(ev)
   const key = eventKey(ev.profile, ev.sid)
   if (ev.kind === 'chat' && ev.type === 'process.finished') {
     const thread = key && get().threads[key]

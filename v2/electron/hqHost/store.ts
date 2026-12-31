@@ -1,12 +1,12 @@
-import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readSync } from 'node:fs'
-import { join } from 'node:path'
+import { chmodSync, closeSync, constants, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readSync, renameSync, rmSync, statSync, utimesSync } from 'node:fs'
+import { basename, dirname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { DatabaseSync, type SQLInputValue, type StatementSync } from 'node:sqlite'
 import type { HQAccess, HQBot, HQModelChoice, HQProviderID } from '../../src/shared/hqHost'
 import { HostError, type Fields, type HostFile, type HostMessage } from './types'
 
 /** Goes up with every change to the tables below. A newer file is refused. */
-export const storeVersion = 4
+export const storeVersion = 5
 
 export type StoredBot = HQBot & {
   /** The order Bots were made in. The first is the default. */
@@ -34,6 +34,8 @@ export type StoredChat = {
   effort: string
   archived: boolean
   pinned: boolean
+  /** The project it is in, or empty. */
+  project: string
   unreadAt: number
   /** Icon, colour, group and snooze. HQ keeps them and gives them back. */
   extra: Fields
@@ -84,7 +86,7 @@ export type StoredRun = {
   heard: boolean
 }
 /** A message whose chat was started over or deleted. */
-export type GoneRun = { run: string; read: boolean; reason: 'startedOver' | 'deleted' }
+export type GoneRun = { run: string; read: boolean; reason: 'startedOver' | 'deleted'; /** Only part of the chat went. */ change?: 'rewind' }
 export type Resume = { token: string; upto: number }
 
 /** What belongs to no single Bot, such as what the person wrote about themselves. */
@@ -92,6 +94,8 @@ const settings = 'CREATE TABLE settings(name TEXT PRIMARY KEY, value TEXT NOT NU
 /** Ids of messages from chats that are gone, so that a late question about one gets a true answer. */
 const goneRuns = `CREATE TABLE gone(run TEXT PRIMARY KEY, sid TEXT NOT NULL, read INTEGER NOT NULL, reason TEXT NOT NULL,
   at INTEGER NOT NULL) WITHOUT ROWID;`
+const projects = `CREATE TABLE projects(id TEXT PRIMARY KEY, name TEXT NOT NULL, created INTEGER NOT NULL, updated INTEGER NOT NULL);`
+const projectIndex = 'CREATE INDEX chats_project ON chats(project);'
 const schema = `
 CREATE TABLE bots(
   ord INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
@@ -106,8 +110,10 @@ CREATE TABLE chats(
   unread_at INTEGER NOT NULL DEFAULT 0, extra TEXT NOT NULL DEFAULT '{}', preview TEXT NOT NULL DEFAULT '',
   last_seq INTEGER NOT NULL DEFAULT 0, count INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL,
   updated INTEGER NOT NULL, resets INTEGER NOT NULL DEFAULT 0, summary TEXT NOT NULL DEFAULT '',
-  summary_upto INTEGER NOT NULL DEFAULT 0, named_by TEXT NOT NULL DEFAULT '');
+  summary_upto INTEGER NOT NULL DEFAULT 0, named_by TEXT NOT NULL DEFAULT '',
+  project TEXT NOT NULL DEFAULT '');
 CREATE INDEX chats_bot ON chats(bot, updated DESC);
+${projectIndex}
 CREATE TABLE messages(
   sid TEXT NOT NULL, seq INTEGER NOT NULL, id TEXT NOT NULL UNIQUE, run TEXT NOT NULL, role TEXT NOT NULL,
   at INTEGER NOT NULL, text TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(sid, seq)) WITHOUT ROWID;
@@ -126,7 +132,16 @@ CREATE TABLE resumes(
   upto INTEGER NOT NULL, PRIMARY KEY(sid, provider, model));
 ${settings}
 ${goneRuns}
+${projects}
 `
+/** What each version added, by the version that has it. A step runs once, for files older than it, and is never changed. */
+const steps: [number, string][] = [
+  [2, settings + ' CREATE INDEX IF NOT EXISTS messages_run ON messages(run);'],
+  [3, `ALTER TABLE runs ADD COLUMN phone TEXT NOT NULL DEFAULT '';`],
+  [4, `ALTER TABLE runs ADD COLUMN heard INTEGER NOT NULL DEFAULT 0; UPDATE runs SET heard=1 WHERE state IN ('done','steered');
+    ALTER TABLE chats ADD COLUMN named_by TEXT NOT NULL DEFAULT ''; ${goneRuns}`],
+  [5, `${projects} ALTER TABLE chats ADD COLUMN project TEXT NOT NULL DEFAULT ''; ${projectIndex}`],
+]
 type Row = Record<string, unknown>
 const text = (value: unknown) => (typeof value === 'string' ? value : '')
 const number = (value: unknown) => (typeof value === 'number' ? value : 0)
@@ -155,6 +170,43 @@ function headerVersion(path: string) {
   }
 }
 
+/** A copy still holds chats that the person deletes later, so none is kept for ever. */
+const keepCopies = 30 * 24 * 60 * 60_000
+/** The file as it was, for the day an upgrade turns out wrong. No connection may be open: closing a file drops SQLite's locks. */
+function keepCopy(path: string, version: number) {
+  const copy = `${path}.v${version}`
+  const part = copy + '.part'
+  try {
+    rmSync(part, { force: true })
+    copyFileSync(path, part, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE)
+    chmodSync(part, 0o600)
+    const now = new Date()
+    utimesSync(part, now, now)
+    const file = openSync(part, 'r+')
+    try {
+      fsyncSync(file)
+    } finally {
+      closeSync(file)
+    }
+    renameSync(part, copy)
+  } catch (error) {
+    rmSync(part, { force: true })
+    throw error
+  }
+}
+function dropOldCopies(path: string) {
+  try {
+    const dir = dirname(path)
+    for (const name of readdirSync(dir)) {
+      if (!name.startsWith(basename(path) + '.v') || !/\.v\d+$/.test(name)) continue
+      const copy = join(dir, name)
+      if (Date.now() - statSync(copy).mtimeMs > keepCopies) rmSync(copy, { force: true })
+    }
+  } catch {
+    // Tried again the next time HQ opens.
+  }
+}
+
 /** Bots, chats, rows and waiting messages, in one private file. Every write here is one transaction. */
 export class HostStore {
   readonly db: DatabaseSync
@@ -176,20 +228,30 @@ export class HostStore {
       // The header can lag behind a write-ahead log that an earlier crash left.
       const version = number(db.prepare('PRAGMA user_version').get()?.user_version)
       if (version > storeVersion) throw newer()
+      if (version && version < storeVersion) {
+        // What an earlier crash left beside the file belongs in the copy too.
+        const log = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get()
+        if (log?.busy) throw Error('busy')
+        db.close()
+        keepCopy(this.path, version)
+        db = new DatabaseSync(this.path)
+      }
       chmodSync(this.path, 0o600)
       db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA secure_delete=ON')
       if (!version) db.exec(`BEGIN IMMEDIATE; ${schema} PRAGMA user_version=${storeVersion}; COMMIT`)
       else if (version < storeVersion)
-        db.exec(`BEGIN IMMEDIATE; ${version < 2 ? settings + ' CREATE INDEX IF NOT EXISTS messages_run ON messages(run);' : ''}
-          ${version < 3 ? `ALTER TABLE runs ADD COLUMN phone TEXT NOT NULL DEFAULT '';` : ''}
-          ALTER TABLE runs ADD COLUMN heard INTEGER NOT NULL DEFAULT 0; UPDATE runs SET heard=1 WHERE state IN ('done','steered');
-          ALTER TABLE chats ADD COLUMN named_by TEXT NOT NULL DEFAULT ''; ${goneRuns} PRAGMA user_version=${storeVersion}; COMMIT`)
+        db.exec(`BEGIN IMMEDIATE; ${steps.flatMap(([added, sql]) => (version < added ? [sql] : [])).join('\n')} PRAGMA user_version=${storeVersion}; COMMIT`)
     } catch (error) {
-      db?.close()
+      try {
+        db?.close()
+      } catch {
+        // It was closed for the copy.
+      }
       if (error instanceof HostError) throw error
       throw new HostError('DAMAGED_DATA', 'HQ couldn’t open its saved Bots. The file was left as it is.')
     }
     this.db = db
+    dropOldCopies(this.path)
   }
   close() {
     if (this.closed) return
@@ -276,12 +338,12 @@ export class HostStore {
     const row = this.one('SELECT * FROM bots WHERE id=?', id)
     return row && this.bot(row)
   }
-  addBot(bot: Omit<HQBot, 'revision'> & { emoji?: string; description?: string }, at: number) {
+  addBot(bot: Omit<HQBot, 'revision'> & { emoji?: string; description?: string; avatar?: string }, at: number) {
     this.do(
-      `INSERT INTO bots(id,name,instructions,instructions_at,access,folder,provider,model,effort,revision,emoji,description)
-       VALUES(?,?,?,?,?,?,?,?,?,1,?,?)`,
+      `INSERT INTO bots(id,name,instructions,instructions_at,access,folder,provider,model,effort,revision,emoji,description,avatar)
+       VALUES(?,?,?,?,?,?,?,?,?,1,?,?,?)`,
       bot.id, bot.name, bot.instructions, at, bot.access, bot.folder, bot.model?.provider ?? '',
-      bot.model?.model ?? '', bot.model?.effort ?? '', bot.emoji ?? '', bot.description ?? '',
+      bot.model?.model ?? '', bot.model?.effort ?? '', bot.emoji ?? '', bot.description ?? '', bot.avatar ?? '',
     )
     return this.getBot(bot.id)!
   }
@@ -336,6 +398,7 @@ export class HostStore {
     effort: text(row.effort),
     archived: !!row.archived,
     pinned: !!row.pinned,
+    project: text(row.project),
     unreadAt: number(row.unread_at),
     extra: parsed<Fields>(row.extra, {}),
     preview: text(row.preview),
@@ -374,7 +437,7 @@ export class HostStore {
   }
   saveChat(
     sid: string,
-    change: Partial<Pick<StoredChat, 'label' | 'namedBy' | 'derived' | 'model' | 'effort' | 'archived' | 'pinned' | 'unreadAt' | 'extra' | 'preview' | 'updated' | 'summary' | 'summaryUpto'>>,
+    change: Partial<Pick<StoredChat, 'label' | 'namedBy' | 'derived' | 'model' | 'effort' | 'archived' | 'pinned' | 'project' | 'unreadAt' | 'extra' | 'preview' | 'updated' | 'summary' | 'summaryUpto'>>,
   ) {
     const { archived, pinned, unreadAt, extra, summaryUpto, namedBy, ...rest } = change
     this.set('chats', 'sid', sid, {
@@ -409,6 +472,49 @@ export class HostStore {
     })
   }
 
+  /**
+   * Takes away the rows from `from` on, the messages behind them and those that wait after them. The rest becomes
+   * another version of the chat. A message that waits above them stays, and so does a schedule's, which nobody could send
+   * again. `lost` were accepted and never read. `read` count as read, because the person has their words back or sends
+   * them once more.
+   */
+  cutChat(sid: string, from: number, lost: string[], read: string[], at: number) {
+    return this.tx(() => {
+      const gone = this.messages(sid, from - 1)
+      const rows = new Set(gone.map((row) => row.id))
+      const runs = this.all('SELECT * FROM runs WHERE sid=?', sid).map(this.runOf).filter((run) => {
+        if (run.state !== 'waiting' || read.includes(run.run)) return run.state === 'waiting' || rows.has(run.row)
+        if (run.job && rows.has(run.row)) this.saveRun(run.run, { row: '' })
+        return !run.job && (!run.row || rows.has(run.row))
+      })
+      const never: string[] = []
+      for (const { run, job, heard } of runs) {
+        const known = heard || read.includes(run)
+        if (!job && !known && lost.includes(run)) never.push(run)
+        if (!job && (known || lost.includes(run)))
+          this.do(`INSERT OR REPLACE INTO gone(run,sid,read,reason,at) VALUES(?,?,?,'rewind',?)`, run, sid, known ? 1 : 0, at)
+        this.do('DELETE FROM runs WHERE run=?', run)
+      }
+      this.do('DELETE FROM messages WHERE sid=? AND seq>=?', sid, from)
+      this.dropResumes(sid)
+      this.do(
+        `UPDATE chats SET session_id=?, resets=resets+1, updated=?, count=(SELECT COUNT(*) FROM messages WHERE sid=chats.sid),
+         summary=CASE WHEN summary_upto>=? THEN '' ELSE summary END, summary_upto=CASE WHEN summary_upto>=? THEN 0 ELSE summary_upto END WHERE sid=?`,
+        randomUUID(), at, from, from, sid,
+      )
+      return { gone, lost: never }
+    })
+  }
+  /** A new, empty side chat with the settings of another one, whatever those are. Its rows are added one by one. */
+  copyChat(from: string, to: string, at: number) {
+    const row: Row = {
+      ...this.one('SELECT * FROM chats WHERE sid=?', from), sid: to, session_id: randomUUID(), kind: 'side', label: '', named_by: '', derived: '',
+      archived: 0, pinned: 0, unread_at: 0, preview: '', last_seq: 0, count: 0, created: at, updated: at, resets: 0, summary: '', summary_upto: 0,
+    }
+    const names = Object.keys(row)
+    this.do(`INSERT INTO chats(${names.join(',')}) VALUES(${names.map(() => '?').join(',')})`, ...(Object.values(row) as SQLInputValue[]))
+  }
+
   private keepIds(sid: string, reason: GoneRun['reason'], lost: string[], at: number) {
     this.do(
       `INSERT OR REPLACE INTO gone(run,sid,read,reason,at) SELECT run,sid,heard,?,? FROM runs
@@ -419,7 +525,9 @@ export class HostStore {
   /** What became of a message that was in this chat before it was started over or deleted. */
   goneRun(run: string, sid: string): GoneRun | undefined {
     const row = this.one('SELECT * FROM gone WHERE run=? AND sid=?', run, sid)
-    return row && { run, read: !!row.read, reason: text(row.reason) as GoneRun['reason'] }
+    if (!row) return
+    const reason = text(row.reason)
+    return { run, read: !!row.read, ...(reason === 'rewind' ? { reason: 'startedOver', change: 'rewind' } : { reason: reason as GoneRun['reason'] }) }
   }
 
   // ------------------------------------------------------------------ Rows
@@ -573,6 +681,11 @@ export class HostStore {
   firstSaid(sid: string) {
     const row = this.one(
       `SELECT * FROM messages m WHERE sid=? AND role='user' AND NOT EXISTS (SELECT 1 FROM runs WHERE run=m.run AND ${closedToBots}) ORDER BY seq LIMIT 1`, sid)
+    return row && this.message(row)
+  }
+  /** The newest row with words or files, for a list of chats. */
+  lastSaid(sid: string) {
+    const row = this.one(`SELECT * FROM messages WHERE sid=? AND role<>'tool' AND (trim(text)<>'' OR json_extract(data,'$.files') IS NOT NULL) ORDER BY seq DESC LIMIT 1`, sid)
     return row && this.message(row)
   }
   runsIn(states: RunState[], sid?: string) {

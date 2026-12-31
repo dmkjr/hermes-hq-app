@@ -20,12 +20,34 @@ nonisolated struct HQMacProof: Sendable {
     }
 }
 
+/// The same for Full access: a check of its own, made for what is asked right now, good for one save.
+nonisolated struct HQMacFullProof: Sendable {
+    enum Action: Hashable, Sendable {
+        /// This device may use Bots with Full access.
+        case phone
+        /// This Bot gets it.
+        case bot(String)
+        case newBot
+    }
+    private let actions: Set<Action>
+    private let made: ContinuousClock.Instant
+
+    fileprivate init(_ actions: Set<Action>, at now: ContinuousClock.Instant) { (self.actions, made) = (actions, now) }
+
+    func covers(_ action: Action) -> Bool { actions.contains(action) && made.duration(to: .now) < .seconds(30) }
+}
+
 @MainActor
 final class HQMacUnlock: NSObject {
     enum Check: Equatable, Sendable { case passed, refused, noPasscode, unavailable }
     enum Answer: Sendable {
         case allowed(HQMacProof)
         /// Face ID was cancelled or did not match: nothing to say.
+        case refused
+        case cannot(String)
+    }
+    enum FullAnswer: Sendable {
+        case allowed(HQMacFullProof)
         case refused
         case cannot(String)
     }
@@ -68,6 +90,19 @@ final class HQMacUnlock: NSObject {
             return .allowed(HQMacProof(approval, at: .now))
         case .refused:
             return .refused
+        case .noPasscode:
+            return .cannot(hqText("To allow this here, first set a passcode for this device in the Settings app. You can also allow it on your Mac."))
+        case .unavailable:
+            return .cannot(hqText("This device could not check that it is you. Try again, or allow it on your Mac."))
+        }
+    }
+
+    /// Asked every time: a check passed for something else a moment ago never gives Full access.
+    func proveFull(_ actions: Set<HQMacFullProof.Action>) async -> FullAnswer {
+        let asked = generation
+        switch await check(hqText("Give full access to your Mac")) {
+        case .passed: return asked == generation ? .allowed(HQMacFullProof(actions, at: .now)) : .refused
+        case .refused: return .refused
         case .noPasscode:
             return .cannot(hqText("To allow this here, first set a passcode for this device in the Settings app. You can also allow it on your Mac."))
         case .unavailable:

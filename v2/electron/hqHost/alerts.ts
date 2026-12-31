@@ -1,6 +1,6 @@
 import { previewSource } from '../../src/hq/bot-preview'
 import { quietPreview } from '../../src/shared/chatPreview'
-import { string } from '../../src/shared/identity'
+import { record, string } from '../../src/shared/identity'
 import { uiText } from '../../src/shared/localization'
 import { notificationPreview } from '../../src/shared/notificationPreview'
 import { quietable, type ClearNotices, type Notice } from '../../src/shared/notifications'
@@ -20,6 +20,8 @@ export type HostAlertsDeps = {
   watched(): boolean
   send(notice: Notice): void
   clear(target: ClearNotices): void
+  /** Shows a notification of HQ's own, whatever the person chose about alerts. */
+  tell(title: string, detail: string): void
 }
 
 /** Alerts for what no window shows: a chat nobody opened that waits for the person, and a schedule that ended. */
@@ -28,6 +30,7 @@ export class HostAlerts {
   constructor(private readonly deps: HostAlertsDeps) {}
 
   receive(event: string, payload: Fields) {
+    if (event === 'hq.access.changed') return this.gave(payload)
     if (event === 'cron.changed') return payload.action === 'finished' ? this.ran(payload) : undefined
     const ask = askedEvent(event, payload)
     if (!ask) return
@@ -48,6 +51,17 @@ export class HostAlerts {
         ? requestDetail(question)
         : uiText(approval ? 'Review an approval request' : 'A question needs your reply'),
     })
+  }
+  /** A phone gave Full access. Whoever sits here must hear of it, so no switch and no quiet hour holds it back. */
+  private gave(p: Fields) {
+    const phone = notificationPreview(string(record(p.phone).name)) || uiText('Your phone')
+    const bot = notificationPreview(string(p.name)) || string(p.agentId)
+    const named = notificationPreview(string(p.renamed))
+    const words = uiText(
+      p.kind !== 'bot' ? '{phone} can now use Bots with Full access.'
+        : named ? '{phone} gave {Bot} Full access and renamed it “{name}”.' : '{phone} gave {Bot} Full access.')
+    const said: Record<string, string> = { phone, Bot: bot, name: named }
+    this.deps.tell(uiText('Full access'), words.replace(/\{(phone|Bot|name)\}/g, (_, name) => said[name]))
   }
   private ran(p: Fields) {
     const sid = string(p.sessionKey)

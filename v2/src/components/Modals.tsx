@@ -22,6 +22,8 @@ import { TalkIntro } from './VoiceHelp'
 import { HQ2Guide } from './HQ2Guide'
 import { ReportReply } from './ReportReply'
 import {ChatChoice,RemoveChat} from './ChatKeys'
+import { ChatFiles } from './ChatFiles'
+import { NewHQProject } from './NewHQProject'
 import { PinEditor } from './PinEditor'
 import { RecoveryView, Snippets } from './Writing'
 import { Dialog, Spinner } from './ui'
@@ -110,6 +112,8 @@ function ActiveModal({
       return <GatewayTools key={view+profile.id} tool={view} bot={profile}/>
     case 'newChatWith':case 'newBotChatWith':return <ChatChoice main={view==='newBotChatWith'}/>
     case 'archiveCurrent':case 'deleteCurrent':return <RemoveChat t={t} deleting={view==='deleteCurrent'}/>
+    case 'newProject':return <NewHQProject bot={profile}/>
+    case 'chatFiles':return <ChatFiles key={profile.id} bot={profile} t={t}/>
     case 'pins':return <PinEditor/>
     case 'snippets':
       return <Snippets />

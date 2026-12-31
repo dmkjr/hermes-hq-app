@@ -1,3 +1,4 @@
+import { isHQ } from '../shared/availability'
 import { thisComputer } from '../shared/computer'
 import { uiText } from '../shared/localization'
 import { errorWords } from '../shared/errorWords'
@@ -186,7 +187,7 @@ export function useMentions(
     const selected = await window.hq.call('folderOpen', {
       profile: t.profile,
       sid: t.sid,
-      projectId: t.draftProject?.folder ? undefined : t.draftProject?.id,
+      projectId: t.draftProject?.folder || isHQ(get().host) ? undefined : t.draftProject?.id,
       ...(!t.sid && t.draftProject?.folder && { startAt: t.draftProject.key }),
     })
     if (!selected) return

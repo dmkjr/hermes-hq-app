@@ -44,6 +44,14 @@ export class SmallPictures {
       return
     }
   }
+  /** The same for bytes that were read already. `key` stands for exactly these. */
+  bytes(key: string, data: Buffer, mime: string): Promise<Shown | undefined> {
+    return this.once('bytes:' + key, async () => {
+      const less = data.length > small ? await this.make({ data }, edges.picture) : undefined
+      if (less && less.data.length < data.length) return shown(less)
+      return data.length > phonePictures ? undefined : shown({ data, mime })
+    }).catch(() => undefined)
+  }
   /** Bots' pictures in the order of the list. One that can't be small is left out. */
   async avatars(all: string[]): Promise<string[]> {
     let room = avatars.all

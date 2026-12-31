@@ -105,6 +105,9 @@ extension HQMacTests { @MainActor struct Connection {
         return (mac, HQMacPairing(service: SignInService(store: AccountStore(vault: vault)), pause: 0.05) { done.set($0) }, vault, done)
     }
 
+    /// How often the code was shown. The saved account signs in by itself right after, without it.
+    private func codes(_ mac: FakeMac) -> Int { mac.seen.filter { $0["auth"]?["bootstrapToken"]?.string != nil }.count }
+
     @Test func waitsForTheAnswerThenSaves() async throws {
         let (mac, model, vault, done) = try await pairing("hqmac-wait") { _, before in
             before < 3 ? .refuse(code: "PAIRING_REQUIRED", extra: ["requestId": "r-1", "number": "482913"])
@@ -114,7 +117,7 @@ extension HQMacTests { @MainActor struct Connection {
         #expect(model.use(mac.setupCode()) == nil)
         #expect(await waitUntil { model.phase == .waiting(number: "482913") })
         #expect(await waitUntil { done.value != nil })
-        #expect(model.phase == .done && mac.seen.count == 4)
+        #expect(model.phase == .done && codes(mac) == 4)
         #expect(Set(mac.seen.compactMap { $0["device"]?["id"]?.string }).count == 1)   // one phone, one key
         let saved = try #require(vault.peek())
         #expect(saved.username == "hq:" + FakeMac.macId && saved.label == "Studio Mac" && saved.openclaw?.deviceToken == "t-1")
@@ -150,7 +153,7 @@ extension HQMacTests { @MainActor struct Connection {
         model.use(mac.setupCode())
         #expect(await waitUntil { model.trouble == words })
         #expect(await waitUntil { done.value != nil })
-        #expect(mac.seen.count == 2 && model.phase == .done)
+        #expect(codes(mac) == 2 && model.phase == .done, "\(codes(mac)) tries, \(model.phase)")
     }
 
     @Test func theSameMacAsksBeforeItIsReplaced() async throws {
@@ -163,11 +166,10 @@ extension HQMacTests { @MainActor struct Connection {
         let again = HQMacPairing(service: service, pause: 0.05) { done.set($0) }
         done.set(nil)
         again.use(mac.setupCode())
-        let codes = { mac.seen.filter { $0["auth"]?["bootstrapToken"]?.string != nil }.count }
-        #expect(again.phase == .replace && codes() == 1)   // asked first, the code is not shown yet
+        #expect(again.phase == .replace && codes(mac) == 1)   // asked first, the code is not shown yet
         again.pair()
         #expect(await waitUntil { done.value != nil })
-        #expect(service.store.accounts.count == 1 && codes() == 2)
+        #expect(service.store.accounts.count == 1 && codes(mac) == 2)
         // The new sign-in connects at once and may already have a newer key; the old one is never kept.
         let token = vault.peek()?.openclaw?.deviceToken
         #expect(token != nil && token != "t-0")

@@ -136,7 +136,10 @@ export function useClawSessionMenu() {
   function items(target: ClawTarget, disabled: boolean): Action[] {
     if (!claw) return []
     const { bot, row, main } = target
-    const { can, groups } = info ?? nothing
+    const { can: allowed, groups } = info ?? nothing
+    // HQ's own Bots have projects in place of groups, and a branch in place of a fork.
+    const hq = isHQ(host)
+    const can = hq ? { ...allowed, fork: false, move: false } : allowed
     const asleep = snoozedUntil(row)
     const current = clawFacts(row)?.group
     const change =
@@ -246,13 +249,17 @@ export function useClawSessionMenu() {
             : []),
         ]
     const history: Action[] = [
-      {
-        label: uiText('Side Chat'),
-        icon: MessageSquareText,
-        hint: '/btw',
-        disabled: !online || protectedChat(row),
-        action: () => void sideChat(target).catch(toast),
-      },
+      ...(hq
+        ? []
+        : [
+            {
+              label: uiText('Side Chat'),
+              icon: MessageSquareText,
+              hint: '/btw',
+              disabled: !online || protectedChat(row),
+              action: () => void sideChat(target).catch(toast),
+            },
+          ]),
       ...(can.compact
         ? [
             {

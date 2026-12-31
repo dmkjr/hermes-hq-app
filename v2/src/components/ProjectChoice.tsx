@@ -1,4 +1,5 @@
-import { absoluteFolder } from '../shared/folderPath'
+import { isHQ } from '../shared/availability'
+import { madeUpFolder, shownFolder } from '../shared/hqProjects'
 import { useCallback, useMemo, useState } from 'react'
 import { Folder, FolderPlus, Search } from 'lucide-react'
 import { uiText } from '../shared/localization'
@@ -15,7 +16,7 @@ import {
 import { homeProject } from '../shared/sessionProjects'
 import type { Thread } from '../shared/types'
 import { newChatProjects, noProject, noteNewChatProject } from '../newChatProjects'
-import { changeSessionDraft, get, openAgent, toast, useHQ } from '../store'
+import { changeSessionDraft, get, modal, openAgent, toast, useHQ } from '../store'
 import { useSavedProjects } from './SavedProjects'
 import { ProjectLook } from './SessionMarks'
 import { fetchSessionsPage, useDirectory, useGatewayScope } from './sessionDirectory'
@@ -25,6 +26,7 @@ import { Dialog, Feedback, Menu, Row, Section, useResource, type Action, type Me
 function useChoices(thread: Thread) {
   const { profile, draftProject } = thread
   const key = useHQ((s) => s.key)
+  const hq = useHQ((s) => isHQ(s.host))
   const owner = useGatewayScope()
   const { profiles } = useDirectory()
   const asked = useMemo(() => [profile, ...profiles.filter((id) => id !== profile)], [profile, profiles])
@@ -35,7 +37,9 @@ function useChoices(thread: Thread) {
   // An older Hermes cannot list them. Its projects still work.
   const folders = useResource(
     async () =>
-      (
+      hq
+        ? []
+        : (
         await Promise.all(
           list.profiles.map((id) =>
             window.hq.call('foundFolders', { profile: id }).then(
@@ -69,7 +73,7 @@ function useChoices(thread: Thread) {
       .sort((a, b) => millis(b.last_active_at ?? b.started_at) - millis(a.last_active_at ?? a.started_at))
       .map((row) => {
         const project = find(profile, row)
-        return project === homeProject ? row.cwd || project : project
+        return project === homeProject && !madeUpFolder(row.cwd) ? row.cwd || project : project
       })
     return {
       mine,
@@ -122,7 +126,7 @@ export function ProjectMenu({
   const shown = keys.flatMap((key) => mine.find((choice) => choice.key === key) ?? [])
   const row = (choice: NewChatChoice): Action => ({
     label: choice.label,
-    detail: absoluteFolder(choice.key) ? choice.key : undefined,
+    detail: shownFolder(choice.key) ? choice.key : undefined,
     leading: choice.folder ? <Folder size={18} /> : <ProjectLook id={choice.key} />,
     hint: last === choice.key ? uiText('Last Used') : undefined,
     choice: 'radio',
@@ -165,7 +169,8 @@ export function ProjectMenu({
       label: uiText('New project'),
       icon: FolderPlus,
       divider: !(more || others.length),
-      action: () => openAgent('projects', 'new', thread.profile),
+      action: () =>
+        isHQ(get().host) ? modal('newProject', 'draft') : openAgent('projects', 'new', thread.profile),
     },
   ]
   // The menu opens upward from its button, so it is placed again once the list has its full height.
@@ -193,7 +198,7 @@ export function ProjectDialog({ thread, close }: { thread: Thread; close: () => 
       current={picked(choice)}
       leading={choice.folder ? <Folder size={18} /> : <ProjectLook id={choice.key} />}
       detail={
-        [bot && uiText('With %@').replace('%@', () => bot), absoluteFolder(choice.key) && choice.key]
+        [bot && uiText('With %@').replace('%@', () => bot), shownFolder(choice.key) && choice.key]
           .filter(Boolean)
           .join(' · ') || undefined
       }

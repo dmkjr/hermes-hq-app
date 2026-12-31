@@ -471,9 +471,9 @@ export class HostJobs {
     'cron.get': { scope: 'operator.read', run: (p) => this.reply(this.find(p)) },
     'cron.runs': { scope: 'operator.read', run: (p) => this.runs(p) },
     'cron.status': { scope: 'operator.read', run: () => this.status() },
-    'cron.add': { scope: 'operator.admin', run: (p) => this.add(p) },
+    'cron.add': { scope: 'operator.admin', run: (p, by) => this.add(p, by) },
     'cron.update': { scope: 'operator.admin', run: (p, by) => this.update(p, by) },
-    'cron.remove': { scope: 'operator.admin', run: (p) => this.remove(p) },
+    'cron.remove': { scope: 'operator.admin', run: (p, by) => this.remove(p, by) },
     'cron.run': { scope: 'operator.admin', run: (p, by) => this.runNow(p, by) },
   }
 
@@ -654,8 +654,10 @@ export class HostJobs {
     if (n >= jobLimit) throw invalid('HQ can keep ' + jobLimit + ' schedules. Delete one you no longer need.')
     return { bot, config, enabled, next }
   }
-  private add(params: Fields) {
+  private add(params: Fields, by?: JobCaller) {
     const { bot, config, enabled } = this.check(params)
+    // Also when it is off: whoever turns it on later goes by what stands there.
+    by?.check(bot)
     const id = randomUUID(),
       now = this.now()
     this.write(
@@ -686,7 +688,11 @@ export class HostJobs {
     const enabled = flag(patch.enabled, !!row.enabled, 'Enabled')
     const moved = !isDeepStrictEqual(config.schedule, old.schedule)
     const resumed = enabled && !row.enabled
-    if (enabled) by?.check(bot)
+    // Turning one off is all a phone may do for a Bot it can only read.
+    if (Object.keys(patch).length !== 1 || patch.enabled !== false) {
+      by?.check(row.bot)
+      by?.check(bot)
+    }
     if (enabled && !this.runner.bot(bot)) throw invalid('Choose a Bot for this schedule.')
     const now = this.now()
     const anchor = moved ? now : row.anchor
@@ -707,11 +713,12 @@ export class HostJobs {
     this.after('updated', { jobId: row.id, agentId: bot })
     return this.reply(this.row(row.id))
   }
-  private remove(params: Fields) {
+  private remove(params: Fields, by?: JobCaller) {
     this.writable()
     const id = string(params.id) || string(params.jobId)
     const row = this.row(id)
     if (!row) return { ok: true, removed: false }
+    by?.check(row.bot)
     const expected = params.expectedConfigRevision
     if (expected != null && String(expected) !== String(row.revision)) throw changed()
     this.save(() => {

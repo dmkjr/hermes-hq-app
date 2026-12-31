@@ -123,8 +123,8 @@ test('A phone pairs with the number the Mac asks about, then chats and comes bac
   const hello = phone.hello as { type: string; server: { product: string }; features: { methods: string[]; events: string[] }; phone: object; auth: Record<string, unknown> }
   assert.equal(hello.type, 'hello-ok')
   assert.equal(hello.server.product, 'hq')
-  assert.deepEqual(hello.phone, { macId: setupCode.macId, macName: 'Studio Mac', routes: setupCode.routes, readOnly: false })
-  assert.ok(hello.features.methods.includes('hq.phone.info') && !hello.features.methods.includes('agents.create'))
+  assert.deepEqual(hello.phone, { macId: setupCode.macId, macName: 'Studio Mac', routes: setupCode.routes, readOnly: false, full: false })
+  assert.ok(hello.features.methods.includes('hq.phone.info') && hello.features.methods.includes('agents.create') && !hello.features.methods.includes('agents.files.set'))
   assert.ok(hello.features.events.includes('tick'))
   assert.equal(hello.auth.role, 'operator')
   assert.ok(!(hello.auth.scopes as string[]).includes('operator.admin'))

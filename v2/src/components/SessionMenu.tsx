@@ -7,7 +7,7 @@ import { movedItem } from '../shared/chatOrder'
 import { useLayoutEffect, useRef, useState, type MouseEvent } from 'react'
 import { Archive, ArchiveRestore, Copy, GitBranch, SquarePen, Mail, MailOpen, MessageSquare, Pencil, Pin, PinOff, Trash2 } from 'lucide-react'
 import { Share } from './Details'
-import { canOpenAgent, isRemote } from '../shared/availability'
+import { canOpenAgent, hasProjects, isHQ, isRemote } from '../shared/availability'
 import {
   moveListedChat,
   branchListedChat,
@@ -82,10 +82,11 @@ export function useChatMenu(perform?: (row: SessionRow, action: SideAction) => P
   const online = useHQ((s) => s.status === 'online')
   const recording = useHQ((s) => !!s.recording)
   // Read as the menu opens, for the project the chat is in. The lists share this answer.
-  const asks = !!target && !target.main && host?.engine !== 'openclaw' && online
+  const hq = isHQ(host)
+  const asks = !!target && !target.main && hasProjects(host) && online
   const saved = useSavedProjects(useDirectory().profiles, asks)
   const cwd = target && (target.row.cwd || target.row.workspace)
-  const place = useResource(async () => asks && cwd ? await foundFolder(target.bot.id, cwd) : undefined, [asks, target?.bot.id, cwd])
+  const place = useResource(async () => asks && cwd && !hq ? await foundFolder(target.bot.id, cwd) : undefined, [asks, target?.bot.id, cwd])
   const gatewayKey = useHQ((s) =>
     JSON.stringify([
       s.gatewayTabs?.id,
@@ -162,7 +163,7 @@ export function useChatMenu(perform?: (row: SessionRow, action: SideAction) => P
     const run = (action: SideAction) => () =>
       void (perform ? perform(row, action) : changeSession(bot.id, row, action).catch(toast))
     const identifiers: Action[] = [
-      ...(host?.engine === 'openclaw' &&
+      ...(host?.engine === 'openclaw' && !hq &&
       sid.startsWith('agent:' + bot.id + ':') &&
       canOpenAgent(host, 'system', 'sessionWorkspace/' + sid)
         ? [{
@@ -233,14 +234,17 @@ export function useChatMenu(perform?: (row: SessionRow, action: SideAction) => P
         ...favorite,
         share,
       )
-    } else items.push(...favorite, ...session.items({ bot, row }, disabled), { ...share, divider: true })
+    } else items.push(
+      ...(host.hqCan?.branch && ordinaryChat(row)
+        ? [{ label: uiText("Branch in new chat"), icon: GitBranch, disabled, action: () => void branchListedChat(bot.id, row, fromDirectory).catch(toast) }] : []),
+      ...favorite, ...session.items({ bot, row }, disabled), { ...share, divider: true })
     items.push({ ...shortcut, divider: true })
     // A chat in a folder another Bot saved is not this Bot's project, so it offers nothing.
     const own = saved.find(bot.id, row)
     const holder = saved.all.find((project) => project.key === own)?.holders.find((item) => item.profile === bot.id)
     const folder = own === homeProject ? place.value : undefined
     // The place is kept while the answer is on its way, so nothing below it moves under the pointer.
-    if (!holder && !folder && cwd && (saved.loading || place.loading))
+    if (!holder && !folder && cwd && !hq && (saved.loading || place.loading))
       items.push({ label: uiText('New chat in %@').replace('%@', () => folderName(cwd)), icon: SquarePen, disabled: true })
     if (folder)
       items.push({
@@ -256,6 +260,9 @@ export function useChatMenu(perform?: (row: SessionRow, action: SideAction) => P
         disabled: !online || !!host?.readOnly || recording || !saved.projects.some((project) => project.key === own),
         action: () => startDraft(bot.id, '', { id: holder.item.id, name: holder.item.name, key: own }, fromDirectory),
       })
+    // A scheduled run stays with its job.
+    if (hq && hasProjects(host) && ordinaryChat(row))
+      items.push({ label: uiText("Move to project…"), disabled, action: () => chooseProject({ ...target, row }) })
     if (host?.engine !== 'openclaw') {
       items.push({ label: uiText("Move to project…"), disabled, action: () => chooseProject({ ...target, row }) })
       if (!isRemote(host))

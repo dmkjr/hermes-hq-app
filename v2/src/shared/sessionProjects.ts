@@ -1,6 +1,7 @@
 import { absoluteFolder, folderParts, plainFolder } from './folderPath'
 import type { ProjectInfo } from '../../vendor/hermes/gateway-contract.generated'
 import { storedId } from './identity'
+import { shownFolder } from './hqProjects'
 import { owningFolder, projectKey } from './projectChats'
 import type { CanonicalSessionListRow } from '../../vendor/hermes/gateway-contract.generated'
 
@@ -57,7 +58,7 @@ export function savedProjects(profiles: string[], lists: ReadonlyMap<string, Pro
   for (const same of names.values())
     if (same.length > 1)
       for (const project of same) {
-        if (!absoluteFolder(project.key)) continue
+        if (!shownFolder(project.key)) continue
         const tails = folderTails(project.key)
         const others = new Set(
           same.flatMap((other) =>

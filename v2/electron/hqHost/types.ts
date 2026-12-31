@@ -29,6 +29,8 @@ export type HostMessage = {
   joined?: string
   /** User rows: the reply read an older chat that holds text from web pages. */
   web?: true
+  /** Assistant rows: what the model thought before this step, for the person only. No model, summary or search gets it. */
+  thinking?: string
   /** Assistant rows: the calls this step made. */
   calls?: { id: string; name: string; input: unknown }[]
   /** Tool rows: which call this answers. */
@@ -200,7 +202,7 @@ export type ToolContext = {
   guard: RunGuard
   /** Whether this chat holds text from web pages. */
   web?(): boolean
-  /** The Bot's own notes, `MEMORY.md`. */
+  /** The Bot's own notes. HQ keeps them; there is no file. */
   memory: { read(): string; write(text: string): void }
   /** What was said before this message in the Bot's own chats, and in no other Bot's. */
   chats?: {
@@ -249,6 +251,8 @@ export type HostDeps = {
   tools: ToolFactory
   /** What one Bot is told about its skills, read again for every message. */
   skills?: (bot: string) => Promise<{ text: string; places: SkillPlaces }>
+  /** A Bot was copied. Part of the same save, so a failure leaves no copy. */
+  copied?: (from: string, to: string) => void
   now?: () => number
   readOnly?: () => boolean
   /** Without it, phones get only pictures that are small already. */

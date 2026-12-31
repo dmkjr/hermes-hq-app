@@ -322,6 +322,17 @@ test('Too many calls get an answer and never a closed connection', async (t) => 
   assert.equal(line.closed, undefined)
 })
 
+test('Copies of a chat count as sends, since each copies every file', async (t) => {
+  const s = await setup(t)
+  const { line } = await s.pair()
+  await line.request('chat.send', { sessionKey: 'agent:wren:main', message: 'Note', idempotencyKey: 'n' })
+  const copy = (i: number) =>
+    line.request('sessions.branch', { key: 'agent:wren:main', newKey: 'agent:wren:hq-00000000-0000-4000-8000-' + String(i).padStart(12, '0') })
+  for (let i = 0; i < 19; i++) await copy(i).catch((error) => assert.notEqual(error.error?.code, 'RATE_LIMITED'))
+  await assert.rejects(copy(19), refused('RATE_LIMITED'))
+  await line.request('agents.list')
+})
+
 test('A phone that stops reading is let go before it fills the memory', async (t) => {
   const s = await setup(t, { limits: { unread: 256 * 1024 } })
   const { line } = await s.pair()
@@ -437,7 +448,7 @@ test('Codes, tokens, keys and chat text stay out of the log and out of what othe
   await line.request('chat.send', { sessionKey: main, message: 'A very private sentence', idempotencyKey: 'a' })
   await line.event('chat', (p) => p.state === 'final')
   await assert.rejects(new FakePhone().signIn(to, { bootstrapToken: 'wrong-secret' }))
-  await assert.rejects(line.request('agents.create', { name: 'x' }), refused('FORBIDDEN'))
+  await assert.rejects(line.request('agents.files.set', { agentId: 'otto', name: 'SOUL.md', content: 'x' }), refused('FORBIDDEN'))
   await assert.rejects(line.request('no.such.method'), refused('FORBIDDEN'))
   const key = (JSON.parse(s.cipher.decryptString(readFileSync(join(s.data, 'hq-host', 'mac-certificate')))) as { key: string }).key
   const secrets = [phone.token!, made.bootstrapToken, phone.device, phone.publicKey, 'wrong-secret', 'private sentence', key.split('\n')[1], s.dialogs[0].number]

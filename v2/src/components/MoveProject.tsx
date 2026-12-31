@@ -2,13 +2,14 @@ import { uiText } from '../shared/localization'
 import { errorWords } from '../shared/errorWords'
 import { useState } from 'react'
 import { flushSync } from 'react-dom'
-import { FolderPlus } from 'lucide-react'
+import { FolderPlus, House } from 'lucide-react'
 import { errorText, record, storedId } from '../shared/identity'
 import { stringList } from '../shared/sync'
 import { projectDirectory, projectKey } from '../shared/projectChats'
 import { sessionOrderKey } from '../shared/sessionVisibility'
-import { projectLabel } from '../shared/sessionProjects'
-import { isRemote } from '../shared/availability'
+import { homeProject, projectLabel } from '../shared/sessionProjects'
+import { isHQ, isRemote } from '../shared/availability'
+import { projectNameLimit } from '../shared/hqProjects'
 import type { Bot } from '../shared/types'
 import { get, pref, toast, useHQ } from '../store'
 import { moveListedChat, type SessionRow } from '../sessionActions'
@@ -42,6 +43,8 @@ export function MoveProject({
   const [look, dress] = useState<Record<string, unknown>>({})
   const [folder, pick] = useState<string>()
   const remote = useHQ((s) => isRemote(s.host))
+  // A project of HQ's own Bots is a name. It has no folder, and a chat can leave it again.
+  const hq = useHQ((s) => isHQ(s.host))
   const [browsing, show] = useState(false)
   const [busy, wait] = useState(false)
   const [error, fail] = useState('')
@@ -70,6 +73,7 @@ export function MoveProject({
     ]
   })
   const target = chosen ?? (to ? options.find((item) => item.key === to) : undefined)
+  const none: Destination = { key: homeProject, label: uiText('Home'), name: '', id: '' }
   const mine = options.filter((item) => item.id),
     others = options.filter((item) => !item.id)
   const pinned =
@@ -97,7 +101,7 @@ export function MoveProject({
     wait(true)
     fail('')
     let ready = target
-    if (!ready.id) {
+    if (ready.id === undefined) {
       try {
         const item = await window.hq.call('createProject', {
           profile: bot.id,
@@ -121,11 +125,11 @@ export function MoveProject({
       }
     }
     try {
-      if (!ready.folder) throw Error('Choose a project with a working folder.')
+      if (!hq && !ready.folder) throw Error('Choose a project with a working folder.')
       const moved = await moveListedChat(
         bot.id,
         row,
-        { id: ready.id!, name: ready.name, path: ready.folder },
+        { id: ready.id!, name: ready.name, path: ready.folder ?? '' },
         false,
       )
       if (!moved) throw Error('Refresh the list and try again.')
@@ -172,17 +176,23 @@ export function MoveProject({
           <strong>{row.title || uiText('Untitled chat')}</strong>
           <dl>
             <dt>{uiText('From')}</dt>
-            <dd>{cwd || uiText('Home')}</dd>
+            <dd>{hq ? (from?.name ?? uiText('Home')) : cwd || uiText('Home')}</dd>
             <dt>{uiText('To')}</dt>
-            <dd>{target.folder || uiText('A new folder in Projects')}</dd>
+            <dd>{hq ? target.label : target.folder || uiText('A new folder in Projects')}</dd>
           </dl>
           <p>
-            {bot.name}{' '}
-            {uiText(
-              'will use the new folder for future work. The chat keeps its history, and existing files stay where they are.',
+            {hq ? (
+              uiText('Only its place in your lists changes.')
+            ) : (
+              <>
+                {bot.name}{' '}
+                {uiText(
+                  'will use the new folder for future work. The chat keeps its history, and existing files stay where they are.',
+                )}
+              </>
             )}
           </p>
-          {!target.id && !!target.key && (
+          {!hq && !target.id && !!target.key && (
             <p>
               {uiText('This also adds the project for')} {bot.name}.
             </p>
@@ -232,20 +242,22 @@ export function MoveProject({
             aria-label={uiText('Project name')}
             placeholder={uiText('Project name')}
             value={name}
-            maxLength={96}
+            maxLength={hq ? projectNameLimit : 96}
             onChange={(e) => type(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.nativeEvent.isComposing) next()
             }}
           />
           <Section>
-            <Row
-              icon={FolderPlus}
-              detail={folder ?? uiText('Leave blank to make a folder for this project.')}
-              action={() => void browse()}
-            >
-              {uiText('Choose folder…')}
-            </Row>
+            {!hq && (
+              <Row
+                icon={FolderPlus}
+                detail={folder ?? uiText('Leave blank to make a folder for this project.')}
+                action={() => void browse()}
+              >
+                {uiText('Choose folder…')}
+              </Row>
+            )}
             <NewProjectLook name={name} draft={{ look, change: dress }} />
           </Section>
           {error && (
@@ -272,7 +284,7 @@ export function MoveProject({
     <Row
       key={item.key}
       leading={<ProjectLook id={item.key} />}
-      detail={item.folder}
+      detail={hq ? undefined : item.folder}
       action={() => {
         fail('')
         choose(item)
@@ -291,7 +303,19 @@ export function MoveProject({
             reload={list.reload}
           />
           {mine.map(option)}
-          {list.ready && !options.length && <Row>{uiText('No other projects with a folder.')}</Row>}
+          {hq && from && (
+            <Row
+              leading={<House size={20} className="muted" />}
+              detail={uiText('No project')}
+              action={() => {
+                fail('')
+                choose(none)
+              }}
+            >
+              {uiText('Home')}
+            </Row>
+          )}
+          {list.ready && !options.length && !hq && <Row>{uiText('No other projects with a folder.')}</Row>}
         </Section>
         {others.length > 0 && <Section title={uiText('From other Bots')}>{others.map(option)}</Section>}
         <Section>

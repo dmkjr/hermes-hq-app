@@ -10,6 +10,14 @@ nonisolated extension HQMac {
 
     private static let bubble = "local-user-hqm-"
 
+    /// Which reply a piece of news is about.
+    static let runKey = "hq_run"
+    static func naming(_ news: JSONValue, run: JSONValue?) -> JSONValue {
+        guard run?.nonEmptyString != nil, var fields = news.object else { return news }
+        fields[runKey] = run
+        return .object(fields)
+    }
+
     static func bubbleId(_ send: String) -> String { "local-user-" + send }
 
     /// The send behind a bubble that this app or another device's message put in the chat. Nil for every other message.
@@ -33,11 +41,28 @@ nonisolated extension HQMac {
         return String(text.dropFirst(above.count).drop { $0.isNewline })
     }
 
+    /// The tools of these Bots that do what a tool of Hermes does go by its name, so a step reads the same in both.
+    private static let sameTools = ["run_command": "terminal", "edit_file": "patch", "edit_files": "patch", "fetch_page": "web_extract", "list_files": "search_files",
+                                    "remember": "memory", "forget": "memory", "use_skill": "skill_view",
+                                    "search_chats": "session_search"]
+
+    static func tool(_ name: String) -> String { sameTools[name] ?? name }
+
+    static func toolArgs(_ name: String, _ args: JSONValue) -> JSONValue {
+        guard var fields = args.object else { return args }
+        switch name {
+        case "fetch_page": fields["urls"] = fields.removeValue(forKey: "url").map { [$0] }
+        case "edit_files": fields["path"] = fields["changes"]?.array?.first?["path"]
+        default: return args
+        }
+        return .object(fields)
+    }
+
     /// The fields a history row gets from the Mac's own marks. Rows of other gateways have none.
     static func mark(_ row: inout [String: JSONValue], from message: [String: JSONValue]) {
         guard let sent = message["__openclaw"]?["sent"], let id = sent["id"]?.nonEmptyString else { return }
         let waiting = sent["waiting"]?.bool == true
-        row["display_metadata"] = ["submission_ids": .array([.string(id)] + (waiting ? [.string(waitingMark)] : []))]
+        row["display_metadata"] = ["submission_ids": .array([.string(id)] + (waiting ? [.string(waitingMark)] : []) + fileMarks(message))]
         // Its place in the chat is not settled, so its number is not either.
         if waiting { row["row_id"] = nil }
     }

@@ -123,10 +123,21 @@ nonisolated final class HQMacDesk: Sendable {
         var closed: [String] = []
         var readOnly: Set<String> = []
         var macReadOnly = false
+        var full = false
+        var bots: [String: Row] = [:]
+        var firstModel = ""
     }
+    /// What the Mac last said about a Bot: its version, which every change names, and what it may do.
+    private struct Row: Equatable {
+        var revision: Int?
+        var access: HQMacAccess?
+    }
+    /// The first Bot's model, "provider/model": what a new Bot starts with.
+    var firstModel: String { state.value.firstModel }
 
     private let state = Locked(State())
     private let hub = Broadcast<String>()
+    let projects = HQMacProjectList()
 
     /// The chats whose requests changed ("" when it is about a Bot).
     func changes() -> AsyncStream<String> { hub.subscribe() }
@@ -141,7 +152,47 @@ nonisolated final class HQMacDesk: Sendable {
 
     /// HQ on the Mac changes nothing now, so nothing is asked of it that it would refuse.
     var macReadOnly: Bool { state.value.macReadOnly }
-    func setMacReadOnly(_ on: Bool) { state.mutate { $0.macReadOnly = on } }
+    func setMacReadOnly(_ on: Bool) {
+        let changed = state.mutate { state -> Bool in
+            defer { state.macReadOnly = on }
+            return state.macReadOnly != on
+        }
+        if changed { hub.yield("") }
+    }
+
+    /// This device may use Bots with Full access. An older Mac never says so.
+    var full: Bool { state.value.full }
+    func setFull(_ on: Bool) {
+        let changed = state.mutate { state -> Bool in
+            defer { state.full = on }
+            return state.full != on
+        }
+        if changed { hub.yield("") }
+    }
+
+    func revision(of bot: String) -> Int? { state.value.bots[bot]?.revision }
+    func access(of bot: String) -> HQMacAccess? { state.value.bots[bot]?.access }
+    var botCount: Int { state.value.bots.count }
+    /// Changed or read here: newer than the list, until it is read again.
+    func note(bot: String, revision: Int?, access: HQMacAccess?) {
+        let changed = state.mutate { state -> Bool in
+            let was = state.bots[bot]
+            if let revision { state.bots[bot, default: Row()].revision = revision }
+            if let access { state.bots[bot, default: Row()].access = access }
+            return state.bots[bot]?.access != was?.access
+        }
+        if changed { hub.yield("") }
+    }
+    func setBots(_ rows: [JSONValue]) {
+        let bots = Dictionary(rows.compactMap { row in
+            row["id"]?.nonEmptyString.map { ($0, Row(revision: row["revision"]?.int, access: row["access"]?.string.flatMap(HQMacAccess.init))) }
+        }, uniquingKeysWith: { $1 })
+        let changed = state.mutate { state -> Bool in
+            defer { state.bots = bots; state.firstModel = rows.first?["model"]?["primary"]?.string ?? rows.first?["model"]?.string ?? "" }
+            return state.bots.count != bots.count || state.bots.contains { bots[$0.key]?.access != $0.value.access }
+        }
+        if changed { hub.yield("") }
+    }
 
     func isReadOnly(_ bot: String) -> Bool { state.value.readOnly.contains(bot) }
 

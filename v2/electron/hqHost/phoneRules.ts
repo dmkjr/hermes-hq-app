@@ -12,7 +12,8 @@ const only = (...names: string[]): Clean => (params) =>
 
 const unreadable = () => new HostError('INVALID_REQUEST', 'HQ couldn’t read this request. Update HQ on your phone and try again.')
 /** Fields that name something or say which version of it was seen. */
-const naming = new Set(['sessionKey', 'key', 'agentId', 'id', 'jobId', 'runId', 'sessionId', 'expectedSessionId', 'expectedLifecycleRevision', 'idempotencyKey', 'parentSessionKey'])
+const naming = new Set(['sessionKey', 'key', 'agentId', 'id', 'jobId', 'runId', 'sessionId', 'expectedSessionId', 'expectedLifecycleRevision', 'idempotencyKey', 'parentSessionKey',
+  'targetId', 'lastSentId', 'newKey'])
 /**
  * One check may look at a name that the action after it takes from another field, or take a wrong kind of value for none at
  * all. So a name is a text or not there, whatever the method.
@@ -39,6 +40,30 @@ function yesNo(params: Fields, ...names: string[]) {
   return params
 }
 
+/** `null` takes a chat out of its project, so it must not be lost on the way. */
+function inProject(params: Fields) {
+  const { projectId } = params
+  if (projectId !== undefined && projectId !== null && (typeof projectId !== 'string' || !projectId.trim())) throw unreadable()
+  return params
+}
+/** Anything but these kinds would be taken for something the person did not mean. A field that is not there is fine. */
+function kinds(params: Fields, fits: (value: unknown) => boolean, ...names: string[]) {
+  if (names.some((name) => params[name] !== undefined && !fits(params[name]))) throw unreadable()
+  return params
+}
+const isText = (value: unknown) => typeof value === 'string'
+const orNone = (fits: (value: unknown) => boolean) => (value: unknown) => value === null || fits(value)
+function needs(params: Fields, ...names: string[]) {
+  if (names.some((name) => params[name] === undefined || params[name] === null)) throw unreadable()
+  return params
+}
+/** How a chat looks and thinks. `null` takes each of these away. */
+function look(params: Fields) {
+  kinds(params, orNone(isText), 'thinkingLevel')
+  kinds(params, orNone((value) => isText(value) && (value as string).length <= 200), 'icon', 'color')
+  return kinds(params, orNone((value) => typeof value === 'number' && Number.isFinite(value)), 'snoozedUntil')
+}
+
 /** Says which version of the chat the phone has seen. These can only make the host refuse. */
 const version = ['sessionId', 'expectedSessionId', 'expectedLifecycleRevision'] as const
 /** A request about one chat. The host gets its name in `sessionKey` only. */
@@ -56,9 +81,34 @@ const message = inChat(...version, 'message', 'idempotencyKey')
 /** The bytes of a file and what it is called. A place on this Mac never gets through. */
 const file = only('type', 'mimeType', 'fileName', 'content')
 const search = only('query', 'agentId', 'limit')
-const making = only('sessionKey', 'key', 'agentId', 'label', 'displayName', 'category', 'model', 'fork', 'parentSessionKey')
-const patching = inChat(...version, 'label', 'archived', 'pinned', 'model', 'unread', 'expectedMarkedUnreadAt')
+const making = only('sessionKey', 'key', 'agentId', 'label', 'displayName', 'category', 'model', 'thinkingLevel', 'fork', 'parentSessionKey', 'projectId')
+const patching = inChat(...version, 'label', 'archived', 'pinned', 'model', 'unread', 'expectedMarkedUnreadAt', 'thinkingLevel', 'icon', 'color', 'snoozedUntil', 'projectId')
 const schedule = aSchedule('expectedConfigRevision')
+/** Never a folder. A setting these Bots don't have gets through, so that it is refused and not lost without a word. */
+const jobFields = only('agentId', 'name', 'description', 'schedule', 'sessionTarget', 'wakeMode', 'payload', 'enabled', 'deleteAfterRun', 'delivery')
+const jobParts: Record<string, Clean> = {
+  schedule: only('kind', 'expr', 'tz', 'staggerMs', 'everyMs', 'anchorMs', 'at'),
+  payload: only('kind', 'message', 'text', 'model', 'thinking', 'timeoutSeconds'),
+  delivery: only('mode'),
+}
+function job(params: Fields): Fields {
+  const clean = yesNo(jobFields(params), 'enabled', 'deleteAfterRun')
+  for (const [name, part] of Object.entries(jobParts)) if (clean[name] !== undefined) clean[name] = part(record(clean[name]))
+  return clean
+}
+
+const botFields = only('agentId', 'expectedRevision', 'name', 'model', 'thinkingLevel', 'emoji', 'avatar', 'instructions', 'access', 'confirmFullAccess')
+/** What a phone says about a Bot. Never where it works. */
+function aBot(params: Fields): Fields {
+  const clean = yesNo(botFields(params), 'confirmFullAccess')
+  kinds(clean, isText, 'name', 'model', 'emoji', 'instructions', 'access')
+  return kinds(clean, orNone(isText), 'thinkingLevel', 'avatar')
+}
+/** Text that is saved over the version it was read from. */
+const notes = (...names: string[]): Clean => {
+  const pick = only('revision', 'text', ...names)
+  return (params) => needs(kinds(pick(params), isText, 'revision', 'text'), 'revision', 'text')
+}
 
 const rules: Record<string, Clean> = {
   'agents.list': only(),
@@ -69,8 +119,8 @@ const rules: Record<string, Clean> = {
     return { ...search(p), ...(agentId ? { scope: { agentId } } : {}) }
   },
   // `fork` and `parentSessionKey` are there to be refused. Without them a copy would come back as an empty chat.
-  'sessions.create': (p) => yesNo(same(making(p), 'key', 'sessionKey'), 'fork'),
-  'sessions.patch': (p) => yesNo(patching(p), 'archived', 'pinned', 'unread'),
+  'sessions.create': (p) => look(yesNo(inProject(same(making(p), 'key', 'sessionKey')), 'fork')),
+  'sessions.patch': (p) => look(yesNo(inProject(patching(p)), 'archived', 'pinned', 'unread')),
   'sessions.delete': inChat(...version),
   'sessions.reset': inChat(...version),
   'chat.history': inChat('limit', 'offset', 'inputRunIds'),
@@ -81,7 +131,13 @@ const rules: Record<string, Clean> = {
     return { ...message(p), ...(files.length ? { attachments: files.map((one) => file(record(one))) } : {}) }
   },
   'chat.abort': inChat('runId'),
+  'chat.rewind': inChat('expectedSessionId', 'action', 'targetId', 'message', 'lastSentId', 'idempotencyKey'),
+  'sessions.branch': only('key', 'newKey', 'targetId', 'label', 'expectedSessionId'),
   'models.list': only(),
+  'projects.list': only(),
+  'projects.create': only('name'),
+  'projects.update': only('id', 'name'),
+  'projects.delete': only('id'),
   'question.list': only(),
   'question.get': only('id'),
   'question.resolve': only('id', 'answers', 'cancel'),
@@ -92,13 +148,35 @@ const rules: Record<string, Clean> = {
   'cron.runs': aSchedule('runId', 'scope', 'status', 'statuses', 'query', 'sortDir', 'limit', 'offset'),
   'cron.status': only(),
   'cron.run': aSchedule('mode'),
-  // On or off, and nothing else about a schedule.
+  'cron.add': job,
   'cron.update': (p) => {
-    const patch = only('enabled')(record(p.patch))
-    // Without it nothing would change, and the answer would still look like a yes.
-    if (typeof patch.enabled !== 'boolean') throw unreadable()
-    return { ...schedule(p), patch }
+    const patch = job(named(record(p.patch)))
+    const fields = Object.keys(patch)
+    // Without any nothing would change, and the answer would still look like a yes.
+    if (!fields.length) throw unreadable()
+    // Phones already out there turn a schedule on or off without saying which version they saw.
+    return { ...(fields.length === 1 && fields[0] === 'enabled' ? schedule(p) : needs(schedule(p), 'expectedConfigRevision')), patch }
   },
+  'cron.remove': (p) => needs(schedule(p), 'expectedConfigRevision'),
+  'agents.create': (p) => {
+    const { agentId: _agentId, expectedRevision: _expectedRevision, ...bot } = aBot(p)
+    return bot
+  },
+  'agents.update': (p) => needs(kinds(aBot(p), Number.isSafeInteger, 'expectedRevision'), 'expectedRevision'),
+  'agents.duplicate': (p) => kinds(only('agentId', 'name')(p), isText, 'name'),
+  // The files a Bot made stay on the Mac.
+  'agents.delete': only('agentId'),
+  'hq.bot.get': only('agentId'),
+  'hq.phone.full': (p) => needs(yesNo(only('on', 'confirm')(p), 'on', 'confirm'), 'on'),
+  'hq.notes.get': only('agentId'),
+  'hq.notes.save': notes('agentId'),
+  'hq.about.get': only(),
+  'hq.about.save': notes(),
+  'hq.skills.list': only('agentId'),
+  'hq.skills.set': (p) => needs(kinds(yesNo(only('agentId', 'name', 'on', 'revision')(p), 'on'), isText, 'name', 'revision'), 'name', 'on', 'revision'),
+  // A phone knows a file by its id in the chat, never by where it is.
+  'hq.files.list': only('sessionKey', 'agentId'),
+  'hq.files.read': (p) => yesNo(only('sessionKey', 'id', 'offset', 'revision', 'small')(p), 'small'),
   'hq.approval.status': only('id'),
   // The listener answers this one: only it knows this Mac's addresses.
   'hq.phone.info': only(),
@@ -106,12 +184,15 @@ const rules: Record<string, Clean> = {
 export const phoneMethods: Readonly<Record<string, Clean>> = Object.fromEntries(
   Object.entries(rules).map(([name, clean]) => [name, (params) => clean(named(params))]))
 /** Windows on this Mac have no use for these. */
-export const phoneOnly: ReadonlySet<string> = new Set(['hq.approval.status', 'hq.phone.info'])
+export const phoneOnly: ReadonlySet<string> = new Set([
+  'hq.approval.status', 'hq.phone.info', 'hq.bot.get', 'hq.phone.full', 'hq.notes.get', 'hq.notes.save', 'hq.about.get', 'hq.about.save',
+  'hq.skills.list', 'hq.skills.set',
+])
 
-/** `tick` and `hq.phone.info` come from the listener. */
+/** `tick` and `hq.phone.info` come from the listener. `hq.access.changed` is for this Mac only: it tells the person there. */
 export const phoneEvents: ReadonlySet<string> = new Set([
   'chat', 'agent', 'sessions.changed', 'agents.changed', 'question.requested', 'question.resolved', 'exec.approval.requested',
-  'exec.approval.resolved', 'cron.changed', 'shutdown', 'tick', 'hq.phone.info',
+  'exec.approval.resolved', 'cron.changed', 'projects.changed', 'shutdown', 'tick', 'hq.phone.info',
 ])
 
 /**

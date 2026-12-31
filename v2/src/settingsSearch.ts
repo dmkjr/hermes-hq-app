@@ -333,7 +333,7 @@ export function preferenceResults(query: string, prefs: Preferences, host?: Host
   const matches = settingsMatches(query, prefs, isRemote(host), clawLook(host))
   return matches.filter(({ tab, name }) => {
     // HQ's own Bots take a message at any time, so there is nothing to choose.
-    if (name === 'Send while replying' && isHQ(host)) return false
+    if (['Send while replying', 'Show thinking summaries'].includes(name) && isHQ(host)) return false
     if (name === 'Follow gateway theme' && !host?.clawCatalogs?.themes) return false
     if (tab === 'Voice & microphone') {
       if (

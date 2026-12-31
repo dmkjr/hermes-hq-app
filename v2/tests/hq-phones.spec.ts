@@ -40,8 +40,25 @@ const answer = (app: ElectronApplication, response?: number) =>
 const asked = (app: ElectronApplication) => app.evaluate(() => (globalThis as unknown as { dialogs: Dialogs }).dialogs.asked)
 
 /** The first Bot, made through the screens a person uses, with a model on this computer. */
-async function withBots({ app, page }: { app: ElectronApplication; page: Page }, use: (chat: Page) => Promise<void>) {
-  const server = createServer((_, response) => {
+async function withBots(
+  { app, page }: { app: ElectronApplication; page: Page },
+  use: (chat: Page) => Promise<void>,
+  talk?: (asked: { role: string; content?: unknown }[], chunk: (delta: object, end?: string) => void) => void,
+) {
+  const server = createServer((request, response) => {
+    if (talk && request.url?.endsWith('/chat/completions')) {
+      let body = ''
+      request.on('data', (part) => (body += part))
+      request.on('end', () => {
+        response.setHeader('content-type', 'text/event-stream')
+        talk(JSON.parse(body).messages, (delta, end) => {
+          if (response.destroyed) return
+          response.write('data: ' + JSON.stringify({ id: 'r', object: 'chat.completion.chunk', model: 'garden-7b', choices: [{ index: 0, delta, finish_reason: end ?? null }] }) + '\n\n')
+          if (end) response.end('data: [DONE]\n\n')
+        })
+      })
+      return
+    }
     response.setHeader('content-type', 'application/json')
     response.end(JSON.stringify({ object: 'list', data: [{ id: 'garden-7b', object: 'model' }] }))
   })
@@ -276,5 +293,91 @@ test.describe('a version of HQ that does not run Bots yet', () => {
       (window as unknown as { hq: { call(name: string, request: object): Promise<unknown> } }).hq
         .call('hqHost', { action: 'status' }).then(() => '', (error: Error) => error.message))
     expect(refused).toContain('This version of HQ can’t run Bots by itself yet.')
+  })
+})
+
+test('a chat opened during a reply has its steps, and a message lost to a change on the phone can be sent again', async ({ hq }, info) => {
+  const { app } = hq
+  const asked: string[] = []
+  await app.evaluate(({ dialog }) => { dialog.showMessageBoxSync = () => 1 })
+  await withBots(hq, async (chat) => {
+    await watchDialogs(app)
+    await openPhones(chat)
+    await chat.getByRole('button', { name: 'Add a Phone' }).click()
+    const sheet = chat.getByRole('dialog', { name: 'Add a Phone' })
+    const code = await copied(chat)
+    await answer(app, 1)
+    const phone = await new FakePhone().pair(code)
+    await sheet.getByRole('button', { name: 'Done' }).click()
+    await chat.keyboard.press('Escape')
+
+    const composer = chat.locator('#composer')
+    const write = async (words: string) => {
+      await composer.fill(words)
+      await composer.press('Enter')
+      await expect(composer).toHaveValue('')
+    }
+    await write('Count the pots')
+    const transcript = chat.locator('.transcript')
+    await expect(transcript.getByText('Half of them')).toBeVisible()
+    const lines = async () => (await transcript.locator('.message').allInnerTexts()).map((text) => text.trim())
+    const before = await lines()
+    await chat.reload()
+    await expect(transcript.getByText('Half of them')).toBeVisible()
+    await expect(transcript.getByText('Let me look.')).toHaveCount(1)
+    await expect.poll(lines).toEqual(before)
+    await chat.screenshot({ path: info.outputPath('opened-again.png'), scale: 'css' })
+
+    await write('Buy seeds too')
+    const { sessions: [main] } = await phone.request<{ sessions: { key: string }[] }>('sessions.list')
+    const { messages, sessionId } = await phone.request<{ sessionId: string; messages: { role: string; idempotencyKey: string }[] }>('chat.history', { sessionKey: main.key })
+    const [{ idempotencyKey: first }] = messages.filter((row) => row.role === 'user')
+    await phone.request('chat.rewind', { sessionKey: main.key, action: 'edit', targetId: first, message: 'Count the beds', idempotencyKey: 'hqm-1', expectedSessionId: sessionId, lastSentId: first })
+    const lost = transcript.locator('.message.user', { hasText: 'Buy seeds too' })
+    await expect(transcript.getByText('Count the beds')).toBeVisible()
+    await expect(transcript.getByText('Count the pots')).toHaveCount(0)
+    await expect(transcript.getByText('Not sent', { exact: true })).toHaveAttribute('title', 'This chat was changed, so your message was not sent.')
+    await expect(lost).toHaveCount(1)
+    await expect(transcript.getByText('Answer to beds.')).toBeVisible()
+    await expect(lost).toHaveCount(1)
+    await chat.screenshot({ path: info.outputPath('not-sent.png'), scale: 'css' })
+    await transcript.getByRole('button', { name: 'Try Again' }).click()
+    await expect(transcript.getByText('Answer to seeds.')).toBeVisible()
+    await expect(transcript.getByText('Not sent', { exact: true })).toHaveCount(0)
+    await expect(lost).toHaveCount(1)
+    expect(asked.filter((words) => words.includes('Buy seeds too'))).toHaveLength(1)
+
+    // One that is only here, below everything the Bot read, does not stand in the way of another change.
+    await write('Count the pots')
+    await expect(transcript.getByText('Half of them')).toBeVisible()
+    await write('Buy soil')
+    const now = await phone.request<{ sessionId: string; messages: { role: string; content: unknown; idempotencyKey: string }[] }>('chat.history', { sessionKey: main.key })
+    const pots = now.messages.findLast((row) => row.role === 'user' && JSON.stringify(row.content).includes('Count the pots'))!.idempotencyKey
+    await phone.request('chat.rewind', { sessionKey: main.key, action: 'back', targetId: pots, idempotencyKey: 'hqm-2', expectedSessionId: now.sessionId, lastSentId: pots })
+    const soil = transcript.locator('.message.user', { hasText: 'Buy soil' })
+    await expect(transcript.getByText('Count the pots')).toHaveCount(0)
+    await expect(transcript.getByText('Not sent', { exact: true })).toBeVisible()
+    await expect(transcript.locator('.message.user').last()).toContainText('Buy soil')
+    await lost.locator('.bubble').click({ button: 'right' })
+    await chat.getByRole('menuitem', { name: /^Edit/ }).click()
+    await chat.getByRole('textbox', { name: 'Edit message' }).fill('Count the beds twice')
+    await chat.getByRole('dialog').locator('button.primary').click()
+    await expect.poll(() => asked.filter((words) => words.includes('beds twice')).length).toBe(1)
+    await expect(transcript.getByText('Count the beds twice')).toBeVisible()
+    await expect(lost).toHaveCount(0)
+    await expect(soil).toHaveCount(1)
+    phone.close()
+  }, (messages, chunk) => {
+    const last = messages.at(-1)!
+    const words = JSON.stringify(last.content)
+    if (last.role === 'user') asked.push(words)
+    if (last.role === 'tool') return chunk({ content: 'Half of them' })
+    if (words.includes('Count the pots')) {
+      chunk({ role: 'assistant', content: 'Let me look.' })
+      chunk({ tool_calls: [{ index: 0, id: 'call', type: 'function', function: { name: 'list_files', arguments: '{}' } }] })
+      return chunk({}, 'tool_calls')
+    }
+    chunk({ role: 'assistant', content: words.includes('seeds') ? 'Answer to seeds.' : 'Answer to beds.' })
+    chunk({}, 'stop')
   })
 })

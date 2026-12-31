@@ -5,9 +5,10 @@ import Foundation
 
 extension SessionStore {
     /// Nothing is written: this phone may only look, or HQ on the Mac changes nothing now. Dots go on this phone alone.
-    var keepsReadsHere: Bool {
-        readOnlyGateway || account.isHQ && (client as? OpenClawGatewayClient)?.desk.macReadOnly == true
-    }
+    var keepsReadsHere: Bool { readOnlyGateway || hqClosed }
+
+    /// HQ on the Mac takes no changes now: nothing of its chats and projects is offered to change.
+    var hqClosed: Bool { account.isHQ && (client as? OpenClawGatewayClient)?.desk.macReadOnly == true }
 
     /// The row goes back to what the Mac said last. Sent again later, a read could take away a newer mark.
     func hqMarkRefused(_ ticket: UnreadWriteTicket, _ error: any Error) {

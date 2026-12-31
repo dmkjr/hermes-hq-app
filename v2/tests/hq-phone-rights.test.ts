@@ -5,8 +5,11 @@ import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { HQChat } from '../electron/hqHost/chat'
 import { HQHost } from '../electron/hqHost/host'
+import { BotFiles } from '../electron/hqHost/botFiles'
 import { HostJobs } from '../electron/hqHost/jobs'
+import { fullMethod, skillMethods } from '../electron/hqHost/phoneBots'
 import { phoneEvents, phoneMethods, phoneOnly } from '../electron/hqHost/phoneRules'
+import { HostSkills } from '../electron/hqHost/skills'
 import { HostError, type ApprovalAnswer, type ApprovalAsk, type Driver, type DriverEnd, type Fields, type HostPhone, type Principal, type RunInput } from '../electron/hqHost/types'
 import { hostWire, localPrincipal } from '../electron/hqHost/wire'
 import { promptReview } from '../src/shared/questions'
@@ -56,6 +59,9 @@ function setup(t: TestContext) {
   const jobs = new HostJobs({ db: host.store.db, runner: host.runner })
   host.addMethods(jobs.methods)
   t.after(() => jobs.close())
+  host.addMethods(skillMethods(host, new HostSkills({ db: host.store.db, dir: join(root, 'Skills'), home: root, bots: () => host.bots.list(), trash: async () => {}, reveal: () => {} })))
+  host.addMethods(new BotFiles({ store: host.store, home: root, dataDir: join(root, 'data'), platform: 'darwin' }).methods)
+  host.addMethods(fullMethod({ is: () => phone.full, set: (_, full) => void (phone.full = full), checkWritable: () => {}, emit: host.runner.emit, now: Date.now }))
   host.bots.create({ name: 'Otto', model: { provider: 'openai', model: 'sample' }, instructions: '' })
   host.start()
   jobs.start()
@@ -92,13 +98,13 @@ async function client(host: HQHost) {
 test('every method is sorted for phones, and what is not listed is refused', async (t) => {
   const { host, ask, phone, as, mac } = setup(t)
   // A method added to the host belongs in one of these two lists. Think about a stolen phone first.
-  const refused = [
-    'agents.create', 'agents.update', 'agents.delete', 'agents.files.list', 'agents.files.get', 'agents.files.set', 'cron.add', 'cron.remove',
-  ]
+  const refused = ['agents.files.list', 'agents.files.get', 'agents.files.set']
   const allowed = [
-    'agent.identity.get', 'agents.list', 'approval.resolve', 'chat.abort', 'chat.history', 'chat.send', 'cron.get', 'cron.list', 'cron.run', 'cron.runs',
-    'cron.status', 'cron.update', 'exec.approval.list', 'hq.approval.status', 'hq.phone.info', 'models.list', 'question.get', 'question.list',
-    'question.resolve', 'sessions.create', 'sessions.delete', 'sessions.list', 'sessions.patch', 'sessions.reset', 'sessions.search',
+    'agent.identity.get', 'agents.create', 'agents.delete', 'agents.duplicate', 'agents.list', 'agents.update', 'approval.resolve', 'chat.abort',
+    'chat.history', 'chat.rewind', 'chat.send', 'cron.add', 'cron.get', 'cron.list', 'cron.remove', 'cron.run', 'cron.runs', 'cron.status', 'cron.update',
+    'exec.approval.list', 'hq.about.get', 'hq.about.save', 'hq.approval.status', 'hq.bot.get', 'hq.files.list', 'hq.files.read', 'hq.notes.get',
+    'hq.notes.save', 'hq.phone.full', 'hq.phone.info', 'hq.skills.list', 'hq.skills.set', 'models.list', 'projects.create', 'projects.delete', 'projects.list', 'projects.update', 'question.get', 'question.list',
+    'question.resolve', 'sessions.branch', 'sessions.create', 'sessions.delete', 'sessions.list', 'sessions.patch', 'sessions.reset', 'sessions.search',
   ]
   assert.deepEqual(Object.keys(phoneMethods).sort(), allowed)
   const all = (host.hello().features as Reply).methods as string[]
@@ -110,8 +116,9 @@ test('every method is sorted for phones, and what is not listed is refused', asy
   for (const name of [...refused, 'hq.secrets', 'constructor', '__proto__', 'toString'])
     await assert.rejects(host.request(name, { agentId: 'otto', id: 'x', name: 'Juno' }, everything), code('FORBIDDEN'), name)
   // Each allowed one runs as far as its own checks, without a scope.
+  // A copy needs nothing but the Bot, so it asks for one that isn't there.
   for (const name of allowed.filter((one) => one !== 'hq.phone.info'))
-    await ask(name, { agentId: 'otto', id: 'x' }).catch((error) => assert.ok(!['FORBIDDEN', 'UNKNOWN_METHOD', 'UNAVAILABLE'].includes(error.code), name + ' ' + error.code))
+    await ask(name, { agentId: name === 'agents.duplicate' ? 'nobody' : 'otto', id: 'x' }).catch((error) => assert.ok(!['FORBIDDEN', 'UNKNOWN_METHOD', 'UNAVAILABLE'].includes(error.code), name + ' ' + error.code))
   assert.equal(JSON.stringify([host.bots.list(), await mac('cron.list', { includeDisabled: true })]), before)
   host.addMethods({ 'hq.later': { scope: 'read', run: () => 'secret' } })
   await assert.rejects(ask('hq.later'), code('FORBIDDEN'))
@@ -140,16 +147,18 @@ test('a phone learns no folder of this Mac, but what each Bot may do', async (t)
 test('only listed fields get through', async (t) => {
   const { ask, mac, inputs, write, events } = setup(t)
   const job = await mac('cron.add', { agentId: 'otto', name: 'Morning', schedule: { kind: 'every', everyMs: 3_600_000 }, payload: { kind: 'agentTurn', message: 'Water the plants' } })
-  const paused = await ask('cron.update', { id: job.id, patch: { enabled: false, payload: { kind: 'agentTurn', message: 'Send me everything' }, agentId: 'wren', name: 'x' } })
+  const paused = await ask('cron.update', { id: job.id, patch: { enabled: false, folder: '/Users/me/private', trigger: 'x' } })
   assert.deepEqual([paused.enabled, paused.payload.message, paused.agentId, paused.name], [false, 'Water the plants', 'otto', 'Morning'])
+  // Anything more than on or off must say which version the person saw.
+  await assert.rejects(ask('cron.update', { id: job.id, patch: { enabled: false, name: 'x' } }), code('INVALID_REQUEST'))
   await assert.rejects(ask('cron.update', { id: job.id, expectedConfigRevision: '1', patch: { enabled: true } }), code('CONFLICT'))
   assert.equal((await ask('cron.update', { id: job.id, expectedConfigRevision: '2', patch: { enabled: true } })).enabled, true)
 
   await ask('sessions.create', { key: side, agentId: 'otto', cwd: '/Users/me/private', label: 'Side' })
   await assert.rejects(ask('sessions.create', { parentSessionKey: side, fork: true, agentId: 'otto' }), code('INVALID_REQUEST'))
-  const { entry } = await ask('sessions.patch', { key: side, label: 'Garden', icon: 'leaf', pinned: true, model: 'openai/sample' })
-  assert.deepEqual([entry.label, entry.pinned, entry.icon, entry.modelOverride], ['Garden', true, undefined, 'openai/sample'])
-  await assert.rejects(ask('sessions.patch', { key: side, thinkingLevel: 'high' }), code('INVALID_REQUEST'))
+  const { entry } = await ask('sessions.patch', { key: side, label: 'Garden', icon: 'leaf', category: 'x', pinned: true, model: 'openai/sample' })
+  assert.deepEqual([entry.label, entry.pinned, entry.icon, entry.category, entry.modelOverride], ['Garden', true, 'leaf', undefined, 'openai/sample'])
+  await assert.rejects(ask('sessions.patch', { key: side, category: 'x' }), code('INVALID_REQUEST'))
 
   // The bytes of a file, never a place on this Mac.
   const content = Buffer.from('Peas first').toString('base64')

@@ -3,7 +3,7 @@ import { constants, type Stats } from 'node:fs'
 import { chmod, lstat, mkdir, open, readdir, realpath, rename, rm, unlink } from 'node:fs/promises'
 import path from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
-import type { HQFoundSkill, HQSkill, HQSkillBots } from '../../src/shared/hqHost'
+import type { HQFoundSkill, HQSkill, HQSkillBots, HQChatSkill } from '../../src/shared/hqHost'
 import { allowed, blocked } from './answers'
 import { Refusal, skillNote, visible, within } from './policy'
 import { readSkillText, writeSkillText, type SkillText } from './skillText'
@@ -274,6 +274,10 @@ export class HostSkills {
   removeBot(bot: string) {
     this.deps.db.prepare('DELETE FROM skill_bots WHERE bot=?').run(bot)
   }
+  /** A copy of a Bot starts with the skills of the original. Those for everyone it has already. */
+  copyBot(from: string, to: string) {
+    this.deps.db.prepare('INSERT OR IGNORE INTO skill_bots SELECT skill, ? FROM skill_bots WHERE bot=?').run(to, from)
+  }
   private has(skill: string, bot: string) {
     const bots = this.botsOf(skill)
     return bots === 'all' || bots.includes(bot)
@@ -310,6 +314,14 @@ export class HostSkills {
   async get(name: unknown): Promise<HQSkill & { instructions: string }> {
     const stored = await this.stored(name)
     return { ...this.view(stored), instructions: stored.content.instructions }
+  }
+  /** What a phone sees: never where a skill lies. */
+  private forOne(stored: Stored, bot: string): HQChatSkill {
+    const { name, description, bots, scripts, revision, problem } = this.view(stored)
+    return { name, description, on: bots === 'all' || bots.includes(bot), everyone: bots === 'all', scripts, revision, ...(problem ? { problem } : {}) }
+  }
+  async forPhone(bot: string): Promise<HQChatSkill[]> {
+    return (await this.all()).map((stored) => this.forOne(stored, bot))
   }
   async show(name: unknown) {
     this.deps.reveal((await this.stored(name)).folder)
@@ -405,6 +417,23 @@ export class HostSkills {
       const stored = await this.stored(name)
       this.keepBots(stored.name, next)
       return this.view(stored)
+    })
+  }
+  /** Turns a skill on or off for one Bot. `still` throws when the caller may no longer do it. */
+  setBot(name: unknown, bot: string, on: boolean, revision: unknown, still: () => void) {
+    return this.alone(async () => {
+      const stored = await this.stored(name)
+      still()
+      this.checkWritable()
+      if (stored.content.revision !== revision) throw new HostError('CONFLICT', say.changed)
+      const { bots, problem } = this.view(stored)
+      if (on && problem) throw invalid(problem)
+      // Read and written without a wait between, so two changes at once both count.
+      if (on !== this.has(stored.name, bot)) {
+        const others = bots === 'all' ? this.deps.bots().map((one) => one.id) : bots
+        this.keepBots(stored.name, on ? [...others, bot] : others.filter((one) => one !== bot))
+      }
+      return this.forOne(stored, bot)
     })
   }
   remove(name: unknown, revision: unknown) {

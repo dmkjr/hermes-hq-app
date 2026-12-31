@@ -1,4 +1,6 @@
 import { absoluteFolder, folderName } from '../shared/folderPath'
+import { hasProjects, isHQ } from '../shared/availability'
+import { madeUpFolder, projectNameLimit, shownFolder } from '../shared/hqProjects'
 import { uiText } from '../shared/localization'
 import { errorWords } from '../shared/errorWords'
 import { useCallback, useMemo, useRef, useState } from 'react'
@@ -33,9 +35,10 @@ import {
   type SavedProject,
 } from '../shared/sessionProjects'
 import type { Bot } from '../shared/types'
-import { get, openAgent, pref, startDraft, toast, toggle, useHQ } from '../store'
+import { get, modal, openAgent, pref, startDraft, toast, toggle, useHQ } from '../store'
 import { useSessionChanges } from '../sessionChanges'
 import { invalidateSessionCache } from '../sessionReads'
+import { HomeSettings } from './ProjectOptions'
 import { ProjectIconPicker } from './ProjectIconPicker'
 import { ProjectOrder } from './ProjectOrder'
 import { ProjectStart } from './ProjectStart'
@@ -106,6 +109,9 @@ const looks = (key: string) => (key === homeProject ? undefined : <ProjectLook i
 export function newProjectAction(bots: Bot[], picked?: string): Action {
   const create = (profile: string) => () => openAgent('projects', 'new', profile)
   const disabled = !!get().host?.readOnly || !bots.length
+  // A project of HQ's own Bots is there for all of them, so there is no Bot to choose.
+  if (isHQ(get().host))
+    return { label: uiText('New project…'), divider: true, disabled, action: () => modal('newProject') }
   const bot = bots.find((item) => item.id === picked) ?? (bots.length === 1 ? bots[0] : undefined)
   return {
     label: uiText('New project…'),
@@ -141,7 +147,7 @@ export function projectFilter(
           // A project removed elsewhere can still be cleared here.
           ...chosen
             .filter((key) => key !== homeProject && !known.has(key))
-            .map((key) => row(key, folderName(key))),
+            .map((key) => row(key, madeUpFolder(key) ? uiText('Deleted project') : folderName(key))),
           ...(list.failures.length
             ? [{ label: uiText('Some Bots couldn’t load projects.'), disabled: true }]
             : []),
@@ -185,7 +191,7 @@ export function ProjectGroupTitle({
   return (
     <span className="project-group" data-project-group={group.key}>
       {looks(group.key)}
-      <span className="project-group-name ellipsis" title={absoluteFolder(group.key) ? group.key : undefined}>
+      <span className="project-group-name ellipsis" title={shownFolder(group.key) ? group.key : undefined}>
         {group.project?.name ?? uiText('Home')}
       </span>
       {muted && <BellOff size={13} role="img" aria-label={uiText('Project muted')} />}
@@ -195,7 +201,7 @@ export function ProjectGroupTitle({
 }
 
 // `missed` names Bots whose projects could not be read, so their copy would stay.
-type Edit = { kind: 'icon' | 'rename' | 'remove'; project: SavedProject; missed?: string[] }
+type Edit = { kind: 'icon' | 'rename' | 'remove' | 'settings'; project: SavedProject; missed?: string[] }
 export function EditProject({
   edit,
   close,
@@ -206,10 +212,13 @@ export function EditProject({
   removed?: (key: string) => void
 }) {
   const { project, kind, missed = [] } = edit
+  // One project for every Bot, kept once.
+  const single = madeUpFolder(project.key)
   const [name, type] = useState(project.name)
   const [busy, wait] = useState(false)
   const [error, fail] = useState('')
   if (kind === 'icon') return <ProjectIconPicker id={project.key} name={project.name} close={close} />
+  if (kind === 'settings') return <HomeSettings id={project.key} project close={close} />
   const rename = kind === 'rename'
   const ready = !busy && (!rename || (!!name.trim() && name.trim() !== project.name.trim()))
   async function save() {
@@ -217,7 +226,7 @@ export function EditProject({
     wait(true)
     fail('')
     try {
-      for (const { profile, item } of project.holders) {
+      for (const { profile, item } of single ? project.holders.slice(0, 1) : project.holders) {
         if (rename) await window.hq.rpc(profile, 'projects.update', { id: item.id, name: name.trim() })
         else await window.hq.rpc(profile, 'projects.delete', { id: item.id })
       }
@@ -267,7 +276,7 @@ export function EditProject({
             data-focus
             aria-label={uiText('Project name')}
             value={name}
-            maxLength={96}
+            maxLength={single ? projectNameLimit : 96}
             onChange={(e) => type(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.nativeEvent.isComposing) void save()
@@ -276,16 +285,18 @@ export function EditProject({
         ) : (
           <>
             <strong>{project.name}</strong>
-            {absoluteFolder(project.key) && <p className="project-path">{project.key}</p>}
+            {shownFolder(project.key) && <p className="project-path">{project.key}</p>}
             {missed.length > 0 && (
               <p role="status">
                 {uiText('Some Bots couldn’t load projects.')} {missed.map((id) => '@' + id).join(', ')}
               </p>
             )}
-            {project.holders.length > 1 && <p>{uiText('It is removed for every Bot that has it.')}</p>}
+            {!single && project.holders.length > 1 && <p>{uiText('It is removed for every Bot that has it.')}</p>}
             <p>
               {uiText(
-                'Its chats and its folder are kept. Chats still in the folder will show under Home instead.',
+                single
+                  ? 'Its chats are kept. They will show under Home instead.'
+                  : 'Its chats and its folder are kept. Chats still in the folder will show under Home instead.',
               )}
             </p>
           </>
@@ -457,7 +468,10 @@ export function useProjectGroupActions(
               label: uiText('Project settings…'),
               icon: Settings,
               disabled: !holders.length,
-              action: () => openAgent('projects', 'view:' + holders[0].item.id, holders[0].profile),
+              action: () =>
+                madeUpFolder(key)
+                  ? change({ kind: 'settings', project })
+                  : openAgent('projects', 'view:' + holders[0].item.id, holders[0].profile),
             },
             {
               label: uiText('Rename project…'),
@@ -555,7 +569,7 @@ export function useSessionProjects<T extends ProjectEntry>(
     picked?: string
   },
 ) {
-  const claw = useHQ((s) => s.host?.engine === 'openclaw')
+  const claw = useHQ((s) => !hasProjects(s.host))
   const p = useHQ((s) => s.prefs.sessionPrefs)
   const grouping = useHQ((s) => !s.prefs.flatSessions) && p.groupBy === 'project' && !claw
   const saved = useHQ((s) => s.prefs.sessionFilters?.projects)

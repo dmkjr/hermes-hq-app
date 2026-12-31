@@ -24,6 +24,7 @@ import {
 } from '../shared/projectPage'
 import { homeProject, projectLabel, type SavedProject } from '../shared/sessionProjects'
 import { projectDirectory } from '../shared/projectChats'
+import { madeUpFolder } from '../shared/hqProjects'
 import { errorText, record, string } from '../shared/identity'
 import type { Bot, FolderGrant } from '../shared/types'
 import { get, toast, useHQ } from '../store'
@@ -138,7 +139,7 @@ export function useProjectPageMenu(
     const owner = holder(choice),
       coding = isCoding(prefs, key)
     return menuGroups([
-      ...(owner && projectDirectory(owner.item)
+      ...(owner && projectDirectory(owner.item) && !madeUpFolder(key)
         ? [
             {
               label: uiText('Project files'),
@@ -166,7 +167,7 @@ export function useProjectPageMenu(
             },
           ]
         : []),
-      ...(owner
+      ...(owner && !madeUpFolder(key)
         ? [
             {
               label: uiText('Coding project'),
@@ -177,7 +178,7 @@ export function useProjectPageMenu(
             },
           ]
         : []),
-      ...(coding && repositories && absoluteFolder(key) && !wholeDisk(key)
+      ...(coding && repositories && !madeUpFolder(key) && absoluteFolder(key) && !wholeDisk(key)
         ? [{ label: uiText('Repository…'), icon: GitBranch, disabled: !online, action: () => link(true) }]
         : []),
     ])

@@ -4,7 +4,7 @@ import { DefaultFolder } from './DefaultFolder'
 import {projectKey} from '../shared/projectChats'
 import {useState} from 'react'
 import {Dialog,Feedback,Row,Section,Select,Toggle,useResource} from './ui'
-import {isHQ} from '../shared/availability'
+import {hasProjects,isHQ} from '../shared/availability'
 import {current,get,guardWorkspace,modal,pref,selectBot,startDraft,toast,useHQ,workProfile,type Preferences} from '../store'
 import {errorText,storedId,sessionCount,mainBotProfile} from '../shared/identity'
 import {readOnlyMessage} from '../shared/readOnly'
@@ -54,7 +54,7 @@ function botNames(bots:Bot[]):[string,string][]{
 
 function ProjectRow({choice,change}:{choice:Choice;change:(c:Choice)=>void}){
  const {profile}=choice
- const claw=useHQ(s=>s.host?.engine==='openclaw')
+ const claw=useHQ(s=>!hasProjects(s.host))
  const {loading,error,value,reload}=useResource(async()=>claw?undefined:window.hq.rpc(profile,'projects.list',{}),[profile])
  const projects=(value?.projects??[]).filter(p=>!p.archived)
  const matches=projects.filter(p=>choice.projectKey?projectKey(p,profile)===choice.projectKey:p.id===choice.project)
@@ -138,8 +138,8 @@ export function NewChatKeys({ bot, showShortcuts }: { bot: Bot; showShortcuts: (
           {uiText("Wait for models")}
         </Row>
       </Section>
-      {host?.engine !== 'openclaw' && (
-        <Section title={uiText("Projects and files")}>
+      {hasProjects(host) && (
+        <Section title={isHQ(host) ? uiText("Projects") : uiText("Projects and files")}>
           <Row
             detail={uiText("Choose a project when starting a chat from Sessions.")}
             right={
@@ -169,7 +169,7 @@ export function NewChatKeys({ bot, showShortcuts }: { bot: Bot; showShortcuts: (
           {selected.profile && !askProject && (
             <ProjectRow key={selected.profile} choice={selected} change={change} />
           )}
-          {!host?.readOnly && <DefaultFolder key={'folder:' + bot.id} bot={bot} />}
+          {!host?.readOnly && !isHQ(host) && <DefaultFolder key={'folder:' + bot.id} bot={bot} />}
         </Section>
       )}
       <Section title={mac ? uiText("Mac shortcuts") : uiText("Shortcuts")}>
@@ -211,7 +211,16 @@ export function openNewChat(here=false){
  // A folder nobody saved is not a project of the Bot, but the chat there starts another one in it.
  const folder=here&&t&&!t.projectId?t.draftProject?.folder?t.draftProject.key:t.draftProject?undefined:t.cwd:undefined
  const choice=here&&t?{profile:t.profile,mode:'session' as const,project:t.draftProject?.folder?undefined:t.draftProject?.id||t.projectId}:newChatChoice(get().bots,get().prefs.newChatKey)
+ // HQ's own Bots: a chat can change its project anywhere, so where it is now is asked for.
+ if(here&&t?.sid&&isHQ(get().host)&&hasProjects(get().host))return void besideOwnChat(choice,t).catch(toast)
  void begin(choice,!here&&!!get().prefs.askProjectOnShortcut,!here,folder).catch(toast)
+}
+
+async function besideOwnChat(choice:Choice,{profile,sid}:Thread){
+ const {key}=get(),token=++request
+ const {projects}=await window.hq.rpc(profile,'projects.tree',{preview_limit:0})
+ if(token!==request||get().key!==key)return
+ await begin({...choice,project:projects.find(p=>p.sessionIds?.includes(sid!))?.id})
 }
 
 async function begin(choice:Choice,ask=false,filtered=false,folder?:string){
@@ -226,7 +235,7 @@ async function begin(choice:Choice,ask=false,filtered=false,folder?:string){
  if(!known)return modal(mode==='session'?'newChatWith':'newBotChatWith')
  if(state.workEdit)return guardWorkspace(()=>void begin(choice,ask,filtered,folder).catch(toast))
  if(mode==='botChat')return selectBot(profile)
- if(ask&&state.host?.engine!=='openclaw')return modal('newChatWith',profile)
+ if(ask&&hasProjects(state.host))return modal('newChatWith',profile)
  const sessions=state.workspace?.page==='sessions'
  const stillHere=()=>token===request&&get().key===state.key&&get().workspace===state.workspace&&
     get().prefs.newChatKey===state.prefs.newChatKey&&get().sidebarOpen===state.sidebarOpen&&

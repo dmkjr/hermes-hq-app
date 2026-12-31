@@ -10,6 +10,8 @@ import Security
 nonisolated final class TalkingMac: @unchecked Sendable {
     enum Reply: Sendable {
         case ok(JSONValue)
+        /// Answered as it was at the time of the question, but it takes that many seconds to arrive.
+        case late(Double, JSONValue)
         case no(String, String = "Refused.", details: JSONValue = [:], wait: Int? = nil)
         /// The call arrives, its answer never does.
         case silence
@@ -27,11 +29,18 @@ nonisolated final class TalkingMac: @unchecked Sendable {
     private var calls: [(method: String, params: JSONValue)] = []
     private var gone = false
     private let skew: Double
+    private let extra: [String], features: [String]
+    /// This phone may use Bots with Full access.
+    private let full: Bool
     private(set) var port: UInt16 = 0
 
-    /// `skew`: how many seconds this Mac's clock is ahead.
-    init(skew: Double = 0) async throws {
+    /// `skew`: how many seconds this Mac's clock is ahead. `extra`: what it answers besides the calls every HQ knows.
+    /// `features`: what a known call learned since.
+    init(skew: Double = 0, extra: [String] = [], features: [String] = [], full: Bool = false) async throws {
         self.skew = skew
+        self.extra = extra
+        self.features = features
+        self.full = full
         HQMacRoute.loopbackForTests.set(true)
         let tls = NWProtocolTLS.Options()
         sec_protocol_options_set_local_identity(tls.securityProtocolOptions, sec_identity_create(Self.identity.0)!)
@@ -88,7 +97,8 @@ nonisolated final class TalkingMac: @unchecked Sendable {
         ["defaultId": "otto", "mainKey": "main", "agents": [["id": "otto", "name": "otto", "phone": .string(readOnly ? "read" : "full")]]]
     }
 
-    static func history(_ messages: [JSONValue], running: String? = nil, above: String? = nil, text: String = "") -> JSONValue {
+    static func history(_ messages: [JSONValue], running: String? = nil, above: String? = nil, text: String = "",
+                        steps: [JSONValue] = []) -> JSONValue {
         var info: [String: JSONValue] = ["hasActiveRun": .bool(running != nil)]
         if let running { info["activeRunIds"] = [.string(running)] }
         var page: [String: JSONValue] = ["sessionKey": .string(chat), "sessionId": "s-1", "sessionInfo": .object(info),
@@ -96,6 +106,7 @@ nonisolated final class TalkingMac: @unchecked Sendable {
         if let running {
             var run: [String: JSONValue] = ["runId": .string(running), "text": .string(text)]
             if let above { run["above"] = .string(above) }
+            if !steps.isEmpty { run["steps"] = .array(steps) }
             page["inFlightRun"] = .object(run)
         }
         return .object(page)
@@ -143,18 +154,23 @@ nonisolated final class TalkingMac: @unchecked Sendable {
     private func answer(_ id: JSONValue, _ method: String, _ params: JSONValue, _ socket: NWConnection) {
         if method == "connect" {
             signedIn.append(socket)
+            let methods = ["agents.list", "sessions.list", "chat.history", "chat.send", "chat.abort", "exec.approval.list",
+                           "approval.resolve", "hq.approval.status", "question.list", "cron.list"] + extra
+            var offers: [String: JSONValue] = ["methods": .array(methods.map(JSONValue.string)),
+                                               "events": ["chat", "agent", "tick", "exec.approval.requested", "exec.approval.resolved"]]
+            if !features.isEmpty { offers["extras"] = .array(features.map(JSONValue.string)) }
             return send(["type": "res", "id": id, "ok": true, "payload": [
                 "type": "hello-ok", "protocol": 4, "server": ["version": "1", "connId": "c-1", "product": "hq"],
                 "auth": ["role": "operator", "scopes": ["operator.read", "operator.write", "operator.approvals", "operator.questions"], "deviceToken": "t-1"],
-                "features": ["methods": ["agents.list", "sessions.list", "chat.history", "chat.send", "chat.abort", "exec.approval.list",
-                                         "approval.resolve", "hq.approval.status", "question.list", "cron.list"],
-                             "events": ["chat", "agent", "tick", "exec.approval.requested", "exec.approval.resolved"]],
-                "phone": ["macId": .string(Self.macId), "macName": "Studio Mac", "routes": [.string("127.0.0.1:\(port)")], "readOnly": false],
+                "features": .object(offers),
+                "phone": ["macId": .string(Self.macId), "macName": "Studio Mac", "routes": [.string("127.0.0.1:\(port)")], "readOnly": false, "full": .bool(full)],
             ]], socket)
         }
         calls.append((method, params))
         switch handlers[method]?(params) ?? .no("INVALID_REQUEST", "unknown method: \(method)") {
         case .ok(let payload): send(["type": "res", "id": id, "ok": true, "payload": payload], socket)
+        case .late(let seconds, let payload):
+            queue.asyncAfter(deadline: .now() + seconds) { [weak self] in self?.send(["type": "res", "id": id, "ok": true, "payload": payload], socket) }
         case .no(let code, let message, let details, let wait):
             var error: [String: JSONValue] = ["code": .string(code), "message": .string(message), "details": details]
             if let wait { error["retryable"] = true; error["retryAfterMs"] = .number(Double(wait)) }

@@ -1,3 +1,4 @@
+import { clawList, hasProjects, isHQ } from '../shared/availability'
 import { uiText } from '../shared/localization'
 import { sessionOrderKey } from '../shared/sessionVisibility'
 import { clawFacts, clawGrouping, clawGroupings, clawGroupingTitles } from '../shared/clawSessionList'
@@ -136,6 +137,7 @@ export function useSessionFilters<T extends Entry>(source: T[], loading = false,
     return totals
   }, [source, folders, chosen, projects?.loading, projects?.keyOf])
   const count = states.length + folders.length + chosen.length
+  const hq = useHQ((s) => isHQ(s.host))
   const filters: Action[] = [
     {
       label: uiText("Status filter"),
@@ -147,7 +149,8 @@ export function useSessionFilters<T extends Entry>(source: T[], loading = false,
         action: () => pref({ sessionFilters: { ...filtersPref, states: toggle(states, label), folders } }),
       })),
     },
-    {
+    // HQ's own Bots each have one folder, so there is nothing to choose between.
+    ...(hq ? [] : [{
       label: uiText("Folder filter"),
       disabled: loading || !choices.length,
       sub: choices.map((label) => ({
@@ -156,7 +159,7 @@ export function useSessionFilters<T extends Entry>(source: T[], loading = false,
         checked: folders.includes(label),
         action: () => pref({ sessionFilters: { ...filtersPref, states, folders: toggle(folders, label) } }),
       })),
-    },
+    }]),
     ...(projects ? [projects.filter] : []),
     { label: uiText("Clear filters"), disabled: !count, action: () => pref({ sessionFilters: undefined }) },
   ]
@@ -173,8 +176,9 @@ function SessionView({ rows, filters, count, projects, bots, botChats, opened, r
   const faces = useHQ((s) => s.prefs.sessionFaces !== false)
   const sources = useHQ((s) => s.prefs.sessionSources)
   const flat = useHQ((s) => s.prefs.flatSessions)
-  const showProjects=useHQ(s=>!s.prefs.hideSessionProjects&&s.host?.engine!=='openclaw')
-  const claw=useHQ(s=>s.host?.engine==='openclaw')
+  const showProjects=useHQ(s=>!s.prefs.hideSessionProjects&&hasProjects(s.host))
+  const offersProjects=useHQ(s=>hasProjects(s.host))
+  const claw=useHQ(s=>clawList(s.host))
   const includeProjects = useHQ((s) => s.prefs.projectsInRecent !== false)
   const botChatsMode = useBotChatsMode()
   const [menu, show] = useState<{ at: MenuPoint; trigger: HTMLElement }>()
@@ -228,7 +232,7 @@ function SessionView({ rows, filters, count, projects, bots, botChats, opened, r
           [
             ['date', 'Recent'],
             ['bot', 'Bot'],
-            ['project', projects ? 'Project' : 'Project folder'],
+            ...(offersProjects ? [['project', projects ? 'Project' : 'Project folder']] : []),
             ['status', 'Status'],
           ],
           flat ? '' : (p.groupBy ?? 'date'),
@@ -290,7 +294,7 @@ function SessionView({ rows, filters, count, projects, bots, botChats, opened, r
     ...(claw
       ? []
       : [
-          {
+          ...(!offersProjects ? [] : [{
             label: uiText("Show Projects tab"),
             choice: 'checkbox' as const,
             checked: showProjects,
@@ -301,7 +305,7 @@ function SessionView({ rows, filters, count, projects, bots, botChats, opened, r
             choice: 'checkbox' as const,
             checked: includeProjects,
             action: () => pref({ projectsInRecent: !includeProjects }),
-          },
+          }]),
           ...(botChats ? [botChatsSetting(botChatsMode)] : []),
         ]),
     ...filters,

@@ -1,5 +1,6 @@
-import type { DesktopEvent, Ops, Question, WaitingChats } from '../../src/shared/types'
-import type { ModelOptionsResult } from '../../vendor/hermes/gateway-contract.generated'
+import { hqProjectFolder } from '../../src/shared/hqHost'
+import type { ChatProject, DesktopEvent, Message, Ops, Question, WaitingChats } from '../../src/shared/types'
+import type { ModelOptionsResult, ProjectInfo, ProjectTreeNode, ProjectTreeSession } from '../../vendor/hermes/gateway-contract.generated'
 import { record, string } from '../../src/shared/identity'
 import { promptReview } from '../../src/shared/questions'
 import type { decisionInfo } from '../claw/decision'
@@ -68,6 +69,20 @@ async function worded<T>(work: () => Promise<T>): Promise<T> {
   }
 }
 
+/** One of HQ's projects in the shape the windows know from Hermes. */
+function projectInfo(value: unknown): ProjectInfo {
+  const { id: raw, name, createdAt } = record(value)
+  const id = string(raw)
+  if (!id) throw Error('HQ couldn’t read this project. Refresh and try again.')
+  const path = hqProjectFolder(id)
+  return {
+    id, slug: id, name: string(name), primary_path: path, archived: false,
+    created_at: Math.floor((typeof createdAt === 'number' ? createdAt : 0) / 1000), folders: [{ path, is_primary: true }],
+  }
+}
+const wholeNumber = (value: unknown, otherwise: number, most: number) =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? Math.min(value, most) : otherwise
+
 const providerNames: Record<string, string> = {
   anthropic: 'Anthropic',
   openai: 'OpenAI',
@@ -88,14 +103,44 @@ function explained(value: unknown) {
 const closedBy = ({ decision, by, reason }: Fields) =>
   closedWords({ decision: decision as 'deny', by: by as AnsweredBy | undefined, reason: (reason ?? 'stopped') as 'answered' })
 
+const changedChat = 'The conversation changed. Reopen it before continuing.'
+const thoughtRow = ':thought'
+/** The host's id of the row a window shows. */
+const rowID = (id: string) => id.replace(/^entry:claw:/, '').replace(/:(tool:\d+|error|thought)$/, '')
+/** What the Bot thought before a step, on the step's words. A step without words gets a row for it, above its calls. */
+function addThoughts(rows: Message[], messages: unknown) {
+  if (!Array.isArray(messages)) return rows
+  const thoughts = new Map<string, string>()
+  for (const message of messages.map(record)) {
+    const [first] = Array.isArray(message.content) ? message.content.map(record) : []
+    if (message.role === 'assistant' && first?.type === 'thinking' && string(first.thinking).trim())
+      thoughts.set('entry:claw:' + string(record(message.__openclaw).id), string(first.thinking))
+  }
+  if (!thoughts.size) return rows
+  return rows.flatMap((row): Message[] => {
+    const id = row.role === 'tool' ? row.id.replace(/:tool:\d+$/, '') : row.id
+    const thought = thoughts.get(id)
+    if (!thought) return [row]
+    thoughts.delete(id)
+    return row.role === 'tool' ? [{ id: id + thoughtRow, role: 'assistant', text: '', time: row.time, thought }, row] : [{ ...row, thought }]
+  })
+}
+
 /** OpenClaw's client over HQ's own Bots. Here a decision reaches the exact request the person read, so it can be answered. */
 export class HQChat extends OpenClawChat {
   private deciding = new Set<string>()
+  /** The last messages of each chat that came from this computer. */
+  private readonly mine = new Map<string, Set<string>>()
+  private readonly tell: (event: DesktopEvent) => void
   protected override readonly anytime = true
   /** The last send of each chat. */
   private sends = new Map<string, Promise<unknown>>()
   /** What became of the last requests, for a click that comes just after someone else answered. */
   private readonly closed: Map<string, string>
+  /** Since when each open chat is the version it is now. A window that read it before that has to read it again. */
+  private readonly since = new WeakMap<Session, number>()
+  /** Thinking of a reply under way, for a window that opens its chat now. */
+  private readonly thinking = new WeakMap<Session, { run: string; text: string }>()
   constructor(
     make: (callbacks: Hooks) => Wire,
     emit: (event: DesktopEvent) => void,
@@ -104,6 +149,7 @@ export class HQChat extends OpenClawChat {
     private providerName: (id: string) => string | undefined = () => undefined,
   ) {
     const closed = new Map<string, string>()
+    let projectsChanged = () => {}
     super((hooks) => make({
       ...hooks,
       onEvent: (event, payload) => {
@@ -112,12 +158,94 @@ export class HQChat extends OpenClawChat {
           closed.set(string(about.id), closedBy(about))
           if (closed.size > 200) closed.delete(closed.keys().next().value!)
         }
+        if (event === 'projects.changed') projectsChanged()
         hooks.onEvent(event, payload)
       },
     }), emit, files)
     this.closed = closed
+    this.tell = emit
+    // Each Bot's copy of the list is kept by itself.
+    projectsChanged = () => {
+      for (const profile of this.bots.keys()) emit({ kind: 'refresh', profile, projects: true })
+    }
   }
 
+  protected override event(name: string, payload: Fields) {
+    const chat = this.opened.get(string(payload.sessionKey))
+    if (name === 'sessions.changed' && payload.action === 'reset') this.lost(payload)
+    if (chat && name === 'sessions.changed' && payload.agentId === chat.profile) {
+      const sessionId = string(payload.sessionId)
+      if (payload.action === 'reset' && sessionId && chat.sessionId && sessionId !== chat.sessionId) {
+        // Messages were taken away here or on another device. Every window reads the chat again.
+        this.finish(chat)
+        chat.sessionId = sessionId
+        this.since.set(chat, ++this.ticket)
+        this.publish(chat, 'session.replay_gap', {})
+      }
+    }
+    if (chat && name === 'agent' && payload.stream === 'thinking') {
+      const run = string(payload.runId)
+      const text = string(record(payload.data).delta)
+      if (!text || payload.agentId !== chat.profile || (payload.sessionId && chat.sessionId && payload.sessionId !== chat.sessionId)) return
+      const active = this.start(chat, run)
+      if (!active) return
+      this.flushStream(chat, active)
+      const opening = this.thinking.get(chat)
+      if (opening?.run === run) opening.text += text
+      return this.publish(chat, 'reasoning.delta', { text }, run)
+    }
+    super.event(name, payload)
+  }
+  /** Messages from this computer that nobody will answer, because the chat was changed. The windows still have their words. */
+  private lost(payload: Fields) {
+    const sid = string(payload.sessionKey)
+    const mine = this.mine.get(sid)
+    const runs = (Array.isArray(payload.notRead) ? payload.notRead : []).map(string).filter((run) => mine?.has(run))
+    if (!runs.length) return
+    for (const run of runs) {
+      mine!.delete(run)
+      // Sent again, it keeps its id and is answered after all.
+      this.finished.delete(run)
+    }
+    this.tell({
+      kind: 'chat', profile: string(payload.agentId), sid, type: 'message.unsent',
+      payload: {
+        runs,
+        text: payload.change === 'rewind' ? 'This chat was changed, so your message was not sent.' : 'This chat was started over, so your message was not sent.',
+      },
+    })
+  }
+  private sentHere(sid: string, run: string) {
+    const runs = this.mine.get(sid) ?? new Set()
+    this.mine.set(sid, runs.add(run))
+    if (runs.size > 200) runs.delete(runs.values().next().value!)
+  }
+  protected override liveSteps(chat: Session, pending: Fields) {
+    const messages = (Array.isArray(pending.steps) ? pending.steps : []).map(record)
+    const present = messages.findIndex((message) => record(message.__openclaw).present === true)
+    const thinking = string(pending.thinking)
+    if (present < 0 || !thinking.trim()) return addThoughts(super.liveSteps(chat, pending), messages)
+    // It led to a step that is there already, so it stands above it.
+    this.thinking.delete(chat)
+    const content = messages[present].content
+    const steps = messages.with(present, { ...messages[present], content: [{ type: 'thinking', thinking }, ...(Array.isArray(content) ? content : [])] })
+    return addThoughts(super.liveSteps(chat, { ...pending, steps }), steps)
+  }
+  protected override async readPage(...args: Parameters<OpenClawChat['readPage']>) {
+    const read = await super.readPage(...args)
+    const [, , offset, chat] = args
+    if (chat && !offset) {
+      // Ones that wait since before HQ was opened count too.
+      for (const message of (Array.isArray(read.data.messages) ? read.data.messages : []).map(record)) {
+        const sent = record(record(message.__openclaw).sent)
+        if (sent.waiting === true && sent.phone !== true && string(sent.id)) this.sentHere(chat.sid, string(sent.id))
+      }
+      const { runId, thinking } = record(read.data.inFlightRun)
+      if (string(thinking)) this.thinking.set(chat, { run: string(runId), text: string(thinking) })
+      else this.thinking.delete(chat)
+    }
+    return { ...read, page: { ...read.page, rows: addThoughts(read.page.rows, read.data.messages) } }
+  }
   protected override failure(payload: Fields) {
     return explained(payload.errorMessage)
   }
@@ -227,9 +355,99 @@ export class HQChat extends OpenClawChat {
   /** Only pages that work for these Bots. HQ has its own screens for the rest. */
   override get catalogs() {
     const all = super.catalogs
-    return all && { ...all, tools: all.tools.filter((tool) => tool === 'sessionWorkspace') }
+    // OpenClaw's page of projects is about folders and repositories.
+    return all && { ...all, projects: false, tools: all.tools.filter((tool) => tool === 'sessionWorkspace') }
   }
-  override async rpc(...args: Parameters<OpenClawChat['rpc']>) {
+  /** Whether this HQ keeps projects. */
+  get hasProjects() {
+    return !!super.catalogs?.projects
+  }
+  protected override listed(...[row, main]: Parameters<OpenClawChat['listed']>) {
+    const project = string(row.projectId)
+    return { ...super.listed(row, main), ...(project ? { cwd: hqProjectFolder(project) } : {}) }
+  }
+  protected override placed(project?: ChatProject): Fields {
+    return !project || project.folder ? super.placed(project) : { projectId: project.id }
+  }
+  private async projects(profile: string, method: string, params: Fields) {
+    this.bot(profile)
+    const id = string(params.id)
+    const all = async () => {
+      const { projects } = await this.request('projects.list')
+      return (Array.isArray(projects) ? projects : []).map(projectInfo)
+    }
+    const node = (project: ProjectInfo, chats: ProjectTreeSession[], limit: number, offset = 0): ProjectTreeNode => {
+      const page = chats.slice(offset, offset + limit)
+      const next = offset + page.length
+      return {
+        id: project.id, label: project.name, path: project.primary_path, folders: [project.primary_path!], repos: [],
+        sessionCount: chats.length, lastActive: Math.max(0, ...chats.map((chat) => chat.last_active ?? 0)),
+        previewSessions: page, sessionIds: chats.map((chat) => chat.id),
+        hasMore: next < chats.length, nextCursor: next < chats.length ? String(next) : null,
+      }
+    }
+    switch (method) {
+      case 'projects.list':
+        return { projects: await all(), active_id: null }
+      case 'projects.create':
+        return { project: projectInfo((await this.request(method, { name: params.name })).project) }
+      case 'projects.update':
+        return { project: projectInfo((await this.request(method, { id, name: params.name })).project) }
+      case 'projects.delete':
+        // Windows ask once for every Bot, and there is one project. It is also gone when another device was first.
+        await this.request(method, { id }).catch((error: unknown) => {
+          if (!(error instanceof HostError) || error.code !== 'NOT_FOUND') throw error
+        })
+        return { projects: await all(), active_id: null }
+      case 'projects.tree': {
+        const [projects, chats] = await Promise.all([all(), this.inProjects(profile)])
+        const limit = wholeNumber(params.preview_limit, 3, 200)
+        return {
+          projects: projects.map((project) => node(project, chats.get(project.id) ?? [], limit)),
+          active_id: null,
+          scoped_session_ids: [...chats.values()].flat().map((chat) => chat.id),
+        }
+      }
+      case 'projects.project_sessions': {
+        const [projects, chats] = await Promise.all([all(), this.inProjects(profile)])
+        const project = projects.find((one) => one.id === params.project_id)
+        if (!project) throw new HostError('NOT_FOUND', 'This project was deleted.')
+        const limit = Math.max(1, wholeNumber(params.limit ?? params.session_limit, 50, 1000))
+        return { project: node(project, chats.get(project.id) ?? [], limit, wholeNumber(Number(params.cursor || 0), 0, 1e9)) }
+      }
+    }
+    throw Error('This action isn’t available for these Bots.')
+  }
+  /** One Bot's chats that are in a project, newest first, by project. */
+  private async inProjects(profile: string) {
+    const found = new Map<string, ProjectTreeSession[]>()
+    for (let offset = 0; ; ) {
+      const page = await this.request('sessions.list', { agentId: profile, limit: 1000, offset })
+      const rows: Fields[] = (Array.isArray(page.sessions) ? page.sessions : []).map(record)
+      for (const row of rows) {
+        const project = string(row.projectId)
+        if (!project || row.agentId !== profile) continue
+        const { id, title, preview, source, model, started_at, last_active_at, message_count, running, unread, pinned, cwd } = this.listed(row, false)
+        const chats = found.get(project) ?? []
+        chats.push({ id, title, preview, source, model, started_at, last_active: last_active_at, message_count, is_active: running, unread, pinned, cwd, project_id: project, profile })
+        found.set(project, chats)
+      }
+      const next = page.nextOffset
+      if (typeof next !== 'number' || next <= offset) return found
+      offset = next
+    }
+  }
+  /** HQ makes no folder for a project, so a name is enough. */
+  createProject({ profile, name }: Pick<Ops['createProject'][0], 'profile' | 'name'>): Promise<Ops['createProject'][1]> {
+    return worded(async () => (await this.projects(profile, 'projects.create', { name })).project as ProjectInfo)
+  }
+  /** Without a project the chat goes back to the others. */
+  moveProjectChat({ profile, sid, project }: Pick<Ops['moveProjectChat'][0], 'profile' | 'sid' | 'project'>): Promise<void> {
+    return worded(() => this.patch(profile, sid, { projectId: project || null }))
+  }
+  override async rpc(...args: Parameters<OpenClawChat['rpc']>): ReturnType<OpenClawChat['rpc']> {
+    const [profile, method, params] = args
+    if (method.startsWith('projects.')) return worded(() => this.projects(profile, method, params)) as never
     const result = await worded(() => super.rpc(...args))
     if (args[1] !== 'model.options') return result
     const options = result as ModelOptionsResult
@@ -243,6 +461,12 @@ export class HQChat extends OpenClawChat {
   }
   override async open(...args: Parameters<OpenClawChat['open']>) {
     const chat = await worded(() => super.open(...args))
+    const session = this.opened.get(chat.sid ?? '')
+    const thinking = session && this.thinking.get(session)
+    if (thinking) {
+      this.thinking.delete(session)
+      if (session.run?.id === thinking.run) this.publish(session, 'reasoning.delta', { text: thinking.text, replace: true }, thinking.run)
+    }
     return chat.readonly ? { ...chat, readonly: hqWords(chat.readonly) } : chat
   }
   override roster(...args: Parameters<OpenClawChat['roster']>) {
@@ -264,7 +488,43 @@ export class HQChat extends OpenClawChat {
     return worded(() => super.rename(...args))
   }
   override sessionAction(...args: Parameters<OpenClawChat['sessionAction']>) {
-    return worded(() => super.sessionAction(...args))
+    const [q] = args
+    return worded(() => (q.action === 'revise' ? this.revise(q) : super.sessionAction(...args)))
+  }
+  /** Edit, another answer or back. The host does it in one step, also while a reply is under way. */
+  private async revise(q: Extract<Ops['sessionAction'][0], { action: 'revise' }>): Promise<Ops['sessionAction'][1]> {
+    const chat = this.chat(q.profile, q.sid, true)
+    const { sessionId } = chat
+    if (!sessionId || q.revision < (this.since.get(chat) ?? 0)) throw Error(changedChat)
+    const reply = await this.request('chat.rewind', {
+      sessionKey: q.sid, agentId: q.profile, action: q.way, expectedSessionId: sessionId,
+      ...(q.target ? { targetId: rowID(q.target) } : {}),
+      ...(q.way === 'edit' ? { message: q.text ?? '' } : {}),
+      ...(q.lastSent ? { lastSentId: q.lastSent } : {}),
+      ...(q.id && q.way !== 'back' ? { idempotencyKey: q.id } : {}),
+    })
+    return {
+      revision: chat.revision, generation: chat.generation,
+      ...(reply.runId ? { run: string(reply.runId), status: reply.status === 'queued' ? ('queued' as const) : ('started' as const) } : {}),
+      ...(q.way === 'back' ? { text: string(reply.text), files: Array.isArray(reply.files) ? reply.files.map(string) : [] } : {}),
+    }
+  }
+  /** A copy of the chat, whole or up to one message, as a side chat of the same Bot. */
+  branch(q: Ops['branch'][0]): Promise<Ops['branch'][1]> {
+    return worded(async () => {
+      if (q.kind !== 'chat') throw Error('This action isn’t available for this chat.')
+      const { profile, parent, target } = q
+      if (!this.hasProfile(profile) || !parent.startsWith('agent:' + profile + ':')) throw Error(changedChat)
+      const open = this.opened.get(parent)
+      if (open && q.revision < (this.since.get(open) ?? 0)) throw Error(changedChat)
+      const sid = 'agent:' + profile + ':hq-' + q.id.toLowerCase()
+      const row = await this.request('sessions.branch', {
+        key: parent, newKey: sid, ...(target ? { targetId: rowID(target) } : {}),
+        ...(open?.sessionId ? { expectedSessionId: open.sessionId } : {}),
+      })
+      this.rememberEntry(sid, row)
+      return { sid }
+    })
   }
   override modelControls(...args: Parameters<OpenClawChat['modelControls']>) {
     return worded(() => super.modelControls(...args))
@@ -283,10 +543,14 @@ export class HQChat extends OpenClawChat {
   }
   /** One after the other in each chat: reading a large file must not let a later message pass the one it belongs to. */
   override send(...args: Parameters<OpenClawChat['send']>) {
-    const [{ profile, sid, id, fresh }] = args
+    const [{ profile, sid, id, fresh }, assigned, upload] = args
+    const told = (at: string, submitted?: string) => {
+      this.sentHere(at, id)
+      assigned?.(at, submitted)
+    }
     const chat = profile + '\n' + (sid || (fresh ? id : this.bots.get(profile)?.session))
     const before = this.sends.get(chat) ?? Promise.resolve()
-    const sent = before.catch(() => {}).then(() => worded(() => super.send(...args)))
+    const sent = before.catch(() => {}).then(() => worded(() => super.send(args[0], told, upload)))
     this.sends.set(chat, sent)
     const clear = () => {
       if (this.sends.get(chat) === sent) this.sends.delete(chat)

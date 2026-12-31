@@ -424,6 +424,7 @@ test('A message that waited for read-only to end goes on by itself', async (t) =
 function alerts(s: Setup) {
   const notices: Notice[] = []
   const cleared: ClearNotices[] = []
+  const told: string[] = []
   const state = {
     preferences: { notifications: true, showBody: true, disabledAlerts: [], projectNotify: [] } as AlertPreferences | undefined,
     muted: 0, watched: false, followed: (_profile: string, _sid: string) => false,
@@ -432,9 +433,10 @@ function alerts(s: Setup) {
     preferences: () => state.preferences, mutedUntil: () => state.muted, name: (id) => s.service.botName(id) ?? id,
     followed: (profile, sid) => state.followed(profile, sid), watched: () => state.watched,
     send: (notice) => void notices.push(notice), clear: (target) => void cleared.push(target),
+    tell: (title, detail) => void told.push(title + ': ' + detail),
   })
   s.heard.events = (event, payload) => host.receive(event, payload)
-  return { notices, cleared, state }
+  return { notices, cleared, told, state, host }
 }
 const schedule = (w: Awaited<ReturnType<typeof window>>, patch = {}) => async () => {
   const wire = w.chat.tools('otto')

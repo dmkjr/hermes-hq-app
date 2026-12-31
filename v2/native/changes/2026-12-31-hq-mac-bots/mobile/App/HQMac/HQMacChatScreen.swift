@@ -16,12 +16,16 @@ final class HQMacChatScreen {
     private var words: (id: String, text: String)?
     private var allowed: HQMacApprovalShown?
     private var readOnly: String?
+    private let fullCard = HQMacFullCard()
+    private var fullShown = false
+    private var allowing = false
 
     /// Nil for every other chat.
     init?(_ screen: ChatViewController, unlock: HQMacUnlock = .shared) {
         guard let live = screen.session as? LiveChatSession, live.account.isHQ,
               let client = live.client as? OpenClawGatewayClient else { return nil }
         (self.screen, self.live, self.client, self.unlock) = (screen, live, client, unlock)
+        fullCard.onAllow = { [weak self] in self?.askFull() }
         card.onTap = { [weak self] shown, tap in self?.tapped(shown, tap) }
         let changes = client.desk.changes()
         watching = Task { [weak self] in
@@ -33,7 +37,35 @@ final class HQMacChatScreen {
 
     // MARK: Read only
 
-    var viewOnlyReason: String? { client.desk.isReadOnly(live?.profile ?? "") ? hqText("Use this Bot on your Mac") : nil }
+    var viewOnlyReason: String? {
+        guard client.desk.isReadOnly(live?.profile ?? "") else { return nil }
+        return canAllow == nil ? hqText("Use this Bot on your Mac") : hqText("You can only read here")
+    }
+
+    /// This device can be allowed to use Bots with full access from here. A Mac whose HQ does not know that never can.
+    private var canAllow: HQMacBots? {
+        guard client.desk.isReadOnly(live?.profile ?? ""), let mac = HQMacBots(client), mac.changes("hq.phone.full") else { return nil }
+        return mac
+    }
+
+    private func askFull() {
+        guard let screen, canAllow != nil, !allowing else { return }
+        TextPrompt.confirm(title: hqText("Allow Bots with full access?"), message: HQMacWords.fullMeans, action: hqText("Allow"),
+                           from: screen, sourceView: fullCard) { [weak self] in
+            Task { await self?.allowFull() }
+        }
+    }
+
+    func allowFull() async {
+        guard let mac = canAllow, !allowing else { return }
+        allowing = true
+        defer { allowing = false }
+        if let problem = await HQMacFull.set(true, mac: mac, unlock: unlock) {
+            Haptics.play(.error)
+            screen?.showNotice(problem)
+        }
+        sync()
+    }
 
     // MARK: Requests
 
@@ -55,7 +87,11 @@ final class HQMacChatScreen {
             HQMacApprovalShown(approval: first, bot: screen.botName, count: open.count, busy: busy == first.id,
                                words: words?.id == first.id ? words?.text : nil)
         }
-        if card.update(next) { screen.setMacApproval(next == nil ? nil : card) }
+        let changed = card.update(next), full = next == nil && canAllow != nil
+        if changed || full != fullShown {
+            fullShown = full   // before the call: the screen comes back here while it lays the card out
+            screen.setMacApproval(next != nil ? card : full ? fullCard : nil)
+        }
     }
 
     private func tapped(_ shown: HQMacApprovalShown, _ tap: HQMacApprovalCard.Tap) {
