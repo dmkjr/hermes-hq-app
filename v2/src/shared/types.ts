@@ -546,7 +546,7 @@ export const allowedMethods = [
 ] as const
 type RpcMap = Omit<W.RpcMethods, keyof W.CanonicalRpcMethods> & W.CanonicalRpcMethods
 export type RpcName = Extract<(typeof allowedMethods)[number], keyof RpcMap>
-// The desktop host consumes the refresh hint before calling Hermes.
+// The desktop host consumes the refresh/fresh cache hints before calling Hermes.
 export type RpcInput<M extends RpcName> = RpcMap[M]['params'] &
   (M extends
     | 'profiles.describe'
@@ -557,6 +557,7 @@ export type RpcInput<M extends RpcName> = RpcMap[M]['params'] &
     | 'provider.auth.status'
     ? { refresh?: boolean }
     : unknown) &
+  (M extends 'model.options' ? { fresh?: boolean } : unknown) &
   (M extends 'projects.tree' ? { include_discovered?: false } : unknown)
 export type RpcOutput<M extends RpcName> = RpcMap[M]['result']
 export type HostInfo = {

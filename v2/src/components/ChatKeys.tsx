@@ -236,7 +236,7 @@ async function begin(choice:Choice,ask=false,filtered=false,folder?:string){
    return startDraft(profile,'',found,sessions)
  }
  try{
-   const result=await window.hq.rpc(profile,'projects.list',{})
+   const result=await window.hq.rpc(profile,'projects.list',{refresh:true})
    if(!stillHere())return
    const matches=result.projects.filter(p=>!p.archived&&(choice.projectKey?projectKey(p,profile)===choice.projectKey:p.id===project))
    const found=matches.length===1?matches[0]:undefined

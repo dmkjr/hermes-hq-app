@@ -257,7 +257,7 @@ export async function launchAction(a:QuickAction,main:string,progress:(lines:str
     return 'Submitted to @'+profile
   }
   case 'new-chat':{
-    const project=a.project||a.projectId?favoriteProject(a,(await window.hq.rpc(profile,'projects.list',{})).projects):undefined
+    const project=a.project||a.projectId?favoriteProject(a,(await window.hq.rpc(profile,'projects.list',{refresh:true})).projects):undefined
     check()
     const text=a.message?.trim()?a.message:''
     if(openDraft(profile,text,project)&&a.flag&&text)await send()

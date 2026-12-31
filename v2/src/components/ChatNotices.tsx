@@ -42,6 +42,8 @@ function ActivityGroupView({
 }) {
   const [open, setOpen] = useState(false)
   const date = activityTimeFormat(language, zone)
+  const items = group.activity ?? []
+  const lightweight = items.length <= 3 && items.every((item) => !item.cards && !item.tools)
   return (
     <details
       className="chat-update activity-group"
@@ -52,7 +54,7 @@ function ActivityGroupView({
         <ChevronDown size={14} />
         {group.title}
       </summary>
-      {(open || find) && (
+      {(open || find || lightweight) && (
         <div>
           {group.activity?.map((g) => {
             const at = g.message?.time || g.tools?.[0]?.time || g.source?.time

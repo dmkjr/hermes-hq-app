@@ -257,7 +257,7 @@ export class CloudManager {
         return await this.list(account, signal)
       }
       if (q.kind === 'gatewayDesktop' || q.kind === 'desktopSignOut') throw Error(unavailable)
-      if (q.kind === 'list') return previous ? await this.list(previous, signal) : empty()
+      if (q.kind === 'list') return previous ? await this.list(previous, signal, undefined, q.refresh === true) : empty()
       if (!('account' in q)) throw Error(changed)
       const account = q.account
       this.portal.assert(account)
@@ -267,7 +267,7 @@ export class CloudManager {
         await nav.clear(account)
         return empty()
       }
-      if (q.kind === 'detail') return await this.list(account, signal, q.agent)
+      if (q.kind === 'detail') return await this.list(account, signal, q.agent, q.refresh === true)
       if (q.kind === 'desktop' || q.kind === 'connect') {
         const view = await this.list(account, signal, q.agent)
         const agent = view.agents.find((a) => a.id === q.agent)

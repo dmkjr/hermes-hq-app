@@ -831,7 +831,7 @@ const ToolGroupView = memo(function ToolGroupView({
     last = list.at(-1)!
   const active = list.findLast((item) => item.pending)
   const status = active ?? list.find((item) => item.toolFailed || item.stopped) ?? last
-  const mounted = open || find
+  const mounted = open || find || (list.length <= 4 && list.some((item) => item.toolFailed || item.stopped))
   return (
     <details
       className={indicator ? 'tool-group live-steps' : 'tool-group'}
@@ -1086,7 +1086,7 @@ function NoteResultBubble({
           <ChevronDown size={14} />
           {m.text}
         </summary>
-        {(open || find) && (
+        {(open || find || m.protectedTurn) && (
           <div className="markdown">
             {m.protectedTurn ? (
               <div style={{ whiteSpace: 'pre-wrap' }}>{m.result}</div>
@@ -1240,6 +1240,24 @@ export const Bubble = memo(function Bubble(props: BubbleProps) {
   return <StandaloneBubble {...props} />
 })
 
+function BubbleContextMenu({
+  at,
+  profile,
+  close,
+  buildItems,
+}: {
+  at: MenuPoint & { excerpt?: string; react?: boolean; link?: Action[] }
+  profile: string
+  close: () => void
+  buildItems: () => Action[]
+}) {
+  const gbrain = useHQ((s) => s.host?.gbrainInstalled?.[profile])
+  useEffect(() => {
+    if (gbrain === undefined) window.dispatchEvent(new Event('hq-gbrain-ensure'))
+  }, [gbrain, profile])
+  return <Menu at={at} close={close} items={buildItems()} />
+}
+
 function BubbleView({
   source,
   m,
@@ -1258,7 +1276,6 @@ function BubbleView({
   const [dismissed, dismiss] = useState(false)
   const [fallbackOpen, setFallbackOpen] = useState(false)
   const [thoughtOpen, setThoughtOpen] = useState(false)
-  const [voiceOpen, setVoiceOpen] = useState(focus)
   const contentRoot = useRef<HTMLDivElement>(null)
   const [cancelling, cancel] = useState<string>()
   const [cancellingQueue, setCancellingQueue] = useState(false)
@@ -1464,8 +1481,8 @@ function BubbleView({
       return []
     return [savePrompt(text)]
   }
-  const items = at
-    ? menuGroups(
+  const buildMenuItems = () =>
+    menuGroups(
         [
           { label: uiText('Reply'), icon: Reply, disabled: readOnly, action: quote },
           ...(mentionable
@@ -1613,7 +1630,6 @@ function BubbleView({
             ]
           : []),
       )
-    : []
   function showMenu(point: MenuPoint, root: Element) {
     const selection = window.getSelection()
     const content = root.querySelector('.markdown,.user-content')
@@ -1818,21 +1834,16 @@ function BubbleView({
                   <details
                     className="voice-record"
                     open={focus || undefined}
-                    onToggle={(e) => setVoiceOpen(e.currentTarget.open)}
                   >
                     <summary>
                       <ChevronDown size={15} />
                       {m.voiceTitle}
                     </summary>
-                    {(voiceOpen || focus || find) && (
-                      <>
-                        <div>{m.text.slice(m.voiceTitle.length + 2)}</div>
-                        {fold && (
-                          <button className="link" aria-expanded={fold.expanded} onClick={fold.toggle}>
-                            {fold.expanded ? uiText('Hide') : uiText('Show')} original messages ({fold.count})
-                          </button>
-                        )}
-                      </>
+                    <div>{m.text.slice(m.voiceTitle.length + 2)}</div>
+                    {fold && (
+                      <button className="link" aria-expanded={fold.expanded} onClick={fold.toggle}>
+                        {fold.expanded ? uiText('Hide') : uiText('Show')} original messages ({fold.count})
+                      </button>
                     )}
                   </details>
                 ) : (
@@ -2084,10 +2095,11 @@ function BubbleView({
       )}
       {m.sent && !m.delivery && <SentHistoryStatus until={m.sent.until} />}
       {at && (
-        <Menu
+        <BubbleContextMenu
           at={at}
+          profile={profile}
           close={() => menu(undefined)}
-          items={at.react ? reactions : (at.link ?? (at.excerpt ? selectionItems(at.excerpt) : items))}
+          buildItems={() => (at.react ? reactions : (at.link ?? (at.excerpt ? selectionItems(at.excerpt) : buildMenuItems())))}
         />
       )}
       {fact?.key === key && (

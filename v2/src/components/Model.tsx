@@ -138,7 +138,7 @@ function LoginPicker({
   const result = useResource(
     () =>
       !claw && !sid && !priceRefresh
-        ? readProfileCatalog(usage)
+        ? readProfileCatalog(usage, true)
         : window.hq.rpc(bot.id, 'model.options', {
             session_id: sid,
             picker_usage: false,

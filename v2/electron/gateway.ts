@@ -1883,12 +1883,20 @@ export class Hermes {
     const cachePolicy = CACHED_RPC_TTL[method]
     if (cachePolicy) {
       const refresh = params.refresh === true
+      const fresh = method === 'model.options' && params.fresh === true
       let requestParams = params
       if ('refresh' in params && method !== 'model.options') {
         const { refresh: _refresh, ...rest } = params
         requestParams = rest
       }
-      const ttl = refresh || (method === 'model.options' && params.picker_usage === true) ? 0 : cachePolicy.ttl
+      if ('fresh' in requestParams && method === 'model.options') {
+        const { fresh: _fresh, ...rest } = requestParams
+        requestParams = rest
+      }
+      const ttl =
+        refresh || (method === 'model.options' && (params.picker_usage === true || Boolean(requestParams.session_id)))
+          ? 0
+          : cachePolicy.ttl
       if (refresh) this.readCache.invalidateDomain(cachePolicy.domain, profile)
       return this.readCache.get(
         cachePolicy.domain,
@@ -1901,6 +1909,8 @@ export class Hermes {
           const answer = this.client(profile).request(method, requestParams)
           return method === 'projects.list' ? answer.then((list) => this.noteProjects(profile, list)) : answer
         },
+        undefined,
+        fresh ? { bypassCache: true } : undefined,
       )
     }
     if (method === 'provider.auth.refresh') {
@@ -1976,7 +1986,7 @@ export class Hermes {
     fresh = true,
   ): Promise<W.CanonicalSessionListRow | undefined> {
     if (!fresh && !linked) {
-      return this.readCache.get('sessions', profile, 'registry', 5000, () => this.registry(profile, false, true))
+      return this.readCache.get('sessions', profile, 'registry', 0, () => this.registry(profile, false, true))
     }
     const client = this.client(profile)
     const current = this.currentConnection(profile, client)
@@ -2629,7 +2639,7 @@ export class Hermes {
     }
   }
   preview(profile: string): Promise<Partial<Bot>> {
-    return this.readCache.get('sessions', profile, 'preview', 4000, async () => {
+    return this.readCache.get('sessions', profile, 'preview', 0, async () => {
       const version = this.previewVersion.get(profile) ?? 0
       const row = await this.registry(profile, false, false),
         sid = storedId(row)

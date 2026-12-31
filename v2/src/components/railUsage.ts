@@ -156,6 +156,7 @@ export class ProfileUsage {
   private providerSet = ''
   private seen = new Map<string, Record<string, SeenUsage>>()
   private lastReset = 0
+  private catalogFresh = false
   warmTries = 0
   statusTries = 0
   pendingTries = 0
@@ -236,11 +237,22 @@ export class ProfileUsage {
     this.refresh()
   }
 
+  markCatalogFresh() {
+    this.catalogFresh = true
+  }
+
+  consumeCatalogFresh() {
+    const fresh = this.catalogFresh
+    this.catalogFresh = false
+    return fresh
+  }
+
   refresh(manual = false) {
     this.statusTries = 0
     this.pendingTries = 0
     this.warmTries = 0
     this.manualWarm = manual
+    this.catalogFresh = true
     this.status.invalidate()
     this.catalog.invalidate()
     this.bars.invalidate()

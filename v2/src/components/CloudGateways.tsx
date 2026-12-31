@@ -309,7 +309,7 @@ export function CloudGateways({ cancel, close, inline, at }: Props) {
     void run({ kind: 'review', account, draft: { action: form.action, agent: agent?.id, values } })
   }
   const refresh = () =>
-    void run(agent && account ? { kind: 'detail', account, agent: agent.id } : { kind: 'list' })
+    void run(agent && account ? { kind: 'detail', account, agent: agent.id, refresh: true } : { kind: 'list', refresh: true })
   const portal = (page: 'agents' | 'billing') =>
     void window.hq.call('external', { url: 'https://portal.nousresearch.com/' + page }).catch(toast)
   const forms = state?.forms.filter((item) => offer(item, agent)) ?? []

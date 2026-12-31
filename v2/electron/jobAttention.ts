@@ -14,7 +14,7 @@ export function checkedProfiles(value: unknown) {
   return [...new Set(value as string[])]
 }
 
-const JOBS_TTL_MS = 5000
+const JOBS_TTL_MS = 0
 const JOBS_CONCURRENCY = 3
 const PROBE_WAIT_MS = 250
 
@@ -22,7 +22,7 @@ type JobsState = {
   cache: ReadCache
   connection?: number
   older: boolean
-  probing?: Promise<void>
+  probing?: { profile: string; task: Promise<JobRead> }
   active: number
   waiters: (() => void)[]
 }
@@ -105,15 +105,18 @@ export async function hermesJobs(
   if (firstOther && !state.older) {
     if (!state.probing) {
       probeTask = readSafe(firstOther)
-      const probe = probeTask.then(
-        () => {},
-        () => {},
-      )
-      state.probing = probe.finally(() => {
-        if (state.probing === probe) state.probing = undefined
+      const entry = { profile: firstOther, task: probeTask }
+      state.probing = entry
+      void probeTask.finally(() => {
+        if (state.probing === entry) state.probing = undefined
       })
+    } else if (state.probing.profile === firstOther) {
+      probeTask = state.probing.task
     }
-    const waitProbe = state.probing
+    const waitProbe = state.probing.task.then(
+      () => {},
+      () => {},
+    )
     let timer: ReturnType<typeof setTimeout> | undefined
     await Promise.race([
       waitProbe,

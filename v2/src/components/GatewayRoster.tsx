@@ -26,6 +26,7 @@ import { moveGateway } from '../shared/rosterView'
 
 export const GATEWAY_ROSTER_STARTUP_DELAY_MS = 1200
 const GATEWAY_ROSTER_FOCUS_COOLDOWN_MS = 15_000
+const GATEWAY_ROSTER_FOCUS_DEBOUNCE_MS = 1200
 
 // The shared strip owns the opt-in and the gateway labels. Rows only navigate
 // to the owning window. Messages, editors and permissions stay there.
@@ -70,7 +71,13 @@ export function useOtherGateways() {
       startupPending.current = true
       return
     }
+    let pendingFocus: ReturnType<typeof setTimeout> | undefined
+    const clearPendingFocus = () => {
+      clearTimeout(pendingFocus)
+      pendingFocus = undefined
+    }
     const refresh = () => {
+      clearPendingFocus()
       if (!windowHidden() && document.hasFocus()) {
         startupPending.current = false
         lastReload.current = Date.now()
@@ -78,13 +85,22 @@ export function useOtherGateways() {
       }
     }
     const onFocus = () => {
-      if (windowHidden() || !document.hasFocus() || startupPending.current) return
-      if (Date.now() - lastReload.current < GATEWAY_ROSTER_FOCUS_COOLDOWN_MS) return
+      if (windowHidden()) {
+        clearPendingFocus()
+        return
+      }
+      if (!document.hasFocus() || startupPending.current) return
+      if (Date.now() - lastReload.current < GATEWAY_ROSTER_FOCUS_COOLDOWN_MS) {
+        clearPendingFocus()
+        pendingFocus = setTimeout(refresh, GATEWAY_ROSTER_FOCUS_DEBOUNCE_MS)
+        return
+      }
       refresh()
     }
     const stopPoll = startVisibleInterval(refresh, 25_000, { runOnVisible: false })
     const stop = window.hq.listen((event) => {
       if (event.kind === 'gatewayRosterChanged' && !windowHidden()) {
+        clearPendingFocus()
         startupPending.current = false
         lastReload.current = Date.now()
         reload()
@@ -93,6 +109,7 @@ export function useOtherGateways() {
     window.addEventListener('focus', onFocus)
     onVisibilityChange(onFocus)
     return () => {
+      clearPendingFocus()
       stop()
       stopPoll()
       window.removeEventListener('focus', onFocus)

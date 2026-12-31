@@ -209,6 +209,7 @@ function usePending(
       // Another open panel may already have asked again.
       if (entry.catalog.snapshot().value !== value || entry.catalog.pending || entry.catalog.snapshot().loading) return
       entry.pendingTries++
+      entry.markCatalogFresh()
       entry.catalog.invalidate()
     }
     const read = () => {
@@ -226,13 +227,15 @@ function usePending(
   return loading || pendingDelay(value?.providers ?? [], entry.pendingTries) !== undefined
 }
 
-export function readProfileCatalog(entry: ProfileUsage) {
-  return entry.readCatalog(() =>
-    window.hq.rpc(entry.profile, 'model.options', {
+export function readProfileCatalog(entry: ProfileUsage, fresh = false) {
+  return entry.readCatalog(() => {
+    const bypass = entry.consumeCatalogFresh() || fresh
+    return window.hq.rpc(entry.profile, 'model.options', {
       include_unconfigured: false,
       picker_usage: false,
-    }),
-  )
+      ...(bypass ? { fresh: true } : {}),
+    })
+  })
 }
 
 const noSession = new SessionReading()
@@ -383,6 +386,7 @@ export function useUsage(
       offVisibilityChange(retry)
       if (entry.warmTries !== attempt || entry.catalog.snapshot().at !== catalog.at) return
       entry.warmTries++
+      entry.markCatalogFresh()
       entry.catalog.invalidate()
     }
     const timer = window.setTimeout(() => {

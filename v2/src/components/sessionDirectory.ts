@@ -868,6 +868,7 @@ export function useProjectStatus(
   })
   const ownersDirty = useMemo(() => {
     const tracker = prevUnresolved.current
+    if (!enabled) return tracker.result
     const nextByProfile = new Map<string, string>()
     for (const [profile, ids] of unresolved) nextByProfile.set(profile, ids.join('\0'))
     const snapshotSig = JSON.stringify([...nextByProfile.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
@@ -891,7 +892,7 @@ export function useProjectStatus(
       tracker.result = { revision: tracker.revision, profiles: changed }
     }
     return tracker.result
-  }, [signature, unresolved])
+  }, [enabled, signature, unresolved])
   const owners = useProfileResults(
     unresolvedProfiles,
     (profile, _signal, force) => {

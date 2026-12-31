@@ -58,7 +58,7 @@ export function Inbox({ bot, leave, openJobs }: FeatureProps & { openJobs?: () =
   useEffect(() => {
     let timer: number | undefined
     let dirty = false
-    let lastFocus = Date.now()
+    let lastFocus = 0
     // Focus and visibility can arrive together just after opening Inbox.
     const schedule = (delay: number) => {
       window.clearTimeout(timer)

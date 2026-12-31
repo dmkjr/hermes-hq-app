@@ -1286,7 +1286,7 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
      for(const row of result.rows)mapping[JSON.stringify([profile,row.id])]=result.owner
      if(arch?.owner===key){
        const known=existing
-       const archivedMembers=projectConversations(profile,key,projectRootsList,[],[],result.marks,projectFolders,
+       const archivedMembers=projectConversations(profile,key,projectRootsList,[],result.tree,result.marks,projectFolders,
          {rows:arch.rows,member:id=>projectFolders.has(known?.[JSON.stringify([profile,id])]??'')},result.holderIds)
        for(const row of archivedMembers)mapping[JSON.stringify([profile,row.id])]=result.owner
      }
@@ -1323,7 +1323,7 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
          const activeIds=new Set(baseRows.map(r=>r.id))
          const archMembers=home
            ? homeConversations([],arch.rows,auth.marks,row=>findProject.current(profile,row))
-           : projectConversations(profile,key,projectRootsList,[],[],auth.marks,projectFolders,
+           : projectConversations(profile,key,projectRootsList,[],auth.tree,auth.marks,projectFolders,
                {rows:arch.rows,member:id=>projectFolders.has(known?.[JSON.stringify([profile,id])]??'')},auth.holderIds)
          const extra=archMembers.filter(r=>!activeIds.has(r.id))
          map.set(profile,[...baseRows,...extra].filter(r=>!pendingSet.has(pairKey(profile,r.id))))

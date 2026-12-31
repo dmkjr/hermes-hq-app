@@ -167,14 +167,17 @@ export class ReadCache {
     ttlMs: number,
     load: () => Promise<T>,
     now = Date.now(),
+    options?: { bypassCache?: boolean },
   ): Promise<T> {
     const fullKey = JSON.stringify([domain, profile, key])
     const gEpoch = this.globalEpoch
     const dEpoch = this.epoch(domain, profile)
+    const bypass = options?.bypassCache === true
 
     if (ttlMs > 0) {
       const cached = this.entries.get(fullKey)
       if (
+        !bypass &&
         cached &&
         cached.until > now &&
         cached.globalEpoch === gEpoch &&

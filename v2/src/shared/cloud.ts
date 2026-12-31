@@ -73,9 +73,11 @@ export type CloudView = {
   balance?: string
 }
 export type CloudCommand =
-  | { kind: 'list' | 'login' }
+  | { kind: 'list'; refresh?: boolean }
+  | { kind: 'login' }
   | { kind: 'logout' | 'discard'; account: string }
-  | { kind: 'detail' | 'desktop'; account: string; agent: string }
+  | { kind: 'detail'; account: string; agent: string; refresh?: boolean }
+  | { kind: 'desktop'; account: string; agent: string }
   /** This window's own gateway: its hosted Desktop, with or without a Nous Portal sign-in. */
   | { kind: 'gatewayDesktop' }
   /** Forgets the hosted Desktop's saved sign-in for one agent address and closes its window. */

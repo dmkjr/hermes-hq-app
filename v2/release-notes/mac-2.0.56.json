@@ -2,7 +2,7 @@
   "build": "2.0.56",
   "platform": "mac",
   "version": "2.0.56",
-  "summary": "Full-page spreadsheets, faster chats with lower memory use, instant new project chats, and monthly tasks on the 31st.",
+  "summary": "Full-page spreadsheets, faster chats and project switching, shorter Kanban Done columns, and instant new project chats.",
   "improved": [
     {
       "title": "Spreadsheets that fit the screen",
@@ -11,6 +11,26 @@
     {
       "title": "Faster chats, lower memory and calmer idle use",
       "detail": "HQ now pauses background work while hidden, loads long chats and project lists with fewer reads, and keeps memory steady during long sessions."
+    },
+    {
+      "title": "Faster switching between projects",
+      "detail": "Going from one project to the next reuses the chat lists HQ read a few seconds ago instead of asking every bot again. New activity and Refresh still update them.",
+      "prs": [
+        {
+          "number": 1604,
+          "by": "dmkjr"
+        }
+      ]
+    },
+    {
+      "title": "Shorter Done and Archived columns in Kanban",
+      "detail": "Done and Archived now start with the 15 most recently finished cards, newest first. Choose Show more for 20 older ones at a time. The count and search still cover every card.",
+      "prs": [
+        {
+          "number": 1602,
+          "by": "dmkjr"
+        }
+      ]
     }
   ],
   "fixed": [
@@ -25,14 +45,28 @@
       ]
     },
     {
+      "title": "Unblock on a Kanban card's menu",
+      "detail": "Right-click a blocked card and choose Unblock to review unblocking it, also when it still waits on other tasks. Before, HQ asked to move it to Ready.",
+      "prs": [
+        {
+          "number": 1600,
+          "by": "dmkjr"
+        }
+      ]
+    },
+    {
+      "title": "Sessions always opens up to date",
+      "detail": "A chat you started on another device shows as soon as you open Sessions or press Refresh, instead of being missed for a few seconds."
+    },
+    {
       "title": "Monthly tasks on the 31st",
       "detail": "With HQ push add-on 0.9.115, a monthly task due on the 31st keeps its time of day when you tick it off on another device."
     }
   ],
   "test": [
     "Open an Excel file with several tabs. Scroll sideways, change tabs, tap a cell and search.",
-    "Start a chat from a project's page, send a message, then go back to the project. The new chat should appear in the list right away.",
-    "Open a busy project, stream a long reply, and switch between chats and tabs. Check that scrolling stays smooth and idle CPU stays low.",
-    "With push add-on 0.9.115, tick off a monthly task due on the 31st on another device and check that it keeps its time of day on Mac."
+    "Open several projects one after another, start a new chat in one, and check that switching stays quick and Refresh picks up new chats.",
+    "Open a busy chat, stream a long reply, and switch between chats and tabs. Check that scrolling stays smooth and idle CPU stays low.",
+    "On a Kanban board with over 15 finished cards, try Show more, then right-click a blocked card and choose Unblock."
   ]
 }

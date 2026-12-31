@@ -196,7 +196,7 @@ async function newChat(q: ShortcutRequest, profile: string, signal: AbortSignal)
   if (q.args.project !== undefined) {
     const ref = shortcutTarget(q, 'project', q.args.project)
     if (profile !== ref.profile || isOpenClaw(get().host)) throw Error('Choose a project for this Bot.')
-    const list = await window.hq.rpc(profile, 'projects.list', {})
+    const list = await window.hq.rpc(profile, 'projects.list', { refresh: true })
     const row = list.projects.find((p) => !p.archived && p.id === ref.id)
     if (!row) throw Error('Choose an available project.')
     project = { id: row.id, name: row.name, key: projectKey(row, profile) }

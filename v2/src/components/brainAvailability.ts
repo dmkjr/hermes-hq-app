@@ -1,9 +1,9 @@
-import { useEffect } from 'react'
+import { useEffect, useRef } from 'react'
 import { get, set, useHQ } from '../store'
 import { GBrainStatusCache } from '../shared/gbrainAvailability'
 import { windowHidden } from '../windowVisibility'
 
-export const GBRAIN_STARTUP_DELAY_MS = 1800
+export const GBRAIN_STARTUP_DELAY_MS = 300
 const GBRAIN_FOCUS_COOLDOWN_MS = 30_000
 const cache = new GBrainStatusCache()
 const owner = (s: ReturnType<typeof get>) => JSON.stringify([s.host?.gatewayId, s.host?.favoriteAccountDigest, s.host?.engine])
@@ -22,6 +22,7 @@ export function useGBrainDiscovery() {
     const profile = s.reply?.key && s.threads[s.reply.key]?.profile
     return profile && s.bots.some(b => b.id === profile && !b.hidden && !b.members) ? profile : undefined
   })
+  const started = useRef(false)
   useEffect(() => {
     let cancelled = false
     let generation = 0
@@ -56,19 +57,32 @@ export function useGBrainDiscovery() {
       set(s => s.host?.gbrainInstalled ? { host: { ...s.host, gbrainProfile: active, gbrainInstalled: undefined } } : {})
     } else {
       set(s => s.host ? { host: { ...s.host, gbrainProfile: active, gbrainInstalled: undefined } } : {})
-      startupTimer = setTimeout(() => { void refresh() }, GBRAIN_STARTUP_DELAY_MS)
+      if (!started.current) {
+        started.current = true
+        startupTimer = setTimeout(() => { void refresh() }, GBRAIN_STARTUP_DELAY_MS)
+      } else {
+        void refresh()
+      }
     }
     const foreground = () => {
       if (windowHidden() || startupTimer !== undefined || Date.now() - lastCheck < GBRAIN_FOCUS_COOLDOWN_MS) return
       void refresh()
     }
+    const ensure = () => {
+      if (!online || windowHidden()) return
+      if (startupTimer !== undefined || (active && get().host?.gbrainInstalled?.[active] === undefined)) {
+        void refresh()
+      }
+    }
     const changed = () => { void refresh(true) }
     window.addEventListener('focus', foreground)
+    window.addEventListener('hq-gbrain-ensure', ensure)
     window.addEventListener('hq-gbrain-changed', changed)
     return () => {
       cancelled = true
       clearTimeout(startupTimer)
       window.removeEventListener('focus', foreground)
+      window.removeEventListener('hq-gbrain-ensure', ensure)
       window.removeEventListener('hq-gbrain-changed', changed)
     }
   }, [scope, online, active, other])
