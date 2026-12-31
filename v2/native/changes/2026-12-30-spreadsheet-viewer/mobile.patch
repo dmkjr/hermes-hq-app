@@ -72,3 +72,32 @@ index 844a6c0..22c6e0c 100644
          // A photo opens in a viewer it can be flung out of (Quick Look takes no swipe to close).
          if LocalPhotoViewer.opens(url) {
              LocalPhotoViewer.present(url, from: controller) { [weak controller] in
+diff --git a/App/Chat/Viewer/ArtifactAskBar.swift b/App/Chat/Viewer/ArtifactAskBar.swift
+--- a/App/Chat/Viewer/ArtifactAskBar.swift
++++ b/App/Chat/Viewer/ArtifactAskBar.swift
+@@ -140,5 +140,9 @@
+     var isInputFocused: Bool { field.isFirstResponder }
+-
++
++    /// A viewer with its own compact toolbar owns the expansion of this field.
++    var onCollapse: (() -> Void)?
++    func focusQuestion() { field.becomeFirstResponder() }
++
+     func dismissKeyboard() {
+         if field.isFirstResponder { field.resignFirstResponder() }
+     }
+@@ -184,4 +188,5 @@
+     @objc private func toggleAsk() {
++        if let onCollapse { onCollapse(); return }
+         guard !PageInputPreference.showsInputs else { return }
+         setExpanded(isHidden)
+         if !isHidden { field.becomeFirstResponder() }
+@@ -271,7 +276,7 @@
+         return [send]
+         #else
+         let send = UIKeyCommand(input: "\r", modifierFlags: .command, action: #selector(submitFromKey))
+-        guard !PageInputPreference.showsInputs, !isHidden else { return [send] }
++        guard onCollapse != nil || !PageInputPreference.showsInputs, !isHidden else { return [send] }
+         return [send, UIKeyCommand(input: UIKeyCommand.inputEscape, modifierFlags: [], action: #selector(toggleAsk))]
+         #endif
+     }

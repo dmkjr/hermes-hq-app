@@ -36,6 +36,16 @@ nonisolated struct SheetColor: Hashable, Sendable {
         tint >= 0 ? mixed(with: .white, min(1, tint)) : mixed(with: .black, min(1, -tint))
     }
 
+    /// Near-white stripes should stay close to the page. Give stronger highlights more of their original hue.
+    func darkFill(on page: SheetColor) -> SheetColor {
+        guard luminance > 0.3 else { return contrast(with: page) < 1.2 ? mixed(with: .white, 0.12) : self }
+        let low = min(red, green, blue), range = max(red, green, blue) - low
+        let strength = 0.05 + 0.17 * min(1, (1 - low) * 5)
+        guard range > 0.02 else { return page.mixed(with: self, strength) }
+        let hue = SheetColor(red: (red - low) / range, green: (green - low) / range, blue: (blue - low) / range)   // token-ok: workbook RGB color
+        return page.mixed(with: mixed(with: hue, min(1, range * 6)), strength)
+    }
+
     /// This colour moved just far enough to be read on `ground`.
     func readable(on ground: SheetColor, least: Double = 4.5) -> SheetColor {
         guard contrast(with: ground) < least else { return self }

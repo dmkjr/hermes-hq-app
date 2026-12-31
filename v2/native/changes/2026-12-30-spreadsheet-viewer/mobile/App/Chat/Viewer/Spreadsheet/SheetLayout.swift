@@ -54,9 +54,12 @@ nonisolated struct SheetLayout: Sendable {
         var fits = false
     }
 
-    static let padH: CGFloat = 12
-    static let padV: CGFloat = 10
+    static let padH: CGFloat = 7
+    static let padV: CGFloat = 7
     static let maxLines = 4
+
+    /// A workbook often indents every cell, including narrow headings and amounts.
+    static func indent(_ style: SheetCellStyle) -> CGFloat { CGFloat(style.indent) * 3 }
 
     /// Leading edges, one more than there are columns or rows.
     private(set) var xs: [CGFloat] = [0]
@@ -70,11 +73,13 @@ nonisolated struct SheetLayout: Sendable {
     private(set) var canFit = false
     private static let smallestScale: CGFloat = 0.62
 
-    /// A sheet of numbers keeps its rows even: words past the first columns stay on one line, and a tap shows the rest.
-    private var isEven = false
+    /// A distant notes column shouldn't leave blank lines under every number in a wide report.
+    private var compactFrom = Int.max
 
-    /// The most lines a column's words take.
-    func lines(_ column: Int, isHead: Bool) -> Int { isEven && !isHead && column >= max(1, pinned) ? 1 : Self.maxLines }
+    func lineLimit(_ cell: SheetCell, style: SheetCellStyle, header: Bool) -> Int {
+        guard cell.isWords else { return 1 }
+        return header || style.wraps || cell.column < compactFrom ? Self.maxLines : 1
+    }
 
     var size: CGSize { CGSize(width: xs.last ?? 0, height: ys.last ?? 0) }
     var pinnedWidth: CGFloat { xs[pinned] }
@@ -88,31 +93,33 @@ nonisolated struct SheetLayout: Sendable {
         let cap: CGFloat = request.ink.lineHeight * (narrow ? 11 : 15)
         var natural = Array(repeating: CGFloat(0), count: count), least = natural, isWords = Array(repeating: true, count: count)
         var heading = natural, headingWord = natural
-        let merged = Self.mergedStarts(page)
-        var numbers = 0, words = 0
-        for row in page.rows[page.header.upperBound...].prefix(400) { for cell in row.cells where !cell.text.isEmpty { if cell.isWords { words += 1 } else { numbers += 1 } } }
-        isEven = numbers >= words
+        let merged = Dictionary(page.merges.map { ($0.rows.lowerBound << 16 | $0.columns.lowerBound, $0) },
+                                uniquingKeysWith: { first, _ in first })
         for (index, row) in page.rows.enumerated() {
             for (place, cell) in row.cells.enumerated() where !cell.text.isEmpty {
-                if merged.contains(index << 16 | cell.column) { continue }
-                let style = page.style(cell), ink = style.bold ? request.bold : request.ink, grown = Self.grown(style)
-                if page.header.contains(index) {
-                    heading[cell.column] = max(heading[cell.column], request.bold.width(cell.text))
-                    headingWord[cell.column] = max(headingWord[cell.column], request.bold.longestWord(cell.text))
+                if merged[index << 16 | cell.column] != nil { continue }
+                let style = page.style(cell), isHeader = page.header.contains(index)
+                let ink = style.bold || isHeader ? request.bold : request.ink
+                let grown = Self.grown(style), indent = Self.indent(style)
+                let wide = ink.width(cell.text) * grown + indent
+                if isHeader {
+                    heading[cell.column] = max(heading[cell.column], wide)
+                    headingWord[cell.column] = max(headingWord[cell.column], ink.longestWord(cell.text) * grown + indent)
                     continue
                 }
-                let wide = ink.width(cell.text) * grown
                 // A title or a note with nothing beside it runs on over the empty cells.
                 if Self.runsOver(page, row, place, style: style), wide > cap * 0.6 || row.cells.count == 1 { continue }
                 natural[cell.column] = max(natural[cell.column], wide)
-                if cell.isWords { least[cell.column] = max(least[cell.column], min(cap, ink.longestWord(cell.text) * grown)) }
+                if cell.isWords { least[cell.column] = max(least[cell.column], min(cap, ink.longestWord(cell.text) * grown + indent)) }
                 else { least[cell.column] = max(least[cell.column], wide); isWords[cell.column] = false }
             }
         }
         var widths = (0..<count).map { column -> CGFloat in
             if natural[column] == 0, heading[column] == 0 { return 18 }   // a spacer
-            // A heading may take two lines sooner than hold a narrow column open.
-            let room = max(min(natural[column], isWords[column] && !(isEven && column > 0) ? cap : cap * 1.5), headingWord[column], min(heading[column], 72))
+            // Leave room beside a name for the first amount. Longer names wrap at word boundaries.
+            let textWidth = narrow ? min(cap, request.width * 0.41) : cap
+            let room = max(min(natural[column], isWords[column] ? textWidth : cap * 1.5),
+                           headingWord[column], min(heading[column], request.bold.lineHeight * 4.5))
             return ceil(min(room, cap * 1.5)) + 2 * Self.padH + 2
         }
         let smallest = (0..<count).map { column in
@@ -137,39 +144,83 @@ nonisolated struct SheetLayout: Sendable {
         let made = widths.reduce(0, +)
         if fits, made > request.width { scale = request.width / made }
         if made * scale > request.width + 1 {
-            // The names at the left stay while the rest scrolls, within two fifths of a phone's width.
+            // A narrow rank or ID column on its own is little help when reading the amounts.
+            // Keep its adjacent name as well when at least one full amount still fits.
+            let hasNames = count > 2 && !isWords[0] && isWords[1] && natural[1] > 0
+                && widths[0] < request.width * 0.2 && widths.prefix(3).reduce(0, +) <= request.width
             var wanted = max(page.pinnedColumns, 1)
             if page.pinnedColumns == 0, natural[0] == 0, heading[0] == 0, count > 1 { wanted = 2 }
-            wanted = min(wanted, count - 1)
-            let most = request.width * (narrow ? 0.42 : 0.4)
+            wanted = min(max(wanted, hasNames ? 2 : 1), count - 1)
+            let most = request.width * (hasNames ? 0.66 : narrow ? 0.42 : 0.4)
             while wanted > 1, widths[..<wanted].reduce(0, +) > most { wanted -= 1 }
             if wanted == 1, widths[0] > most { widths[0] = max(floor(most), min(smallest[0], request.width * 0.55)) }
             pinned = max(0, wanted)
+
+            // Avoid opening on half a number. Let a preceding label wrap a little sooner, or give
+            // the visible columns the spare space when another amount would squeeze the label.
+            var used: CGFloat = 0
+            for column in widths.indices {
+                let extra = used + widths[column] - request.width
+                if extra <= 0 { used += widths[column]; continue }
+                guard !isWords[column], column > pinned else { break }
+                if let label = (0..<column).last(where: { isWords[$0] && widths[$0] > smallest[$0] }),
+                   extra <= min(widths[label] * 0.14, widths[label] - smallest[label]) {
+                    widths[label] -= extra
+                } else if request.width - used < used * 0.25 || extra < widths[column] * 0.25 {
+                    let visible = CGFloat(column - pinned)
+                    let slot = (request.width - widths[..<pinned].reduce(0, +)) / visible
+                    // Give comparable amounts the same space all the way across. After a
+                    // swipe the next set of digits should still end at the screen edge.
+                    if narrow, !isWords[pinned...].contains(true), widths[pinned...].allSatisfy({ $0 <= slot }) {
+                        for i in pinned..<count { widths[i] = slot }
+                    } else {
+                        let share = (request.width - used) / visible
+                        for i in pinned..<column { widths[i] += share }
+                    }
+                }
+                break
+            }
         }
         xs = [0]
         for width in widths { xs.append(xs[xs.count - 1] + width * scale) }
+        if isWords.count(where: { !$0 }) * 2 >= count, let edge = xs.firstIndex(where: { $0 >= request.width }) {
+            compactFrom = edge
+        }
 
         ys = [0]
         ys.reserveCapacity(page.rows.count + 1)
+        var mergedBottom: [Int: CGFloat] = [:]
         for (index, row) in page.rows.enumerated() {
             var tall: CGFloat = 0
             for (place, cell) in row.cells.enumerated() where !cell.text.isEmpty {
                 let style = page.style(cell), grown = Self.grown(style), isHeader = page.header.contains(index)
                 let ink = style.bold || isHeader ? request.bold : request.ink
                 var lines = 1
-                if cell.isWords, !merged.contains(index << 16 | cell.column) {
-                    let room = widths[cell.column] - 2 * Self.padH - CGFloat(style.indent) * 10
-                    if isHeader || !Self.runsOver(page, row, place, style: style) {
-                        lines = min(self.lines(cell.column, isHead: isHeader), ink.lines(cell.text, in: (room - 1) / grown))
-                    } else if Self.nextWords(row, after: place) == nil {
-                        // A title takes the width of the screen, then another line.
-                        let left = min(request.width / scale, widths.reduce(0, +)) - (cell.column < pinned ? widths[..<cell.column].reduce(0, +) : 0)
-                        lines = min(Self.maxLines, ink.lines(cell.text, in: max(room, (pinned > 0 && cell.column >= pinned ? room : left) - 2 * Self.padH - 2) / grown))
+                if cell.isWords {
+                    let span = merged[index << 16 | cell.column]
+                    var end = cell.column + 1
+                    if let span {
+                        end = span.columns.upperBound + 1
+                    } else if !isHeader, Self.runsOver(page, row, place, style: style) {
+                        end = Self.nextWords(row, after: place) ?? count
+                    }
+                    // A title crossing the frozen edge is drawn over the visible part of the sheet.
+                    let across = !isHeader && cell.column < pinned && end > pinned
+                    let right = across ? min(request.width, xs[end]) : xs[end]
+                    let room = (right - xs[cell.column]) / scale - 2 * Self.padH - Self.indent(style)
+                    let limit = span == nil ? lineLimit(cell, style: style, header: isHeader) : Self.maxLines
+                    if limit > 1 { lines = min(limit, ink.lines(cell.text, in: (room - 1) / grown)) }
+                    if let span, span.rows.count > 1 {
+                        let height = ceil(CGFloat(lines) * ink.lineHeight * grown + 2 * Self.padV) * scale
+                        let bottom = span.rows.upperBound
+                        mergedBottom[bottom] = max(mergedBottom[bottom] ?? 0, ys[index] + height)
+                        lines = 1
                     }
                 }
                 tall = max(tall, CGFloat(lines) * ink.lineHeight * grown)
             }
-            ys.append(ys[index] + (tall == 0 ? 20 : ceil(tall + 2 * Self.padV)) * scale)
+            let bottom = ys[index] + (tall == 0 ? 18 : ceil(tall + 2 * Self.padV)) * scale
+            ys.append(max(bottom, mergedBottom[index] ?? 0))
         }
     }
 
@@ -188,10 +239,6 @@ nonisolated struct SheetLayout: Sendable {
     /// The next column with something written in it.
     static func nextWords(_ row: SheetRow, after place: Int) -> Int? {
         row.cells[(place + 1)...].first { !$0.text.isEmpty }?.column
-    }
-
-    private static func mergedStarts(_ page: SheetPage) -> Set<Int> {
-        Set(page.merges.map { $0.rows.lowerBound << 16 | $0.columns.lowerBound })
     }
 
     /// The row or column at a point along one of the edges.

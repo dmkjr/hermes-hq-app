@@ -1,20 +1,21 @@
 import UIKit
 
-/// A spreadsheet opened from a chat, Files or a task, as a page of the app. Quick Look drew it as a small white printed
-/// page. Here the words are the size of a message, the headings and the first column stay in place, the workbook's tabs
-/// are at the bottom, and a tap on a cell shows all of it. The Bot can be asked about what is on the screen.
+/// A read-only grid for files opened from chat, Files or a task.
 final class SpreadsheetController: UIViewController {
     private let book: SheetBook
     private let file: URL
     private var held: MediaStore.Preview?
     /// Opens the file in Quick Look, which draws charts and pictures.
     private let original: @MainActor (UIViewController) -> Void
-    private var ask: (botName: String?, path: String, send: (String, String) -> Void)?
+    typealias QuestionTarget = (botName: String?, path: String, send: (String, String) -> Void)
+    private let ask: QuestionTarget?
 
     private let grid = SheetGridView()
     private let foot = UIStackView()
     private let card = SheetCellCard()
     private let tabs = SheetTabs()
+    private let formula = SheetFormulaBar()
+    private let composer = UIStackView()
     private let spinner = UIActivityIndicatorView(style: .medium)
     private var askBar: ArtifactAskBar?
     private var pages: [Int: SheetPage] = [:]
@@ -40,12 +41,13 @@ final class SpreadsheetController: UIViewController {
                 fallback(presenter)
                 return
             }
-            let page = SpreadsheetController(book: book, file: url, original: fallback)
-            page.held = preview
+            var ask: QuestionTarget?
             if let gateway {
                 let source = FilePreviewPresenter.pageSource(gateway.path, gateway.context, from: presenter)
-                if let send = source.comment { page.ask = (source.botName, gateway.path, send) }
+                if let send = source.comment { ask = (source.botName, gateway.path, send) }
             }
+            let page = SpreadsheetController(book: book, file: url, ask: ask, original: fallback)
+            page.held = preview
             let sheet = ChatSheet.wrap(page, title: url.deletingPathExtension().lastPathComponent, detents: [.large()])
             SheetStyle.widen(sheet, to: 1_180, from: presenter)
             AppLog.trace("chatui", "spreadsheet opened: \(book.tabs.count) tabs")
@@ -53,10 +55,11 @@ final class SpreadsheetController: UIViewController {
         }
     }
 
-    init(book: SheetBook, file: URL, original: @escaping @MainActor (UIViewController) -> Void) {
+    init(book: SheetBook, file: URL, ask: QuestionTarget? = nil, original: @escaping @MainActor (UIViewController) -> Void) {
         self.book = book
         self.file = file
         self.original = original
+        self.ask = ask
         shownTab = book.first
         super.init(nibName: nil, bundle: nil)
     }
@@ -71,47 +74,76 @@ final class SpreadsheetController: UIViewController {
         view.accessibilityIdentifier = "sheet.page"
         grid.translatesAutoresizingMaskIntoConstraints = false
         grid.picked = { [weak self] in self?.picked($0) }
+        grid.inspect = { [weak self] in self?.inspect() }
+        grid.zoomChanged = { [weak self] in self?.formula.showZoom($0) }
+        formula.inspect = { [weak self] in self?.inspect() }
+        formula.resize = { [weak self] in self?.grid.setZoom($0) }
+        formula.isHidden = true
         view.addSubview(grid)
         view.addInteraction(finder)
         spinner.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(spinner)
 
         foot.axis = .vertical
-        foot.spacing = 8
         foot.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(foot)
+        func rule() {
+            let line = UIView()
+            line.backgroundColor = ChatPalette.separator
+            line.heightAnchor.constraint(equalToConstant: HQShape.hairline).isActive = true
+            foot.addArrangedSubview(line)
+        }
         card.isHidden = true
-        card.close = { [weak self] in self?.grid.pick(nil); self?.picked(nil) }
+        card.close = { [weak self] in self?.card.isHidden = true }
         card.showRow = { [weak self] in self?.showRow() }
         foot.addArrangedSubview(card)
-        if book.tabs.count > 1 {
-            tabs.show(book.tabs.map(\.name), selected: shownTab)
-            tabs.picked = { [weak self] in self?.open($0) }
-            foot.addArrangedSubview(tabs)
-        }
+        rule()
+        foot.addArrangedSubview(formula)
+        rule()
+        tabs.show(book.tabs.map(\.name), selected: shownTab)
+        tabs.picked = { [weak self] in self?.open($0) }
+        foot.addArrangedSubview(tabs)
+        composer.isHidden = true
         if let ask {
             let bar = ArtifactAskBar(botName: ask.botName)
-            bar.onSend = { [weak self] in self?.send($0) }
-            foot.addArrangedSubview(bar)
             askBar = bar
+            bar.onSend = { [weak self] in self?.send($0); self?.setAsking(false) }
+            bar.onCollapse = { [weak self] in self?.setAsking(false) }
+            tabs.configureQuestion(ask.botName)
+            tabs.ask = { [weak self] in self?.setAsking(true) }
+            let done = UIButton(type: .system)
+            done.setImage(UIImage(systemName: "chevron.down"), for: .normal)
+            done.accessibilityLabel = hqText("Hide question field")
+            done.accessibilityIdentifier = "sheet.ask.close"
+            done.addAction(UIAction { [weak self] _ in self?.setAsking(false) }, for: .primaryActionTriggered)
+            done.widthAnchor.constraint(equalToConstant: 44).isActive = true
+            done.heightAnchor.constraint(equalToConstant: 44).isActive = true
+            composer.isLayoutMarginsRelativeArrangement = true
+            composer.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 5, leading: 12, bottom: 5, trailing: 6)
+            composer.alignment = .center
+            composer.addArrangedSubview(bar)
+            composer.addArrangedSubview(done)
+            foot.addArrangedSubview(composer)
+            NotificationCenter.default.addObserver(self, selector: #selector(inputsChanged), name: PageInputPreference.didChange, object: nil)
+            tabs.question.isHidden = false
         }
 
         let safe = view.safeAreaLayoutGuide
-        let fill = foot.widthAnchor.constraint(equalTo: safe.widthAnchor, constant: -24)
-        fill.priority = UILayoutPriority(999)
-        let keyboard = foot.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor, constant: -8)
+        let keyboard = foot.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor)
         keyboard.priority = UILayoutPriority(999)
+        let room = grid.heightAnchor.constraint(greaterThanOrEqualToConstant: 80)
+        room.priority = UILayoutPriority(751)
         NSLayoutConstraint.activate([
             grid.topAnchor.constraint(equalTo: safe.topAnchor),
             grid.leadingAnchor.constraint(equalTo: safe.leadingAnchor),
             grid.trailingAnchor.constraint(equalTo: safe.trailingAnchor),
-            grid.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            grid.bottomAnchor.constraint(equalTo: foot.topAnchor),
             spinner.centerXAnchor.constraint(equalTo: safe.centerXAnchor),
             spinner.centerYAnchor.constraint(equalTo: safe.centerYAnchor),
-            foot.centerXAnchor.constraint(equalTo: safe.centerXAnchor),
-            foot.widthAnchor.constraint(lessThanOrEqualToConstant: 680),
-            foot.bottomAnchor.constraint(lessThanOrEqualTo: safe.bottomAnchor, constant: -8),
-            fill, keyboard,
+            foot.leadingAnchor.constraint(equalTo: safe.leadingAnchor),
+            foot.trailingAnchor.constraint(equalTo: safe.trailingAnchor),
+            foot.bottomAnchor.constraint(lessThanOrEqualTo: safe.bottomAnchor),
+            keyboard, room,
         ])
 
         let find = UIBarButtonItem(image: UIImage(systemName: "magnifyingglass"), primaryAction: UIAction { [weak self] _ in self?.findInSheet() })
@@ -120,7 +152,6 @@ final class SpreadsheetController: UIViewController {
         moreItem.accessibilityLabel = hqText("Spreadsheet Options")
         moreItem.accessibilityIdentifier = "sheet.more"
         navigationItem.rightBarButtonItems = [moreItem, find]
-        askBar?.followPageInputs(in: nil, visible: [], hidden: [])
         refreshMenu()
         registerForTraitChanges([UITraitPreferredContentSizeCategory.self, UITraitLegibilityWeight.self]) { (page: SpreadsheetController, _) in
             page.lay()
@@ -136,8 +167,6 @@ final class SpreadsheetController: UIViewController {
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        let covered = foot.arrangedSubviews.allSatisfy(\.isHidden) ? view.safeAreaInsets.bottom : max(0, view.bounds.maxY - foot.frame.minY)
-        grid.bottomInset = covered + 12
         lay()
     }
 
@@ -146,6 +175,10 @@ final class SpreadsheetController: UIViewController {
     private func open(_ index: Int) {
         shownTab = index
         tabs.select(index)
+        laying?.cancel()
+        laid = nil
+        grid.isUserInteractionEnabled = false
+        formula.isHidden = true
         grid.pick(nil)
         picked(nil)
         finder.dismissFindNavigator()
@@ -171,7 +204,8 @@ final class SpreadsheetController: UIViewController {
     private func shown() {
         spinner.stopAnimating()
         guard let page = pages[shownTab] else { return }
-        navigationItem.subtitle = subtitle(page)
+        // Keep the file name compact. Sheet dimensions are in the options menu.
+        navigationItem.subtitle = nil
         refreshMenu()
         laid = nil
         guard !page.isEmpty else {
@@ -202,43 +236,71 @@ final class SpreadsheetController: UIViewController {
     /// Sizes the columns for this width, away from the main thread.
     private func lay() {
         guard let page = pages[shownTab], !page.isEmpty, grid.bounds.width > 0 else { return }
-        let request = SheetLayout.Request(width: grid.bounds.width, ink: SheetInk(SheetGridView.bodyFont), bold: SheetInk(SheetGridView.boldFont),
-                                          fits: fits.contains(shownTab))
+        let category = traitCollection.preferredContentSizeCategory
+        let width = grid.bounds.width - SheetRuler.size(page, category: category).width
+        guard width > 0 else { return }
+        let request = SheetLayout.Request(width: width,
+                                          ink: SheetInk(SheetGridView.textFont(bold: false, category: category)),
+                                          bold: SheetInk(SheetGridView.textFont(bold: true, category: category)), fits: fits.contains(shownTab))
         guard laid?.tab != shownTab || laid?.request != request else { return }
         let isNew = laid?.tab != shownTab, index = shownTab
         laid = (shownTab, request)
         laying?.cancel()
         // A short sheet is ready before the page is on the screen.
         if page.rows.count * page.columns.count < 6_000 {
-            grid.show(page, layout: SheetLayout(page, request), keepsPlace: !isNew)
-            grid.alpha = 1
+            display(page, layout: SheetLayout(page, request), isNew: isNew)
             return
         }
         laying = Task { [weak self] in
             let made = await Task.detached(priority: .userInitiated) { SheetLayout(page, request) }.value
             guard let self, !Task.isCancelled, self.shownTab == index else { return }
             self.spinner.stopAnimating()
-            self.grid.show(page, layout: made, keepsPlace: !isNew)
-            self.grid.alpha = 1
+            self.display(page, layout: made, isNew: isNew)
+        }
+    }
+
+    private func display(_ page: SheetPage, layout: SheetLayout, isNew: Bool) {
+        grid.show(page, layout: layout, keepsPlace: !isNew)
+        grid.alpha = 1
+        grid.isUserInteractionEnabled = true
+        formula.isHidden = !composer.isHidden
+        if isNew, let row = page.rows.indices.dropFirst(page.header.upperBound).first(where: { !page.rows[$0].isBlank }) {
+            let cells = page.rows[row].cells
+            let first = cells.first { $0.number != nil && $0.column >= layout.pinned && layout.xs[$0.column + 1] <= grid.scroll.bounds.width }
+                ?? cells.first { !$0.text.isEmpty }
+            if let first {
+                let place = SheetGridView.Place(row: row, column: first.column)
+                grid.pick(place)
+                updateValue(place)
+            }
         }
     }
 
     // MARK: A cell
 
-    private func picked(_ place: SheetGridView.Place?) {
-        guard let page = pages[shownTab], let place, let cell = page.rows[place.row].cell(place.column) else {
-            guard !card.isHidden else { return }
-            card.isHidden = true
-            view.setNeedsLayout()
+    private func updateValue(_ place: SheetGridView.Place?) {
+        guard let page = pages[shownTab], let place, page.rows.indices.contains(place.row) else {
+            formula.show("", cell: nil)
             return
         }
+        formula.show(page.reference(row: place.row, column: place.column), cell: page.rows[place.row].cell(place.column))
+    }
+
+    private func picked(_ place: SheetGridView.Place?) {
+        updateValue(place)
+        card.isHidden = true
+        if let place { grid.reveal(place, animated: true) }
+    }
+
+    private func inspect() {
+        guard let page = pages[shownTab], let place = grid.selection, let cell = page.rows[place.row].cell(place.column) else { return }
+        if !composer.isHidden { setAsking(false) }
         let isHead = page.header.contains(place.row), heading = isHead ? nil : page.heading(place.column)
         let label = page.label(place.row).flatMap { $0 == cell.text ? nil : $0 }
         let name = isHead ? hqText("Heading") : [label, heading].compactMap { $0 }.joined(separator: " · ")
         card.show(name: name, reference: page.reference(row: place.row, column: place.column), text: cell.text, formula: cell.formula, hasRow: !isHead)
         card.isHidden = false
         view.layoutIfNeeded()
-        viewDidLayoutSubviews()
         grid.reveal(place, animated: true)
         UIAccessibility.post(notification: .layoutChanged, argument: card)
     }
@@ -256,6 +318,26 @@ final class SpreadsheetController: UIViewController {
     }
 
     // MARK: Asking
+
+    @objc private func inputsChanged() {
+        // The compact Ask button is always available. Hide the field without losing the draft.
+        if !PageInputPreference.showsInputs { setAsking(false) }
+    }
+
+    private func setAsking(_ active: Bool) {
+        guard let askBar else { return }
+        if active {
+            finder.dismissFindNavigator()
+            card.isHidden = true
+        } else { askBar.dismissKeyboard() }
+        composer.isHidden = !active
+        tabs.isHidden = active
+        formula.isHidden = active || pages[shownTab]?.isEmpty != false
+        if active {
+            view.layoutIfNeeded()
+            askBar.focusQuestion()
+        }
+    }
 
     private func send(_ question: String) {
         guard let ask else { return }
@@ -290,7 +372,7 @@ final class SpreadsheetController: UIViewController {
                             attributes: page?.isEmpty == false ? [] : .disabled) { [weak self] _ in
             guard let self, let page = self.pages[self.shownTab] else { return }
             UIPasteboard.general.string = page.plain
-            HQToast.show(hqText("Copied"), in: self, lift: self.grid.bottomInset - self.view.safeAreaInsets.bottom)
+            HQToast.show(hqText("Copied"), in: self, lift: self.view.safeAreaLayoutGuide.layoutFrame.maxY - self.grid.frame.maxY)
         }
         let fit = UIAction(title: hqText("Fit Columns to Screen"), image: UIImage(systemName: "arrow.left.and.right.square"),
                            state: fits.contains(shownTab) ? .on : .off) { [weak self] _ in
@@ -303,10 +385,10 @@ final class SpreadsheetController: UIViewController {
         let look = UIAction(title: hqText("Show Original"), subtitle: page?.hasDrawings == true ? hqText("With charts and pictures") : nil,
                             image: UIImage(systemName: "doc.text.magnifyingglass")) { [weak self] _ in self?.showOriginal() }
         look.accessibilityIdentifier = "sheet.original"
-        moreItem.menu = UIMenu(children: [
+        moreItem.menu = UIMenu(title: page.flatMap(subtitle) ?? "", children: [
             UIMenu(options: .displayInline, children: [share, copy]),
-            // Read as the menu opens: the question field may have been hidden or shown since.
-            UIDeferredMenuElement.uncached { [weak self] done in done((self?.canFit == true ? [fit] : []) + [look] + [self?.askBar?.moreAction].compactMap { $0 }) },
+            // Column fit depends on the current window width.
+            UIDeferredMenuElement.uncached { [weak self] done in done((self?.canFit == true ? [fit] : []) + [look]) },
         ])
     }
 
@@ -327,6 +409,7 @@ final class SpreadsheetController: UIViewController {
 
     @objc private func findInSheet() {
         guard pages[shownTab]?.isEmpty == false else { return }
+        setAsking(false)
         grid.pick(nil)
         picked(nil)
         finder.presentFindNavigator(showingReplace: false)
@@ -344,6 +427,7 @@ final class SpreadsheetController: UIViewController {
         grid.highlight(Set(found))
         let place = index.map { found[$0] }
         grid.pick(place)
+        updateValue(place)
         if let place { grid.reveal(place, animated: true) }
     }
 }

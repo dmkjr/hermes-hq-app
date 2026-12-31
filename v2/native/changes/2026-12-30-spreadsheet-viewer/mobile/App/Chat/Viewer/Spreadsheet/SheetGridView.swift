@@ -6,13 +6,19 @@ final class SheetGridView: UIView, UIScrollViewDelegate {
     struct Place: Hashable { var row: Int, column: Int }
 
     var picked: ((Place?) -> Void)?
+    var inspect: (() -> Void)?
+    var zoomChanged: ((CGFloat) -> Void)?
+    private let letters = SheetRuler(columns: true), numbers = SheetRuler(columns: false)
+    private let origin = UIView()
+    private var gutter = CGSize.zero
+    private var pinnedCount = 0
     private(set) var selection: Place?
     private(set) var page: SheetPage?
     private(set) var layout = SheetLayout()
 
     let scroll = UIScrollView()
     private let body = UIView(), left = UIView(), over = UIView(), head = UIView(), corner = UIView()
-    private let headRule = UIView(), leftRule = UIView(), strip = UIView(), mark = UIView()
+    private let headRule = UIView(), leftRule = UIView(), mark = UIView()
     private var tiles: [TileKey: SheetTile] = [:]
     private var spare: [SheetTile] = []
     private var titles: [Int: UILabel] = [:]
@@ -33,7 +39,8 @@ final class SheetGridView: UIView, UIScrollViewDelegate {
     private struct FontKey: Hashable { var bold: Bool, italic: Bool, grown: Int, scaled: Bool }
     private struct Look {
         var ground = SheetColor.white, ink = SheetColor.black, tint = SheetColor.black
-        var line = UIColor.separator, band = UIColor.secondarySystemFill
+        var line = UIColor.separator
+        var band = SheetColor.white, stripe = SheetColor.white
         var fonts: [FontKey: UIFont] = [:]
     }
     private static let tile: CGFloat = 384
@@ -47,17 +54,17 @@ final class SheetGridView: UIView, UIScrollViewDelegate {
         scroll.isDirectionalLockEnabled = true
         scroll.accessibilityIdentifier = "sheet.grid"
         addSubview(scroll)
+        origin.backgroundColor = ChatPalette.fill2OnPage
+        addSubview(letters)
+        addSubview(numbers)
+        addSubview(origin)
         for layer in [body, left, over, head, corner] { layer.clipsToBounds = false; scroll.addSubview(layer) }
         over.isUserInteractionEnabled = false
-        strip.isUserInteractionEnabled = false
-        strip.isHidden = true
-        over.addSubview(strip)
         scroll.addSubview(headRule)
         scroll.addSubview(leftRule)
         mark.isUserInteractionEnabled = false
         mark.layer.borderWidth = 2
-        mark.layer.cornerRadius = HQRadius.chip
-        mark.layer.cornerCurve = .continuous
+        mark.accessibilityIdentifier = "sheet.selection"
         addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tapped(_:))))
         addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(pinched(_:))))
         registerForTraitChanges([UITraitUserInterfaceStyle.self, ThemeGenerationTrait.self, UITraitAccessibilityContrast.self]) { (grid: SheetGridView, _) in
@@ -69,43 +76,59 @@ final class SheetGridView: UIView, UIScrollViewDelegate {
 
     // MARK: Showing a sheet
 
-    static var bodyFont: UIFont { digits(HQFont.scaled(15, like: .subheadline)) }
-    static var boldFont: UIFont { digits(HQFont.scaled(15, weight: .semibold, like: .subheadline)) }
-
-    /// Digits of one width, so amounts line up.
-    private static func digits(_ font: UIFont) -> UIFont {
+    /// Use the same Dynamic Type category for measuring and drawing, with fixed-width digits.
+    static func textFont(bold: Bool, category: UIContentSizeCategory? = nil) -> UIFont {
+        let font = HQFont.scaled(14, weight: bold ? .semibold : .regular, like: .subheadline, category: category)
         let feature: [UIFontDescriptor.FeatureKey: Int] = [.type: kNumberSpacingType, .selector: kMonospacedNumbersSelector]
         return UIFont(descriptor: font.fontDescriptor.addingAttributes([.featureSettings: [feature]]), size: font.pointSize)
     }
 
     func show(_ page: SheetPage, layout: SheetLayout, keepsPlace: Bool) {
         let from = scroll.contentOffset
-        self.page = page
+        self.page = nil    // A resize can trigger scroll callbacks before both axes have been rebuilt.
         self.layout = layout
-        if !keepsPlace { zoom = 1; found = []; pick(nil) }
+        if !keepsPlace { zoom = 1; found = []; selection = nil; numericColumns = nil }
         mergesByRow = [:]
         for span in page.merges { for row in span.rows { mergesByRow[row, default: []].append(span) } }
-        running = [:]
-        if layout.pinned > 0 {
-            for (index, row) in page.rows.enumerated() where !page.header.contains(index) {
-                guard let place = row.cells.lastIndex(where: { $0.column < layout.pinned && !$0.text.isEmpty }) else { continue }
-                let cell = row.cells[place]
-                let span = page.merges.first { $0.rows.lowerBound == index && $0.columns.lowerBound == cell.column }
-                if let span { if span.columns.upperBound >= layout.pinned { running[index] = Running(place: place, span: span) } }
-                else if SheetLayout.runsOver(page, row, place, style: page.style(cell)),
-                        SheetLayout.nextWords(row, after: place).map({ $0 >= layout.pinned }) ?? true { running[index] = Running(place: place, span: nil) }
-            }
-        }
+        gutter = SheetRuler.size(page, category: traitCollection.preferredContentSizeCategory)
+        layoutRulers()
+        self.page = page
         measure()
         redraw()
-        scroll.contentOffset = keepsPlace ? clamped(from) : CGPoint(x: 0, y: -scroll.contentInset.top)
+        scroll.contentOffset = keepsPlace ? clamped(from) : .zero
         place()
         readable()
+        zoomChanged?(zoom)
+    }
+
+    private func runningLabels(_ page: SheetPage) {
+        running = [:]
+        if pinnedCount > 0 {
+            for (index, row) in page.rows.enumerated() where !page.header.contains(index) {
+                guard let place = row.cells.lastIndex(where: { $0.column < pinnedCount && !$0.text.isEmpty }) else { continue }
+                let cell = row.cells[place]
+                let span = mergesByRow[index]?.first { $0.rows.lowerBound == index && $0.columns.lowerBound == cell.column }
+                if let span { if span.columns.upperBound >= pinnedCount { running[index] = Running(place: place, span: span) } }
+                else if SheetLayout.runsOver(page, row, place, style: page.style(cell)),
+                        SheetLayout.nextWords(row, after: place).map({ $0 >= pinnedCount }) ?? true { running[index] = Running(place: place, span: nil) }
+            }
+        }
     }
 
     private func measure() {
         xs = layout.xs.map { $0 * zoom }
         ys = layout.ys.map { $0 * zoom }
+        if let page {
+            // At high zoom a frozen column must not obscure the rest of the sheet.
+            var visible = layout.pinned
+            while visible > 0 && xs[visible] > scroll.bounds.width * 0.68 { visible -= 1 }
+            if visible != pinnedCount || pinchFrom == nil {
+                pinnedCount = visible
+                runningLabels(page)
+            }
+            letters.show(page, edges: xs)
+            numbers.show(page, edges: ys)
+        }
         scroll.contentSize = CGSize(width: xs[xs.count - 1], height: ys[ys.count - 1])
     }
 
@@ -117,29 +140,26 @@ final class SheetGridView: UIView, UIScrollViewDelegate {
 
     var canFit: Bool { layout.canFit }
 
-    var bottomInset: CGFloat {
-        get { scroll.contentInset.bottom }
-        set {
-            guard scroll.contentInset.bottom != newValue else { return }
-            scroll.contentInset.bottom = newValue
-            scroll.verticalScrollIndicatorInsets.bottom = newValue
-            scroll.horizontalScrollIndicatorInsets.bottom = newValue
-        }
-    }
-
     private func redraw() {
         func color(_ color: UIColor) -> SheetColor {
             var (r, g, b, a): (CGFloat, CGFloat, CGFloat, CGFloat) = (0, 0, 0, 0)
             color.resolvedColor(with: traitCollection).getRed(&r, green: &g, blue: &b, alpha: &a)
             return SheetColor(red: r, green: g, blue: b)   // token-ok: workbook RGB color
         }
-        look = Look(ground: color(ChatPalette.page), ink: color(ChatPalette.label), tint: color(ChatPalette.tint),
-                    line: ChatPalette.separator.resolvedColor(with: traitCollection), band: ChatPalette.fill3.resolvedColor(with: traitCollection))
-        backgroundColor = ChatPalette.page
-        for layer in [left, head, corner] { layer.backgroundColor = ChatPalette.page }
+        let paper = color(ChatPalette.page), ink = color(ChatPalette.label), tint = color(ChatPalette.tint)
+        let dark = paper.luminance < 0.2
+        let ground = paper.mixed(with: ink, paper.luminance < 0.015 ? 0.055 : 0)
+        let band = ground.mixed(with: ink, dark ? 0.07 : 0.02).mixed(with: tint, dark ? 0.14 : 0.08)
+        look = Look(ground: ground, ink: ink, tint: tint,
+                    line: ChatPalette.separator.resolvedColor(with: traitCollection),
+                    band: band, stripe: ground.mixed(with: ink, dark ? 0.032 : 0.018))
+        backgroundColor = uiColor(ground)
+        for layer in [left, head, corner] { layer.backgroundColor = backgroundColor }
         headRule.backgroundColor = ChatPalette.separator
         leftRule.backgroundColor = ChatPalette.separator
-        strip.backgroundColor = ChatPalette.tint.withAlphaComponent(HQAlpha.selected)
+        letters.setNeedsDisplay()
+        numbers.setNeedsDisplay()
+        mark.backgroundColor = ChatPalette.tint.withAlphaComponent(HQAlpha.selected)
         mark.layer.borderColor = ChatPalette.tint.resolvedColor(with: traitCollection).cgColor
         for tile in tiles.values { tile.removeFromSuperview(); spare.append(tile) }
         tiles = [:]
@@ -150,8 +170,20 @@ final class SheetGridView: UIView, UIScrollViewDelegate {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        if scroll.frame != bounds { scroll.frame = bounds }
+        layoutRulers()
         place()
+    }
+
+    private func layoutRulers() {
+        let size = CGSize(width: max(0, bounds.width - gutter.width), height: max(0, bounds.height - gutter.height))
+        let viewport = CGRect(origin: CGPoint(x: gutter.width, y: gutter.height), size: size)
+        origin.frame = CGRect(origin: .zero, size: gutter)
+        letters.frame = CGRect(x: gutter.width, y: 0, width: size.width, height: gutter.height)
+        numbers.frame = CGRect(x: 0, y: gutter.height, width: gutter.width, height: size.height)
+        if scroll.frame != viewport {
+            scroll.frame = viewport
+            readable()
+        }
     }
 
     // MARK: Placing
@@ -164,12 +196,12 @@ final class SheetGridView: UIView, UIScrollViewDelegate {
 
     private func columnStart(near x: CGFloat) -> CGFloat {
         let end = scroll.contentSize.width - scroll.bounds.width
-        guard layout.pinned > 0, x > 0, x < end - 1 else { return x }
+        guard pinnedCount > 0, x > 0, x < end - 1 else { return x }
         // A wide column of words can be read part by part.
-        let starts = xs[layout.pinned...].map { $0 - pinnedWidth }
+        let starts = xs[pinnedCount...].map { $0 - pinnedWidth }
         guard let next = starts.firstIndex(where: { $0 > x }), next > starts.startIndex else { return x }
         let from = starts[next - 1], to = starts[next]
-        guard to - from <= (scroll.bounds.width - pinnedWidth) * 0.6 else { return x }
+        guard to - from <= scroll.bounds.width - pinnedWidth else { return x }
         return min(end, x - from < to - x ? from : to)
     }
 
@@ -177,13 +209,14 @@ final class SheetGridView: UIView, UIScrollViewDelegate {
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate: Bool) { if !willDecelerate { readable() } }
     func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) { readable() }
 
-    private var pinnedWidth: CGFloat { xs[min(layout.pinned, xs.count - 1)] }
+    private var pinnedWidth: CGFloat { xs[min(pinnedCount, xs.count - 1)] }
     private var headerHeight: CGFloat { page.map { $0.header.isEmpty ? 0 : ys[$0.header.upperBound] - ys[$0.header.lowerBound] } ?? 0 }
     /// Pulled past its start, a pinned part goes with the sheet.
     private var leftEdge: CGFloat { max(0, scroll.contentOffset.x) }
     private var headerTop: CGFloat {
         guard let page, !page.header.isEmpty else { return 0 }
-        return max(ys[page.header.lowerBound], scroll.contentOffset.y)
+        let start = ys[page.header.lowerBound]
+        return headerHeight > scroll.bounds.height * 0.6 ? start : max(start, scroll.contentOffset.y)
     }
 
     private func place() {
@@ -276,15 +309,15 @@ final class SheetGridView: UIView, UIScrollViewDelegate {
             if let span = run.span {
                 // Centred over what can be seen of the merged cells.
                 end = max(min(xs[span.columns.upperBound + 1] - seen.minX, seen.width), pinnedWidth)
-                label.numberOfLines = span.rows.count > 1 || style.wraps ? 0 : 1
+                label.numberOfLines = span.rows.count > 1 ? 0 : SheetLayout.maxLines
                 label.textAlignment = style.alignment == .center ? .center : style.alignment == .right ? .right : .natural
             } else {
                 let next = SheetLayout.nextWords(page.rows[row], after: run.place)
                 end = max(min((next.map { xs[$0] } ?? .greatestFiniteMagnitude) - seen.minX, seen.width), pinnedWidth)
                 label.textAlignment = .natural
-                label.numberOfLines = next == nil ? SheetLayout.maxLines : 1
+                label.numberOfLines = SheetLayout.maxLines
             }
-            start += pad + CGFloat(style.indent) * 10 * zoom
+            start += pad + SheetLayout.indent(style) * layout.scale * zoom
             let bottom = ys[(run.span?.rows.upperBound ?? row) + 1]
             label.frame = CGRect(x: start, y: ys[row], width: max(0, end - pad - start), height: bottom - ys[row])
         }
@@ -298,24 +331,20 @@ final class SheetGridView: UIView, UIScrollViewDelegate {
     /// A cell's fill as it shows: a pale one becomes a quiet shade of itself on a dark page.
     private func fill(_ style: SheetCellStyle) -> SheetColor? {
         guard let fill = style.fill else { return nil }
-        guard isDark else { return fill }
-        if fill.luminance > 0.3 { return look.ground.mixed(with: vivid(fill), 0.26) }
-        return fill.contrast(with: look.ground) < 1.2 ? fill.mixed(with: .white, 0.12) : fill
+        if fill.luminance > 0.98 { return look.ground }
+        let mapped = isDark ? fill.darkFill(on: look.ground) : fill
+        let strength = style.size >= 16 ? 0.07 : fill.luminance > 0.7 ? 0.45 : 0.74
+        return look.ground.mixed(with: mapped, strength)
     }
 
-    /// A pale colour with its hue brought out, or it would only read as grey.
-    private func vivid(_ color: SheetColor) -> SheetColor {
-        let low = min(color.red, color.green, color.blue), high = max(color.red, color.green, color.blue)
-        guard high - low > 0.02 else { return color }
-        let part = min(1, (high - low) * 3.2)
-        func pull(_ c: Double) -> Double { let full = (c - low) / (high - low); return c * (1 - part) + full * part }
-        return SheetColor(red: pull(color.red), green: pull(color.green), blue: pull(color.blue))   // token-ok: workbook RGB color
-    }
-
-    private func ground(_ style: SheetCellStyle, header: Bool) -> SheetColor { fill(style) ?? look.ground }
+    private func ground(_ style: SheetCellStyle, header: Bool) -> SheetColor { header ? look.band : fill(style) ?? look.ground }
 
     private func ink(_ cell: SheetCell, _ style: SheetCellStyle, on ground: SheetColor) -> SheetColor {
-        if let ink = cell.ink ?? style.ink, ink.luminance > 0.012 { return ink.readable(on: ground, least: isDark && ground == look.ground ? 7 : 4.5) }
+        if ground == look.band { return look.ink.mixed(with: look.tint, 0.14).readable(on: ground) }
+        if let ink = cell.ink ?? style.ink, ink.luminance > 0.012 {
+            let contrast: Double = traitCollection.accessibilityContrast == .high ? 12 : 9
+            return ink.readable(on: ground, least: isDark && ground.luminance < 0.1 ? contrast : 4.5)
+        }
         if look.ink.contrast(with: ground) >= 4.5 { return look.ink }
         return SheetColor.white.contrast(with: ground) > SheetColor.black.contrast(with: ground) ? .white : .black
     }
@@ -324,7 +353,7 @@ final class SheetGridView: UIView, UIScrollViewDelegate {
         let grown = SheetLayout.grown(style)
         let key = FontKey(bold: style.bold || header, italic: style.italic, grown: Int(grown * 100), scaled: scaled)
         if let font = look.fonts[key] { return font }
-        let base = key.bold ? Self.boldFont : Self.bodyFont
+        let base = Self.textFont(bold: key.bold, category: traitCollection.preferredContentSizeCategory)
         var made = base.withSize(base.pointSize * grown * (scaled ? layout.scale * zoom : 1))
         if key.italic, let slanted = made.fontDescriptor.withSymbolicTraits(made.fontDescriptor.symbolicTraits.union(.traitItalic)) {
             made = UIFont(descriptor: slanted, size: made.pointSize)
@@ -338,20 +367,20 @@ final class SheetGridView: UIView, UIScrollViewDelegate {
         context.setFillColor(uiColor(look.ground).cgColor)
         context.fill(CGRect(origin: .zero, size: area.size))
         context.translateBy(x: -area.minX, y: -area.minY)
-        let columns = part == .left || part == .corner ? 0..<layout.pinned : layout.pinned..<page.columns.count
+        let columns = part == .left || part == .corner ? 0..<pinnedCount : pinnedCount..<page.columns.count
         let isHead = part == .head || part == .corner
         let hair = 1 / max(1, traitCollection.displayScale)
         let k = layout.scale * zoom
         for row in SheetLayout.range(ys, from: area.minY, to: area.maxY) where page.header.contains(row) == isHead {
             let line = page.rows[row], top = ys[row], tall = ys[row + 1] - top
             let spans = mergesByRow[row] ?? []
-            if isHead, !line.cells.contains(where: { page.style($0).fill != nil }) {
-                context.setFillColor(look.band.cgColor)
+            if isHead || (row >= page.header.upperBound && (row - page.header.upperBound) % 2 == 1 && spans.isEmpty) {
+                context.setFillColor(uiColor(isHead ? look.band : look.stripe).cgColor)
                 context.fill(CGRect(x: area.minX, y: top, width: area.width, height: tall))
             }
             func covers(_ cell: SheetCell) -> SheetSpan? { spans.first { $0.columns.contains(cell.column) } }
 
-            for cell in line.cells where columns.contains(cell.column) || covers(cell) != nil {
+            for cell in line.cells where !isHead && (columns.contains(cell.column) || covers(cell) != nil) {
                 let span = covers(cell)
                 let isStart = span.map { $0.rows.lowerBound == row && $0.columns.lowerBound == cell.column } ?? true
                 if !isStart { continue }
@@ -359,8 +388,8 @@ final class SheetGridView: UIView, UIScrollViewDelegate {
                 context.setFillColor(uiColor(fill).cgColor)
                 context.fill((span.map(frame) ?? CGRect(x: xs[cell.column], y: top, width: xs[cell.column + 1] - xs[cell.column], height: tall)))
             }
-            // A merged block that started in a row above.
-            for span in spans where span.rows.lowerBound < row {
+            // Continue a fill from a previous tile once, before drawing the merged text.
+            for span in spans where !isHead && top <= area.minY && span.rows.lowerBound < row {
                 guard let start = page.rows[span.rows.lowerBound].cell(span.columns.lowerBound), let fill = fill(page.style(start)) else { continue }
                 context.setFillColor(uiColor(fill).cgColor)
                 context.fill(frame(span))
@@ -370,9 +399,30 @@ final class SheetGridView: UIView, UIScrollViewDelegate {
                 context.fill(CGRect(x: xs[cell.column], y: top, width: xs[cell.column + 1] - xs[cell.column], height: tall))
             }
 
-            // One quiet line under a row, not through a merged block.
-            if !isHead, tall > 0 {
-                context.setFillColor(look.line.cgColor)
+            // Draw borders at visible cell edges only. Merged titles and text flowing
+            // through empty cells have one uninterrupted background.
+            context.setFillColor(look.line.cgColor)
+            let visible = SheetLayout.range(xs, from: area.minX, to: area.maxX).clamped(to: columns)
+            var blocked = IndexSet()
+            for span in spans { blocked.insert(integersIn: span.columns.lowerBound..<span.columns.upperBound) }
+            if !isHead {
+                for (place, cell) in line.cells.enumerated() where !cell.text.isEmpty {
+                    if cell.column >= visible.upperBound { break }
+                    guard covers(cell) == nil, SheetLayout.runsOver(page, line, place, style: page.style(cell)) else { continue }
+                    let next = SheetLayout.nextWords(line, after: place) ?? page.columns.count
+                    let room = xs[next] - xs[cell.column]
+                    // Ordinary blank cells retain their grid even when the preceding value could overflow.
+                    let style = page.style(cell)
+                    let width = (cell.text as NSString).size(withAttributes: [.font: font(style, header: false)]).width
+                        + (2 * SheetLayout.padH + SheetLayout.indent(style)) * k
+                    let limit = xs[cell.column] + min(room, width)
+                    for edge in visible where edge >= cell.column && xs[edge + 1] < limit { blocked.insert(edge) }
+                }
+            }
+            for column in visible where !blocked.contains(column) {
+                context.fill(CGRect(x: xs[column + 1] - hair, y: top, width: hair, height: tall))
+            }
+            if tall > 0 {
                 var from = max(area.minX, xs[columns.lowerBound])
                 for span in spans.filter({ $0.rows.upperBound > row }).sorted(by: { $0.columns.lowerBound < $1.columns.lowerBound }) {
                     let edge = xs[span.columns.lowerBound]
@@ -407,15 +457,14 @@ final class SheetGridView: UIView, UIScrollViewDelegate {
             if let span, span.rows.lowerBound != row || span.columns.lowerBound != cell.column { continue }
             let style = page.style(cell)
             var box = span.map(frame) ?? CGRect(x: xs[cell.column], y: top, width: xs[cell.column + 1] - xs[cell.column], height: ys[row + 1] - top)
-            var most = cell.isWords ? layout.lines(cell.column, isHead: isHead) : 1
+            let most = layout.lineLimit(cell, style: style, header: isHead)
             if span == nil, !isHead, SheetLayout.runsOver(page, line, place, style: style) {
                 let next = SheetLayout.nextWords(line, after: place)
                 box.size.width = (next.map { xs[$0] } ?? xs[xs.count - 1]) - box.minX
-                most = next == nil ? SheetLayout.maxLines : 1
             }
             guard box.maxX > area.minX, box.maxY > area.minY else { continue }
             box = box.insetBy(dx: SheetLayout.padH * k, dy: 0)
-            let indent = CGFloat(style.indent) * 10 * k
+            let indent = SheetLayout.indent(style) * k
             box.origin.x += indent
             box.size.width -= indent
             guard box.width > 2 else { continue }
@@ -454,24 +503,26 @@ final class SheetGridView: UIView, UIScrollViewDelegate {
         }
     }
 
-    private var numbers: (page: String, columns: Set<Int>)?
+    private var numericColumns: (page: String, columns: Set<Int>)?
     private func columnIsNumbers(_ column: Int) -> Bool {
         guard let page else { return false }
-        if numbers?.page != page.name {
+        if numericColumns?.page != page.name {
             var amounts: [Int: Int] = [:], words: [Int: Int] = [:]
             for row in page.rows[page.header.upperBound...].prefix(200) {
                 for cell in row.cells where !cell.text.isEmpty { if cell.number != nil { amounts[cell.column, default: 0] += 1 } else { words[cell.column, default: 0] += 1 } }
             }
-            numbers = (page.name, Set(amounts.filter { $0.value > words[$0.key, default: 0] }.keys))
+            numericColumns = (page.name, Set(amounts.filter { $0.value > words[$0.key, default: 0] }.keys))
         }
-        return numbers?.columns.contains(column) == true
+        return numericColumns?.columns.contains(column) == true
     }
 
     // MARK: Picking a cell
 
     @objc private func tapped(_ tap: UITapGestureRecognizer) {
         guard let page, !page.isEmpty else { return }
-        let point = tap.location(in: self), offset = scroll.contentOffset
+        let location = tap.location(in: scroll), offset = scroll.contentOffset
+        let point = CGPoint(x: location.x - offset.x, y: location.y - offset.y)
+        guard point.x >= 0, point.y >= 0 else { return }
         let x = point.x < pinnedWidth ? point.x : point.x + offset.x
         let y: CGFloat
         if !page.header.isEmpty, point.y + offset.y >= headerTop, point.y + offset.y < headerTop + headerHeight {
@@ -481,15 +532,18 @@ final class SheetGridView: UIView, UIScrollViewDelegate {
         var place = Place(row: SheetLayout.index(ys, at: y), column: SheetLayout.index(xs, at: x))
         if let span = mergesByRow[place.row]?.first(where: { $0.columns.contains(place.column) }) {
             place = Place(row: span.rows.lowerBound, column: span.columns.lowerBound)
-        } else if let run = running[place.row], page.rows[place.row].cell(place.column)?.text.isEmpty ?? true, place.column < layout.pinned || run.span != nil {
+        } else if let run = running[place.row], page.rows[place.row].cell(place.column)?.text.isEmpty ?? true, place.column < pinnedCount || run.span != nil {
             place.column = page.rows[place.row].cells[run.place].column
         }
         let isEmpty = page.rows[place.row].cell(place.column)?.text.isEmpty ?? true
-        choose(isEmpty || place == selection ? nil : place)
+        choose(isEmpty ? nil : place)
     }
 
     private func choose(_ place: Place?) {
-        guard place != selection else { return }
+        if place == selection {
+            if place != nil { inspect?() }
+            return
+        }
         if place != nil { Haptics.play(.selection) }
         pick(place)
         picked?(place)
@@ -498,44 +552,50 @@ final class SheetGridView: UIView, UIScrollViewDelegate {
     func pick(_ place: Place?) {
         selection = place
         placeMark()
+        readable()
     }
 
     private func placeMark() {
+        let offset = scroll.contentOffset
+        letters.position(offset: offset.x, pinned: 0..<pinnedCount, start: leftEdge - offset.x, selection: selection?.column)
+        numbers.position(offset: offset.y, pinned: page?.header ?? 0..<0, start: headerTop - offset.y, selection: selection?.row)
         guard let page, let selection, page.rows.indices.contains(selection.row), page.columns.indices.contains(selection.column) else {
             mark.removeFromSuperview()
-            strip.isHidden = true
             return
         }
         let span = mergesByRow[selection.row]?.first { $0.rows.lowerBound == selection.row && $0.columns.lowerBound == selection.column }
         var box = span.map(frame) ?? CGRect(x: xs[selection.column], y: ys[selection.row], width: xs[selection.column + 1] - xs[selection.column],
                                             height: ys[selection.row + 1] - ys[selection.row])
-        let isHead = page.header.contains(selection.row), isLeft = selection.column < layout.pinned
+        let isHead = page.header.contains(selection.row), isLeft = selection.column < pinnedCount
         let host = isHead ? (isLeft ? corner : head) : (isLeft ? left : body)
+        if let span, isLeft, span.columns.upperBound >= pinnedCount {
+            box.size.width = max(pinnedWidth, box.maxX - leftEdge) - box.minX
+        }
         if isHead { box.origin.y -= ys[page.header.lowerBound] }
         if mark.superview !== host { host.addSubview(mark) } else { host.bringSubviewToFront(mark) }
         mark.frame = box
-        strip.isHidden = isHead
-        strip.frame = CGRect(x: 0, y: ys[selection.row], width: scroll.bounds.width, height: ys[selection.row + 1] - ys[selection.row])
     }
 
     /// Brings a cell into the part of the sheet nothing covers.
     func reveal(_ place: Place, animated: Bool) {
         guard let page, page.rows.indices.contains(place.row), page.columns.indices.contains(place.column) else { return }
         var offset = scroll.contentOffset
-        let room = CGSize(width: scroll.bounds.width, height: scroll.bounds.height - scroll.contentInset.bottom)
-        if place.column >= layout.pinned {
+        let room = scroll.bounds.size
+        if place.column >= pinnedCount {
             if xs[place.column + 1] > offset.x + room.width {
                 let least = xs[place.column + 1] - room.width
-                offset.x = xs[layout.pinned...place.column].map { $0 - pinnedWidth }.first { $0 >= least } ?? least
+                offset.x = xs[pinnedCount...place.column].map { $0 - pinnedWidth }.first { $0 >= least } ?? least
             }
             if xs[place.column] < offset.x + pinnedWidth { offset.x = xs[place.column] - pinnedWidth }
         }
         if !page.header.contains(place.row) {
-            let header = place.row >= page.header.upperBound ? headerHeight : 0
+            let header = place.row >= page.header.upperBound && headerHeight <= room.height * 0.6 ? headerHeight : 0
             if ys[place.row + 1] > offset.y + room.height { offset.y = ys[place.row + 1] - room.height }
             if ys[place.row] < offset.y + header { offset.y = ys[place.row] - header }
         }
-        scroll.setContentOffset(clamped(offset), animated: animated && !HQAccessibility.current.reduceMotion)
+        let moves = animated && !HQAccessibility.current.reduceMotion
+        scroll.setContentOffset(clamped(offset), animated: moves)
+        if !moves { readable() }
     }
 
     // MARK: Finding
@@ -550,19 +610,32 @@ final class SheetGridView: UIView, UIScrollViewDelegate {
 
     @objc private func pinched(_ pinch: UIPinchGestureRecognizer) {
         switch pinch.state {
-        case .began: pinchFrom = (zoom, pinch.location(in: self))
+        case .began: pinchFrom = (zoom, pinch.location(in: scroll))
         case .changed:
             guard let pinchFrom else { return }
             let wanted = min(2.5, max(0.45, pinchFrom.zoom * pinch.scale))
             guard abs(wanted - zoom) > 0.03 else { return }
-            let anchor = pinch.location(in: self), offset = scroll.contentOffset, k = wanted / zoom
-            zoom = wanted
-            measure()
-            redraw()
-            // The cell under the fingers stays there.
-            scroll.contentOffset = clamped(CGPoint(x: (offset.x + anchor.x) * k - anchor.x, y: (offset.y + anchor.y) * k - anchor.y))
+            let point = pinch.location(in: scroll)
+            setZoom(wanted, around: CGPoint(x: point.x - scroll.contentOffset.x, y: point.y - scroll.contentOffset.y))
         default: pinchFrom = nil; readable()
         }
+    }
+
+    func setZoom(_ value: CGFloat, around point: CGPoint? = nil) {
+        let wanted = min(2.5, max(0.45, value))
+        guard wanted != zoom else { return }
+        let offset = scroll.contentOffset
+        let anchor = point ?? .zero
+        let k = wanted / zoom
+        zoom = wanted
+        measure()
+        redraw()
+        // Preserve the spot between the fingers. The buttons keep the selection visible.
+        scroll.contentOffset = clamped(CGPoint(x: (offset.x + anchor.x) * k - anchor.x, y: (offset.y + anchor.y) * k - anchor.y))
+        if point == nil {
+            if let selection { reveal(selection, animated: false) } else { readable() }
+        }
+        zoomChanged?(zoom)
     }
 
     // MARK: VoiceOver
@@ -572,20 +645,26 @@ final class SheetGridView: UIView, UIScrollViewDelegate {
         guard let page, scroll.bounds.width > 0 else { return }
         let seen = CGRect(origin: scroll.contentOffset, size: scroll.bounds.size)
         var made: [SheetCellElement] = []
-        let columns = SheetLayout.range(xs, from: seen.minX, to: seen.maxX)
+        let columns = SheetLayout.range(xs, from: seen.minX + pinnedWidth, to: seen.maxX)
         var rows = Array(SheetLayout.range(ys, from: seen.minY, to: seen.maxY))
-        if !page.header.isEmpty { rows = Array(page.header) + rows.filter { !page.header.contains($0) } }
+        if !page.header.isEmpty {
+            rows.removeAll { !page.header.contains($0) && $0 >= page.header.upperBound && ys[$0 + 1] <= headerTop + headerHeight }
+            if headerTop < seen.maxY && headerTop + headerHeight > seen.minY {
+                rows = Array(page.header) + rows.filter { !page.header.contains($0) }
+            }
+        }
         for row in rows {
-            for cell in page.rows[row].cells where !cell.text.isEmpty && (cell.column < layout.pinned || columns.contains(cell.column)) {
+            for cell in page.rows[row].cells where !cell.text.isEmpty && (cell.column < pinnedCount || columns.contains(cell.column)) {
                 let element = SheetCellElement(accessibilityContainer: scroll), place = Place(row: row, column: cell.column)
-                let isHead = page.header.contains(row), heading = row < page.header.upperBound || cell.column < layout.pinned ? nil : page.heading(cell.column)
-                let label = isHead || cell.column < layout.pinned ? nil : page.label(row)
+                let isHead = page.header.contains(row), heading = row < page.header.upperBound || cell.column < pinnedCount ? nil : page.heading(cell.column)
+                let label = isHead || cell.column < pinnedCount ? nil : page.label(row)
                 element.accessibilityLabel = [label, heading, cell.text].compactMap { $0 }.reduce(into: [String]()) { if $0.last != $1 { $0.append($1) } }
                     .joined(separator: ", ")
                 element.accessibilityTraits = isHead ? [.header, .button] : .button
+                if place == selection { element.accessibilityTraits.insert(.selected) }
                 element.accessibilityIdentifier = "sheet.cell." + page.reference(row: row, column: cell.column)
                 element.accessibilityFrameInContainerSpace = CGRect(
-                    x: xs[cell.column] + (cell.column < layout.pinned ? leftEdge : 0),
+                    x: xs[cell.column] + (cell.column < pinnedCount ? leftEdge : 0),
                     y: isHead ? ys[row] - ys[page.header.lowerBound] + headerTop : ys[row],
                     width: xs[cell.column + 1] - xs[cell.column], height: ys[row + 1] - ys[row])
                 element.activate = { [weak self] in self?.choose(place) }

@@ -22,30 +22,31 @@ export function contrast(a: Color, b: Color) {
   const [x, y] = [luminance(a), luminance(b)]
   return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05)
 }
-function readable(ink: Color, ground: Color) {
+function readable(ink: Color, ground: Color, least: number) {
   const end: Color = contrast([255, 255, 255], ground) > contrast([0, 0, 0], ground) ? [255, 255, 255] : [0, 0, 0]
   for (let step = 0; step < 10; step++) {
     const moved = mix(ink, end, step / 10)
-    if (contrast(moved, ground) >= 4.5) return moved
+    if (contrast(moved, ground) >= least) return moved
   }
   return end
 }
-// A pale color with its hue brought out, or it would only read as gray.
-function vivid(c: Color) {
-  const low = Math.min(...c), high = Math.max(...c)
-  if (high - low < 5) return c
-  const part = Math.min(1, ((high - low) / 255) * 3.2)
-  return c.map((n) => n * (1 - part) + (((n - low) / (high - low)) * 255) * part) as Color
+// Keep near-white stripes close to the page and give highlights more of their hue, as in SheetColor.
+function darkFill(c: Color) {
+  if (luminance(c) <= 0.3) return contrast(c, page.dark) < 1.2 ? mix(c, [255, 255, 255], 0.12) : c
+  const low = Math.min(...c), range = Math.max(...c) - low
+  const strength = 0.05 + 0.17 * Math.min(1, (1 - low / 255) * 5)
+  if (range / 255 <= 0.02) return mix(page.dark, c, strength)
+  const hue = c.map((n) => ((n - low) / range) * 255) as Color
+  return mix(page.dark, mix(c, hue, Math.min(1, (range / 255) * 6)), strength)
 }
 function side(look: Look, name: 'light' | 'dark') {
   let ground = page[name]
   if (look.fill) {
     ground = parse(look.fill)
-    if (name === 'dark')
-      ground = luminance(ground) > 0.3 ? mix(page.dark, vivid(ground), 0.26)
-        : contrast(ground, page.dark) < 1.2 ? mix(ground, [255, 255, 255], 0.12) : ground
+    if (name === 'dark') ground = darkFill(ground)
   }
-  return { ground: print(ground), ink: print(readable(look.ink ? parse(look.ink) : words[name], ground)) }
+  const least = name === 'dark' && luminance(ground) < 0.1 ? 9 : 4.5
+  return { ground: print(ground), ink: print(readable(look.ink ? parse(look.ink) : words[name], ground, least)) }
 }
 const pairs = new Map<string, { background?: string; color?: string }>()
 export function lookColors(look?: Look) {

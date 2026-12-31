@@ -1,0 +1,7 @@
+{
+  "for": ["ios", "mac", "windows"],
+  "kind": "improved",
+  "title": "A clearer spreadsheet grid",
+  "detail": "Follow rows and columns by number and letter, select a cell to see its value or formula, and zoom in without losing your place. The sheet controls and Ask button stay below the grid.",
+  "test": "Open a wide workbook in light and dark mode. Select a formula, zoom in, scroll across the columns and switch sheets. Try Ask on a file opened from chat."
+}

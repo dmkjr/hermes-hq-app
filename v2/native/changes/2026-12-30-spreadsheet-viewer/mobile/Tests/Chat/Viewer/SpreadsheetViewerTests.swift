@@ -82,7 +82,8 @@ import UIKit
     // MARK: On the screen
 
     private func layout(_ page: SheetPage, width: CGFloat, fits: Bool = false) -> SheetLayout {
-        SheetLayout(page, .init(width: width, ink: SheetInk(SheetGridView.bodyFont), bold: SheetInk(SheetGridView.boldFont), fits: fits))
+        SheetLayout(page, .init(width: width, ink: SheetInk(SheetGridView.textFont(bold: false)),
+                                bold: SheetInk(SheetGridView.textFont(bold: true)), fits: fits))
     }
 
     private func wide(_ columns: Int) -> SheetPage {
@@ -98,6 +99,64 @@ import UIKit
         #expect(!made.canFit, "fourteen columns can't be read across a phone")
     }
 
+    @Test(arguments: [292, 320, 390, 744, 1024])
+    func indentedHeadingsAndNamesFitBesideAmounts(width: Int) {
+        var page = wide(14)
+        page.styles[0].indent = 1
+        page.rows[0].cells[0].text = "Rank"
+        page.rows[0].cells[1].text = "Trail"
+        page.rows[0].cells[2].text = "Distance"
+        for row in 1..<page.rows.count {
+            page.rows[row].cells[0] = SheetCell(column: 0, text: String(row), number: Double(row), style: 0, isWords: false)
+            page.rows[row].cells[1] = SheetCell(column: 1, text: row == 1 ? "Silver Meadow • Northern approach" : "Lake", style: 0, isWords: true)
+        }
+        let made = layout(page, width: CGFloat(width))
+        let room = made.xs[1] - 2 * SheetLayout.padH - SheetLayout.indent(page.styles[0])
+        let rank = ("Rank" as NSString).size(withAttributes: [.font: SheetGridView.textFont(bold: true)])
+        #expect(room >= rank.width)
+        if width <= 390 {
+            #expect(made.pinned == 2, "rank and name stay together, including with a ruler on a 320-point phone")
+            #expect(made.ys[2] - made.ys[1] > made.ys[3] - made.ys[2], "a long name wraps even in a mostly numeric sheet")
+            #expect(made.xs[3] <= CGFloat(width), "the first amount is visible next to the name")
+        }
+        if width == 292 {
+            #expect(made.xs[6] - made.xs[5] == CGFloat(width) - made.pinnedWidth, "a swipe to F shows a full amount without part of G")
+        }
+    }
+
+    @Test func aDistantNoteDoesNotStretchEveryNumber() {
+        var page = wide(14)
+        page.rows[1].cells[13] = SheetCell(column: 13, text: String(repeating: "Background note ", count: 12), style: 0, isWords: true)
+        let made = layout(page, width: 390)
+        #expect(made.ys[2] - made.ys[1] == made.ys[3] - made.ys[2])
+    }
+
+    @Test(arguments: [1, 2]) func aMergedNoteUsesTheVisibleWidth(rows: Int) {
+        var page = wide(14)
+        let note = "Spring survey results for trails with at least five visits, ordered by typical walking time. Distances cover the entire route in both directions."
+        page.rows.insert(SheetRow(number: 1, cells: [SheetCell(column: 0, text: note, style: 0, isWords: true)]), at: 0)
+        if rows == 2 { page.rows.insert(SheetRow(number: 2), at: 1) }
+        page.header = rows..<(rows + 1)
+        page.merges = [SheetSpan(rows: 0...(rows - 1), columns: 0...13)]
+        let phone = layout(page, width: 320), pad = layout(page, width: 1_024)
+        #expect(phone.ys[rows] > pad.ys[rows])
+        let font = SheetGridView.textFont(bold: false)
+        let label = UILabel()
+        label.font = font
+        label.numberOfLines = SheetLayout.maxLines
+        label.text = note
+        let needed = label.sizeThatFits(CGSize(width: 320 - 2 * SheetLayout.padH, height: .greatestFiniteMagnitude)).height
+        #expect(needed >= 3 * font.lineHeight)
+        #expect(phone.ys[rows] >= needed + 2 * SheetLayout.padV)
+    }
+
+    @Test func darkModeKeepsStripesSubtleAndHighlightsDistinct() throws {
+        let stripe = try #require(SheetColor(hex: "F3F7FB")).darkFill(on: .black)
+        let highlight = try #require(SheetColor(hex: "D9F2E5")).darkFill(on: .black)
+        #expect(stripe.contrast(with: .black) < 1.3)
+        #expect(highlight.green - max(highlight.red, highlight.blue) > 0.04)
+    }
+
     @Test func aSheetThatFitsHasNothingPinned() {
         let made = layout(wide(3), width: 402)
         #expect(made.pinned == 0 && made.size.width <= 403)
@@ -110,6 +169,72 @@ import UIKit
         #expect(made.size.width <= 403 && made.scale >= 0.6)
     }
 
+    @Test func theGridUsesSourceAddressesWhenRowsOrColumnsAreHidden() throws {
+        var page = wide(14)
+        page.columns = [0, 2] + Array(26...37)
+        page.rows[1].number = 7
+        let frame = CGRect(x: 0, y: 0, width: 390, height: 480)
+        let grid = SheetGridView(frame: frame)
+        grid.show(page, layout: layout(page, width: frame.width - SheetRuler.size(page, category: .large).width), keepsPlace: false)
+        #expect(grid.scroll.frame.minX >= 28 && grid.scroll.frame.minY >= 26)
+        let visible = try #require(grid.scroll.accessibilityElements as? [UIAccessibilityElement])
+        let cell = try #require(visible.first { $0.accessibilityIdentifier == "sheet.cell.AA7" })
+        #expect(cell.accessibilityActivate())
+        #expect(grid.selection == SheetGridView.Place(row: 1, column: 2))
+        grid.setZoom(1.5)
+        #expect(grid.zoom == 1.5)
+        #expect(grid.scroll.contentSize.width == grid.layout.size.width * grid.zoom)
+        grid.setZoom(1)
+        #expect(grid.selection?.column == 2)
+        grid.scroll.contentOffset.x = grid.layout.xs[5] - grid.layout.pinnedWidth
+        grid.scrollViewDidEndDecelerating(grid.scroll)
+        let scrolled = try #require(grid.scroll.accessibilityElements as? [UIAccessibilityElement])
+        let ids = scrolled.compactMap(\.accessibilityIdentifier)
+        #expect(ids.contains("sheet.cell.A7") && ids.contains("sheet.cell.AD7"))
+        #expect(!ids.contains("sheet.cell.AA7"), "cells concealed under a frozen column should not be announced")
+        let next = wide(2)
+        grid.show(next, layout: layout(next, width: 350), keepsPlace: false)
+        #expect(grid.selection == nil)
+    }
+
+    private func find<View: UIView>(_ kind: View.Type, _ id: String, in view: UIView) -> View? {
+        if let found = view as? View, view.accessibilityIdentifier == id { return found }
+        for next in view.subviews { if let found = find(kind, id, in: next) { return found } }
+        return nil
+    }
+
+    @Test func askingFromTheGridKeepsTheDraftAndCellContext() async throws {
+        let (url, book) = try await book()
+        var sent = [String]()
+        let page = SpreadsheetController(book: book, file: url, ask: ("Ivy", "Plan.xlsx", { text, _ in sent.append(text) })) { _ in }
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 600))
+        window.rootViewController = UINavigationController(rootViewController: page)
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        let tabs = try #require(find(SheetTabs.self, "sheet.tabs", in: page.view))
+        let ask = try #require(find(ArtifactAskBar.self, "artifact.ask.bar", in: page.view))
+        let value = try #require(find(UILabel.self, "sheet.address", in: page.view))
+        for _ in 0..<100 where value.text?.isEmpty != false {
+            try await Task.sleep(for: .milliseconds(20))
+            window.layoutIfNeeded()
+        }
+        let reference = try #require(value.text)
+        #expect(!reference.isEmpty)
+        #expect(tabs.question.accessibilityLabel == "Ask Ivy" && !tabs.question.isHidden)
+        #expect(ask.superview?.isHidden == true)
+        tabs.question.sendActions(for: .primaryActionTriggered)
+        #expect(ask.superview?.isHidden == false && tabs.isHidden)
+        ask.text = "What does this include?"
+        ask.onCollapse?()
+        #expect(ask.superview?.isHidden == true && !tabs.isHidden)
+        #expect(sent.isEmpty)
+        tabs.question.sendActions(for: .primaryActionTriggered)
+        #expect(ask.text == "What does this include?")
+        ask.submit()
+        #expect(sent.count == 1 && sent.first?.contains("cell " + reference) == true)
+        #expect(ask.superview?.isHidden == true && !tabs.isHidden)
+    }
+
     @Test func thePageShowsTabsAndACellsDetails() async throws {
         let (url, book) = try await book()
         let page = SpreadsheetController(book: book, file: url) { _ in }
@@ -117,11 +242,6 @@ import UIKit
         window.rootViewController = UINavigationController(rootViewController: page)
         window.makeKeyAndVisible()
         defer { window.isHidden = true }
-        func find<View: UIView>(_ kind: View.Type, _ id: String, in view: UIView) -> View? {
-            if let found = view as? View, view.accessibilityIdentifier == id { return found }
-            for next in view.subviews { if let found = find(kind, id, in: next) { return found } }
-            return nil
-        }
         var cells: [UIAccessibilityElement] = []
         for _ in 0..<100 where cells.isEmpty {
             try await Task.sleep(for: .milliseconds(20))
@@ -129,11 +249,32 @@ import UIKit
             cells = find(UIScrollView.self, "sheet.grid", in: page.view)?.accessibilityElements as? [UIAccessibilityElement] ?? []
         }
         let total = try #require(cells.first { $0.accessibilityIdentifier == "sheet.cell.D5" })
+        let grid = try #require(find(UIScrollView.self, "sheet.grid", in: page.view))
+        let tabs = try #require(find(SheetTabs.self, "sheet.tabs", in: page.view))
+        #expect(grid.convert(grid.bounds, to: page.view).maxY <= tabs.convert(tabs.bounds, to: page.view).minY)
         #expect(total.accessibilityLabel == "Rent, Total, ($1,800)")
         #expect(total.accessibilityActivate())
         window.layoutIfNeeded()
+        let value = try #require(find(UIButton.self, "sheet.value", in: page.view))
+        #expect(find(UILabel.self, "sheet.address", in: page.view)?.text == "D5")
+        #expect(value.accessibilityLabel == "=SUM(B5:C5)")
+        let zoom = try #require(find(UIButton.self, "sheet.zoom.in", in: page.view))
+        let reset = try #require(find(UIButton.self, "sheet.zoom.reset", in: page.view))
+        zoom.sendActions(for: .primaryActionTriggered)
+        #expect(reset.accessibilityValue == "110%")
+        reset.sendActions(for: .primaryActionTriggered)
+        #expect(reset.accessibilityValue == "100%")
+        let card = try #require(find(SheetCellCard.self, "sheet.card", in: page.view))
+        #expect(card.isHidden)
+        value.sendActions(for: .primaryActionTriggered)
+        window.layoutIfNeeded()
+        #expect(!card.isHidden)
+        #expect(grid.convert(grid.bounds, to: page.view).maxY <= card.convert(card.bounds, to: page.view).minY)
         #expect(find(UITextView.self, "sheet.card.value", in: page.view)?.text?.contains("($1,800)") == true)
-        #expect(find(UIButton.self, "sheet.tab.1", in: page.view) != nil)
+        let actions = try #require(tabs.current.menu?.children as? [UIAction])
+        #expect(actions.map(\.title) == ["Plan", "Totals"])
+        #expect(actions[0].state == .on && actions[1].accessibilityIdentifier == "sheet.tab.1")
+        #expect(tabs.question.isHidden, "Local files have no bot")
         #expect(SpreadsheetController.context(try #require(await book.page(0)), selection: nil) == "(Viewing the sheet “Plan”)")
     }
 

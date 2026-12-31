@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { formulaValue, SheetError, type Value } from '../src/shared/sheetFormula'
-import { lookColors } from '../src/shared/sheetLook'
+import { contrast, lookColors } from '../src/shared/sheetLook'
 import { numberValue } from '../src/shared/workbook'
 
 const grid: Value[][] = [
@@ -59,4 +59,20 @@ test("a file's colors stay readable on both pages", () => {
   assert.match(pale.color!, /^light-dark\(#1c1c1c, #f0f0f0\)$/)
   // Yellow words on a white page are darkened.
   assert.doesNotMatch(lookColors({ ink: '#ffff00' }).color!, /light-dark\(#ffff00/)
+})
+
+test('dark stripes are subtle, highlighted cells stay distinct and their text stays bright', () => {
+  const dark = (pair: string) => {
+    const hex = pair.match(/, #([0-9a-f]{6})\)$/)![1]
+    return [0, 2, 4].map((i) => parseInt(hex.slice(i, i + 2), 16)) as [number, number, number]
+  }
+  const stripe = lookColors({ fill: '#f3f7fb', ink: '#233c52' })
+  const highlight = lookColors({ fill: '#d9f2e5', ink: '#176643' })
+  const band = dark(stripe.background!)
+  assert.ok(contrast(band, [32, 32, 32]) < 1.4)
+  const [red, green, blue] = dark(highlight.background!)
+  assert.ok(green - Math.max(red, blue) > 10)
+  for (const style of [stripe, highlight]) {
+    assert.ok(contrast(dark(style.color!), dark(style.background!)) >= 9)
+  }
 })

@@ -133,6 +133,15 @@ export function FileViewer(){
   const link=file.mime==='text/uri-list'
   const [question,write]=useState('')
   const questionForm=useRef<HTMLFormElement>(null)
+  const askButton=useRef<HTMLButtonElement>(null)
+  const [asking,setAsking]=useState(false)
+  useLayoutEffect(()=>{
+    if(asking)questionForm.current?.querySelector('input')?.focus()
+  },[asking])
+  function hideQuestion(){
+    setAsking(false)
+    askButton.current?.focus()
+  }
   const [changingPage,changePage]=useState(false)
   const [point,select]=useState<PagePoint>()
   const [notes,mark]=useState<Record<number,PhotoEdits>>({})
@@ -177,6 +186,16 @@ export function FileViewer(){
   const online=useHQ(s=>s.status==='online')
   const pages=usePageAsking({file,pin,profile,chat:canDraft?key:undefined,page:generated&&!linked,shown:resource.value,replace:resource.replace})
   const canSend=canAsk&&online&&!window.hq?.utility
+  const showQuestion=canAsk&&!!path&&!!v&&v.type!=='image'
+  const spreadsheet=(v?.type==='workbook'&&!!v.data)||(v?.type==='text'&&isTable(file.name))
+  const askLabel=otherBot?uiText('Ask %@').replace('%@',()=>otherBot.name):uiText('Ask Bot')
+  const sheetAsk=showQuestion&&spreadsheet&&(
+    <button type="button" className="secondary sheet-ask" ref={askButton} aria-expanded={asking}
+      title={asking?uiText('Hide field'):askLabel} onClick={()=>asking?hideQuestion():setAsking(true)}>
+      <MessagesSquare size={15} aria-hidden="true"/>
+      <span className="ellipsis">{asking?uiText('Hide field'):askLabel}</span>
+    </button>
+  )
   async function sendNow(){
     const words=question.trim()
     if(!canSend||changingPage||pages.sending||!words||!path)return
@@ -301,7 +320,7 @@ export function FileViewer(){
         update={next=>mark(old=>({...old,[index]:next}))} attach={canDraft?attach:undefined} replaces={threadInfo.drafted}/>}
       {(v?.type==='video'||v?.type==='audio')&&<MediaPlayer file={file} preview={v}/>}
       {v?.type==='pdf'&&v.data&&<Suspense fallback={<Feedback loading/>}><PdfPreview data={v.data} name={file.name}/></Suspense>}
-      {v?.type==='workbook'&&v.data&&<WorkbookPreview data={v.data}/>}
+      {v?.type==='workbook'&&v.data&&<WorkbookPreview data={v.data} ask={sheetAsk}/>}
       {isNote&&resource.value&&<NoteReader root={resource.value} dirty={draftChanged} changed={readNote}
         busy={changingPage} wait={changePage}/>}
       {!isNote&&v?.type==='text'&&(generated?
@@ -309,9 +328,16 @@ export function FileViewer(){
           dirty={!!question.trim()} busy={changingPage} wait={changePage}
           fresh={pages.fresh} apply={pages.apply} talk={canSend&&!claw?pages.talk:undefined}
           reload={resource.reload} enabled={canAsk} sourceId={v.sourceId} versions={!claw&&(!remote||!!v.sourceId)&&!file.folderRef&&!file.roomFile&&!!path}/>:
-        <TablePreview name={file.name} text={v.data||''}/>)}
+        <TablePreview name={file.name} text={v.data||''} ask={sheetAsk}/>)}
       {blockedNotice && <p className="hint" role="status">{blockedNotice}</p>}
-      {canAsk&&path&&v&&v.type!=='image'&&<form className="file-question" ref={questionForm} onSubmit={e=>{e.preventDefault();if(canSend)void sendNow();else ask()}}>
+      {showQuestion&&(!spreadsheet||asking)&&<form className="file-question" ref={questionForm}
+        onKeyDown={e=>{
+          if(!spreadsheet||e.key!=='Escape'||e.nativeEvent.isComposing)return
+          e.preventDefault()
+          e.stopPropagation()
+          hideQuestion()
+        }}
+        onSubmit={e=>{e.preventDefault();if(canSend)void sendNow();else ask()}}>
         <label>{generated?(point?.selector?uiText("Comment on selection"):uiText("Ask about this page")):uiText("Ask about this file")}
           <input className="field" disabled={changingPage} placeholder={newDraft?'Ask '+otherBot.name+' in a new draft':uiText("Add a question to the current chat")} onFocus={()=>questionForm.current?.scrollIntoView({block:'nearest'})} value={question} onChange={e=>write(e.target.value)}/>
         </label>

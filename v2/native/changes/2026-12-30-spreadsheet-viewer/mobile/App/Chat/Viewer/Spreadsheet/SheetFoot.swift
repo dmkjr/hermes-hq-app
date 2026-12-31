@@ -1,95 +1,83 @@
 import UIKit
 
-/// The workbook's tabs, as a strip of capsules at the bottom of the page.
-final class SheetTabs: UIView {
+/// Keep even a workbook with many sheets on one line. All names are available in the menu.
+final class SheetTabs: UIStackView {
     var picked: ((Int) -> Void)?
-    private let back = UIVisualEffectView(effect: UIGlassEffect(style: .regular))
-    private let scroll = UIScrollView()
-    private let row = UIStackView()
-    private var buttons: [UIButton] = []
-    private var selected = 0
+    var ask: (() -> Void)?
+    private var names: [String] = []
+    let current = UIButton(type: .system)
+    let question = UIButton(type: .system)
 
     init() {
         super.init(frame: .zero)
         accessibilityIdentifier = "sheet.tabs"
-        back.translatesAutoresizingMaskIntoConstraints = false
-        back.cornerConfiguration = .capsule()
-        back.clipsToBounds = true
-        addSubview(back)
-        scroll.showsHorizontalScrollIndicator = false
-        scroll.translatesAutoresizingMaskIntoConstraints = false
-        back.contentView.addSubview(scroll)
-        row.spacing = 2
-        row.translatesAutoresizingMaskIntoConstraints = false
-        scroll.addSubview(row)
-        let hug = back.widthAnchor.constraint(equalTo: row.widthAnchor, constant: 8)
-        hug.priority = .fittingSizeLevel   // a long strip scrolls: never squeeze its names
-        NSLayoutConstraint.activate([
-            back.topAnchor.constraint(equalTo: topAnchor),
-            back.bottomAnchor.constraint(equalTo: bottomAnchor),
-            back.centerXAnchor.constraint(equalTo: centerXAnchor),
-            back.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor),
-            hug,
-            scroll.topAnchor.constraint(equalTo: back.topAnchor),
-            scroll.bottomAnchor.constraint(equalTo: back.bottomAnchor),
-            scroll.leadingAnchor.constraint(equalTo: back.leadingAnchor),
-            scroll.trailingAnchor.constraint(equalTo: back.trailingAnchor),
-            row.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor, constant: 4),
-            row.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor, constant: -4),
-            row.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor, constant: 4),
-            row.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor, constant: -4),
-            row.heightAnchor.constraint(equalTo: scroll.frameLayoutGuide.heightAnchor, constant: -8),
-        ])
+        alignment = .center
+        spacing = 8
+        isLayoutMarginsRelativeArrangement = true
+        directionalLayoutMargins = NSDirectionalEdgeInsets(top: 5, leading: 14, bottom: 5, trailing: 14)
+        current.accessibilityIdentifier = "sheet.current"
+        current.showsMenuAsPrimaryAction = true
+        current.contentHorizontalAlignment = .leading
+        addArrangedSubview(current)
+        addArrangedSubview(UIView())
+        question.isHidden = true
+        question.accessibilityIdentifier = "artifact.ask.toggle"
+        question.addAction(UIAction { [weak self] _ in self?.ask?() }, for: .primaryActionTriggered)
+        addArrangedSubview(question)
+        // Both names can be long. Keep each action reachable in compact width.
+        for button in [current, question] {
+            let height = button.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)
+            height.priority = .defaultHigh
+            height.isActive = true
+            button.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        }
+        question.setContentCompressionResistancePriority(UILayoutPriority(251), for: .horizontal)
+        question.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, multiplier: 0.53).isActive = true
     }
 
-    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+    required init(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    func configureQuestion(_ bot: String?) {
+        let title = String(ArtifactAskBar.placeholderText(for: bot).dropLast())
+        var config = UIButton.Configuration.tinted()
+        config.baseBackgroundColor = ChatPalette.label2
+        config.baseForegroundColor = ChatPalette.label
+        config.cornerStyle = .capsule
+        config.image = UIImage(systemName: "ellipsis.message")
+        config.imagePadding = 7
+        config.titleLineBreakMode = .byTruncatingTail
+        config.attributedTitle = AttributedString(title, attributes: AttributeContainer([.font: HQFont.scaled(15, weight: .medium, like: .subheadline)]))
+        question.configuration = config
+        question.accessibilityLabel = title
+    }
 
     func show(_ names: [String], selected: Int) {
-        buttons.forEach { $0.removeFromSuperview() }
-        buttons = names.enumerated().map { index, name in
-            let button = UIButton(configuration: .plain(), primaryAction: UIAction { [weak self] _ in
-                guard let self, self.selected != index else { return }
-                Haptics.play(.selection)
-                self.picked?(index)
-            })
-            button.titleLabel?.numberOfLines = 1
-            button.accessibilityIdentifier = "sheet.tab.\(index)"
-            button.accessibilityLabel = name
-            button.heightAnchor.constraint(greaterThanOrEqualToConstant: 36).isActive = true
-            button.configurationUpdateHandler = { [weak self] button in
-                let isOn = self?.selected == index
-                var look = UIButton.Configuration.plain()
-                look.cornerStyle = .capsule
-                look.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 14, bottom: 8, trailing: 14)
-                look.background.backgroundColor = isOn ? ChatPalette.tintFill : .clear
-                look.baseForegroundColor = isOn ? ChatPalette.onTintFill : ChatPalette.label
-                look.titleLineBreakMode = .byTruncatingTail
-                look.attributedTitle = AttributedString(name, attributes: AttributeContainer([
-                    .font: HQFont.scaled(14, weight: isOn ? .semibold : .medium, like: .footnote),
-                ]))
-                button.configuration = look
-                button.accessibilityTraits = isOn ? [.button, .selected] : .button
-            }
-            button.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
-            button.widthAnchor.constraint(lessThanOrEqualToConstant: 240).isActive = true
-            row.addArrangedSubview(button)
-            return button
-        }
+        self.names = names
         select(selected)
     }
 
     func select(_ index: Int) {
-        selected = index
-        buttons.forEach { $0.setNeedsUpdateConfiguration() }
-        setNeedsLayout()
-    }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        guard buttons.indices.contains(selected) else { return }
-        back.layoutIfNeeded()
-        let frame = buttons[selected].convert(buttons[selected].bounds, to: scroll).insetBy(dx: -36, dy: 0)
-        scroll.scrollRectToVisible(frame, animated: window != nil && !HQAccessibility.current.reduceMotion)
+        guard names.indices.contains(index) else { return }
+        var config = UIButton.Configuration.plain()
+        config.baseForegroundColor = ChatPalette.label
+        config.image = UIImage(systemName: "square.3.layers.3d")
+        config.imagePadding = 8
+        config.titleLineBreakMode = .byTruncatingTail
+        config.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 4, bottom: 4, trailing: 0)
+        config.attributedTitle = AttributedString(names[index], attributes: AttributeContainer([.font: HQFont.scaled(15, weight: .semibold, like: .subheadline)]))
+        config.indicator = names.count > 1 ? .popup : .none
+        current.configuration = config
+        current.accessibilityLabel = names[index]
+        current.isUserInteractionEnabled = names.count > 1
+        current.menu = names.count > 1 ? UIMenu(children: names.enumerated().map { i, name in
+            let action = UIAction(title: name, state: index == i ? .on : .off) { [weak self] _ in
+                guard index != i else { return }
+                Haptics.play(.selection)
+                self?.picked?(i)
+            }
+            action.accessibilityIdentifier = "sheet.tab.\(i)"
+            return action
+        }) : nil
     }
 }
 
@@ -156,6 +144,8 @@ final class SheetCellCard: UIView {
         all.translatesAutoresizingMaskIntoConstraints = false
         back.contentView.addSubview(all)
         valueHeight = value.heightAnchor.constraint(equalToConstant: 24)
+        // Leave room for the keyboard in compact height. A shortened value can still scroll.
+        valueHeight.priority = UILayoutPriority(749)
         NSLayoutConstraint.activate([
             back.topAnchor.constraint(equalTo: topAnchor),
             back.bottomAnchor.constraint(equalTo: bottomAnchor),
@@ -192,6 +182,6 @@ final class SheetCellCard: UIView {
         // About six lines, then it scrolls.
         let most = (value.font?.lineHeight ?? 22) * 6, tall = ceil(min(whole, most))
         if abs(valueHeight.constant - tall) > 0.5 { valueHeight.constant = tall }
-        value.isScrollEnabled = whole > most
+        value.isScrollEnabled = whole > value.bounds.height + 0.5
     }
 }

@@ -58,36 +58,102 @@
 .file-dialog .dialog-body>.file-table {flex:1 0 auto}
 .file-table {display:flex;flex-direction:column;gap:var(--gap-compact);min-width:0}
 .file-table>* {flex:none;min-width:0}
-.file-table .file-tools .field {flex:1 1 180px;max-width:360px;margin-inline-end:auto}
-.sheet-titles {display:grid;gap:2px;user-select:text}
+.file-table .file-tools .field {flex:1 1 150px;max-width:360px;margin-inline-end:auto}
+.sheet-titles {display:grid;gap:2px;user-select:text;overflow-wrap:anywhere;max-height:min(8lh,25vh);overflow:auto}
 .sheet-titles p {margin:0;font-size:var(--type-control);color:var(--muted)}
 .sheet-titles p[data-bold] {font-size:var(--type-heading);font-weight:600;color:var(--text)}
 .sheet-empty {flex:1;margin:0}
-.sheet-foot {display:flex;align-items:center;gap:var(--gap-compact);flex-wrap:wrap}
-.sheet-foot .hint {margin:0}
-.sheet-foot .segment-strip {flex:0 1 auto;min-width:0;max-width:100%;overflow-x:auto;scrollbar-width:none}
-.sheet-foot .segment-strip>button {flex:none;padding-inline:12px;max-width:240px;overflow:hidden;text-overflow:ellipsis}
+/* The sheet switches and Ask share the bottom edge, even with long tab names. */
+.sheet-foot {display:flex;align-items:center;gap:var(--gap-compact)}
+.sheet-foot:empty {display:none}
+.sheet-foot .hint,.file-table .sheet-limit {margin:0;font-size:var(--type-caption)}
+.sheet-foot .segment-strip {flex:0 1 auto;min-width:0;max-width:100%;overflow-x:auto;scrollbar-width:thin}
+.sheet-foot .segment-strip>button {
+  flex:none;display:block;padding-inline:12px;max-width:min(220px,32vw);overflow:hidden;text-overflow:ellipsis
+}
+.file-table .secondary,.sheet-ask {font-size:var(--type-control);padding-inline:10px}
+.file-table .file-tools .field {padding-block:5px;font-size:var(--type-control)}
+.sheet-ask {margin-inline-start:auto;max-width:40%}
+.sheet-ask svg {flex:none}
 .file-table>pre {flex:1 1 0;min-height:180px;overflow:auto;margin:0}
+
+.sheet-formula,.sheet-formula output,.sheet-zoom {
+  display:flex;align-items:center;min-width:0;font-size:var(--type-control);font-variant-numeric:tabular-nums
+}
+.sheet-formula {border:1px solid var(--line);border-radius:var(--radius-small);background:var(--pop);padding:1px}
+.sheet-formula output {flex:1;gap:var(--gap-compact);user-select:text}
+.sheet-address {
+  text-align:center;min-width:5em;padding-inline:6px;font-weight:550;border-right:1px solid var(--line)
+}
+.sheet-formula i {font-weight:550;color:var(--muted);user-select:none}
+.sheet-value {
+  flex:1;overflow:auto;white-space:pre;scrollbar-width:none;line-height:1.65;max-height:1lh;font-family:var(--mono)
+}
+.sheet-value:focus-visible {outline:2px solid var(--blue)}
+.sheet-zoom {flex:none;margin-left:4px;border-left:1px solid var(--line)}
+.sheet-zoom button:not(.icon-button) {
+  min-height:var(--control-compact);min-width:3.6em;font-size:var(--type-caption);font-weight:550
+}
+.sheet-zoom button:hover {background:var(--hover)}
+.sheet-formula button:focus-visible {outline-offset:-2px}
+
 .file-table .table-scroll {
-  --names-width:0px;
+  container-type:inline-size;
+  --sheet-left:0px;
+  --sheet-edge:color-mix(in srgb,var(--blue) 6%,var(--rail));
+  --sheet-axis:color-mix(in srgb,var(--blue) 3%,var(--rail));
+  --sheet-band:color-mix(in srgb,var(--text) 2.5%,var(--pop));
+  --sheet-current:color-mix(in srgb,var(--blue) 17%,var(--pop));
   flex:1 1 0;
   min-height:180px;
   max-height:none;
   overflow:auto;
   background:var(--pop);
   user-select:text;
-  border:1px solid var(--stroke);
+  border:1px solid var(--line);
   border-radius:var(--radius-small);
-  scroll-padding-top:calc(3lh + 2 * var(--gap-compact));
-  scroll-padding-left:calc(44px + var(--names-width));
 }
-.file-table table {border-spacing:0;width:100%;font-size:var(--type-body);font-variant-numeric:tabular-nums;text-align:left}
-.file-table :is(th,td) {padding:2px 6px;border-bottom:1px solid var(--stroke);vertical-align:middle}
-.file-table :is(th,td:nth-child(2)) {position:sticky;background:var(--pop);z-index:1}
-.file-table thead th {top:0;z-index:2;font-weight:600}
-.file-table :is(th,td):nth-child(2) {left:44px}
-.file-table th:first-child {left:0;box-sizing:border-box;width:44px;min-width:44px;text-align:center;vertical-align:middle;color:var(--muted);font-size:var(--type-meta);font-weight:500}
-.file-table thead th:is(:first-child,:nth-child(2)) {z-index:3}
+.file-table table {
+  --sheet-width:1;
+  --sheet-scale:1;
+  --sheet-gutter:max(38px,3.1em);
+  --sheet-action:max(40px,3em);
+  --sheet-unit:max(1em,calc((100cqi - var(--sheet-gutter) - var(--sheet-action)) / var(--sheet-width)));
+  table-layout:fixed;
+  border-spacing:0;
+  width:calc(var(--sheet-unit) * var(--sheet-width) + var(--sheet-gutter) + var(--sheet-action));
+  font-size:calc(var(--type-control) * var(--sheet-scale));
+  font-variant-numeric:tabular-nums;
+  line-height:1.35;
+  text-align:left;
+}
+.file-table .sheet-gutter {width:var(--sheet-gutter)}
+.file-table .sheet-action {width:var(--sheet-action)}
+.file-table :is(th,td) {
+  position:relative;
+  padding:0;
+  border-right:1px solid var(--line);
+  border-bottom:1px solid var(--line);
+  vertical-align:middle;
+  background:var(--pop);
+}
+.file-table tbody tr:nth-child(even) td {background:var(--sheet-band)}
+.file-table thead {position:sticky;top:0;z-index:3}
+.file-table thead th {font-weight:550;background:var(--sheet-edge)}
+.file-table .sheet-copy {text-align:center;border-right:0}
+.file-table thead .sheet-copy {font-size:0.85em}
+.file-table :is(.sheet-letters th,th:first-child) {
+  text-align:center;
+  font-size:0.9em;
+  font-weight:500;
+  color:color-mix(in srgb,var(--text) 35%,var(--muted));
+  background:var(--sheet-axis);
+}
+.file-table .sheet-letters th {height:1.85em}
+.file-table th:first-child {position:sticky;left:0;z-index:2}
+.file-table [data-frozen=true] [data-label] {
+  position:sticky;left:var(--sheet-left);z-index:1;box-shadow:1px 0 var(--line)
+}
 .file-table :is(th button,.copy-cell) {
   display:block;
   text-align:inherit;
@@ -96,22 +162,37 @@
   white-space:pre-wrap;
   overflow-wrap:anywhere;
   width:100%;
-  min-width:max-content;
-  padding:4px 6px;
-  border-radius:var(--radius-join);
+  min-height:max(var(--control-compact),2.1em);
+  padding:0.32em 0.65em;
+  border-radius:0;
   overflow:auto;
+  scrollbar-width:thin;
   user-select:text;
 }
-.file-table :is(th button,.copy-cell)[data-long] {min-width:min(320px,50vw)}
-.file-table th button {max-height:3lh}
-.file-table .copy-cell {position:relative;min-height:var(--control-compact);max-height:min(8lh,18vh)}
-.file-table .copy-cell:hover {background:var(--hover)}
-.file-table table button:focus-visible {outline-offset:-1px}
+.file-table th button {max-height:min(3lh,12vh)}
+.file-table .copy-cell {position:relative;max-height:min(4lh,16vh);cursor:cell}
+.file-table td[data-col]:not(.sheet-copy) {cursor:cell}
+.file-table :is(th button,.copy-cell):hover {background:var(--hover)}
+.file-table table button:focus-visible {outline-offset:-2px}
+.file-table :is(.sheet-letters th,tbody th)[data-current] {
+  background:var(--sheet-current);font-weight:650;color:var(--text)
+}
+.file-table .table-scroll thead tr:last-child th[data-current] {box-shadow:inset 0 -2px var(--blue)}
+.file-table tbody th[data-current] {box-shadow:inset -2px 0 var(--blue)}
+.file-table td[data-current]::after {
+  content:"";position:absolute;inset:0;pointer-events:none;outline:2px solid var(--blue);outline-offset:-2px
+}
+@media(max-height:620px){
+  .dialog.file-dialog.sheet-file .dialog-body {padding-block:var(--gap-compact)}
+  .file-table .sheet-titles {max-height:3lh}
+  .file-table .table-scroll {min-height:100px}
+}
 @media(max-width:640px){
   .dialog.file-dialog.sheet-file {width:100vw;height:100vh;max-width:100vw;max-height:100vh;border-radius:0}
-  .file-table :is(th,td):nth-child(2) {left:auto;z-index:0}
-  .file-table thead th:nth-child(2) {z-index:2}
-  .file-table .table-scroll {scroll-padding-left:44px}
+  .file-table .file-tools .field {flex-basis:120px}
+  .sheet-foot {gap:4px}
+  .sheet-foot .segment-strip>button {padding-inline:8px}
+  .sheet-foot .secondary {padding-inline:8px;max-width:30%;overflow-wrap:anywhere}
 }
 .page-request blockquote {margin:var(--gap-compact) 0 0;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}
 .document-preview .document-page {padding:0;min-height:0;background:none;border-radius:var(--radius-small);overflow:clip;max-width:100%}

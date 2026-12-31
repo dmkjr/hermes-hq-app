@@ -146,7 +146,11 @@ test('XLSX retains sparse rows, stable source numbers and complete cell boundari
   const picker = dialog.getByRole('tablist', { name: 'Sheets', exact: true })
   const tab = (name: string) => picker.getByRole('tab', { name, exact: true })
   const filter = dialog.getByLabel('Filter rows')
-  const button = (name: string) => dialog.getByRole('button', { name, exact: !name.includes(' in row ') })
+  const button = (name: string) => dialog.getByRole('button', { name, exact: true })
+  const cell = (address: string, heading: string) =>
+    dialog.getByRole('button', { name: new RegExp('^' + address + ' · ' + heading + ' · ') })
+  const address = dialog.locator('.sheet-address')
+  const value = dialog.locator('.sheet-value')
   const units = dialog.getByRole('columnheader', { name: /Units/ })
   const copy = async (name: string, expected: string) => {
     await button(name).press('Enter')
@@ -154,6 +158,8 @@ test('XLSX retains sparse rows, stable source numbers and complete cell boundari
   }
   await expect(picker.getByRole('tab')).toHaveText([label, 'Empty', 'Costs'])
   await expect(rows).toHaveCount(6)
+  await expect(dialog.locator('.sheet-letters th')).toHaveText(['#', 'A', 'B', 'C', 'D', ''])
+  await expect(dialog.locator('thead tr').last().locator('th').first()).toHaveText('1')
   await expect(dialog.locator('tbody th')).toHaveText(['2', '3', '4', '5', '6', '7'])
   // A formula saved without its value is worked out. One saved with it keeps it.
   await expect(rows.nth(1).locator('.copy-cell')).toHaveText(['', '', '', 'FALSE'])
@@ -187,24 +193,40 @@ test('XLSX retains sparse rows, stable source numbers and complete cell boundari
   }
   const scan = await new AxeBuilder({ page }).setLegacyMode().include('.file-table').analyze()
   expect(scan.violations.filter((v) => ['critical', 'serious'].includes(v.impact || ''))).toEqual([])
+  await expect(address).toHaveText('B2')
+  await expect(value).toHaveText('12')
   await button('Copy CSV').press('Tab')
+  await expect(value).toBeFocused()
+  await page.keyboard.press('Tab')
+  for (const control of ['Copy cell', 'Zoom out', '100% · Reset zoom', 'Zoom in']) {
+    await expect(button(control)).toBeFocused()
+    await page.keyboard.press('Tab')
+  }
   await expect(button('Name')).toBeFocused()
   await page.keyboard.press('ArrowRight')
   await expect(units.getByRole('button')).toBeFocused()
   await page.keyboard.press('ArrowDown')
-  await expect(button('Copy Units in row 2')).toBeFocused()
+  await expect(cell('B2', 'Units')).toBeFocused()
+  await expect(cell('B2', 'Units')).toHaveAttribute('aria-current', 'true')
+  await expect(address).toHaveText('B2')
+  await expect(value).toHaveText('12')
+  await expect(dialog.locator('.sheet-letters th[data-current]')).toHaveText('B')
+  await expect(dialog.locator('tbody th[data-current]')).toHaveText('2')
+  await expect(units).toHaveAttribute('data-current', 'true')
+  expect(await dialog.locator('td[data-current]').evaluate((td) =>
+    getComputedStyle(td, '::after').outlineWidth)).toBe('2px')
   await page.keyboard.press('ArrowRight')
-  await expect(button('Copy Notes in row 2')).toBeFocused()
+  await expect(cell('C2', 'Notes')).toBeFocused()
   await page.keyboard.press('PageDown')
-  expect(await button('Copy Notes in row 2').evaluate((cell) => cell.scrollTop)).toBeGreaterThan(0)
+  expect(await cell('C2', 'Notes').evaluate((cell) => cell.scrollTop)).toBeGreaterThan(0)
   await page.keyboard.press('PageUp')
-  expect(await button('Copy Notes in row 2').evaluate((cell) => cell.scrollTop)).toBe(0)
+  expect(await cell('C2', 'Notes').evaluate((cell) => cell.scrollTop)).toBe(0)
   await page.keyboard.press('ArrowDown')
-  await expect(button('Copy Notes in row 3')).toBeFocused()
+  await expect(cell('C3', 'Notes')).toBeFocused()
   await page.keyboard.press('End')
   await expect(button('Copy row 3')).toBeFocused()
   await page.keyboard.press('Home')
-  await expect(button('Copy Name in row 3')).toBeFocused()
+  await expect(cell('A3', 'Name')).toBeFocused()
   await page.keyboard.press('Tab')
   await expect(tab(label)).toBeFocused()
   await filter.fill('NEEDLE')
@@ -213,7 +235,8 @@ test('XLSX retains sparse rows, stable source numbers and complete cell boundari
   await expect(rows.locator('mark')).toHaveText('needle')
   await expect(rows.locator('mark')).toBeInViewport()
   await dialog.screenshot({ path: info.outputPath('match-small.png'), scale: 'css' })
-  await copy('Copy Notes in row 2', longCell)
+  await cell('C2', 'Notes').press('Enter')
+  await expect.poll(clipboard).toBe(longCell)
   await copy('Copy row 2', cedar)
   await copy('Copy filtered rows', header + '\n' + cedar)
   await copy('Copy CSV', 'Name,Units,Notes,Ready\nCedar,12,"' + longCell.replaceAll('"', '""') + '",TRUE')
@@ -225,6 +248,17 @@ test('XLSX retains sparse rows, stable source numbers and complete cell boundari
   await units.getByRole('button').press('Enter')
   await expect(units).toHaveAttribute('aria-sort', 'ascending')
   await expect(dialog.locator('tbody th')).toHaveText(['5', '7'])
+  await cell('B5', 'Units').click()
+  await expect(address).toHaveText('B5')
+  await expect(value).toHaveText('=SUM(100,200)')
+  await expect(cell('B5', 'Units')).toHaveText('2')
+  expect(await clipboard()).toBe(original)
+  await copy('Copy cell', '2')
+  await cell('D7', 'Ready').click()
+  await expect(address).toHaveText('D7')
+  await expect(value).toHaveText('=1+99')
+  await cell('D7', 'Ready').press('Control+c')
+  await expect.poll(clipboard).toBe('100')
   await copy('Copy filtered rows', [header, birch, fir].join('\n'))
   await copy('Copy original order', original)
   await filter.fill('')
@@ -244,7 +278,7 @@ test('XLSX retains sparse rows, stable source numbers and complete cell boundari
   await expect(rows).toHaveCount(0)
   await tab('Costs').click()
   await expect(filter).toHaveValue('')
-  await expect(button('Copy Price in row 2')).toHaveText(/^\$2[.,]50$/)
+  await expect(cell('A2', 'Price')).toHaveText(/^\$2[.,]50$/)
   await button('Price').press('Enter')
   await expect(dialog.locator('tbody th')).toHaveText(['3', '4', '2'])
   await button('Price ↑').press('Enter')
@@ -258,6 +292,27 @@ test('XLSX retains sparse rows, stable source numbers and complete cell boundari
   await page.keyboard.press('Escape')
   await expect(page.locator('#composer')).toHaveValue('Keep the original outline')
   expect(server.calls.filter((c) => ['prompt.submit', 'file.attach'].includes(c.method))).toEqual([])
+})
+
+test('long sheet titles wrap above the grid without pushing tabs or short headings off screen', async ({ hq }) => {
+  const data = workbook()
+  const title = 'Route'.repeat(38)
+  data['xl/worksheets/items.xml'] = sheet(`
+    <row r="1"><c t="str"><v>${title}</v></c></row>
+    <row r="2"><c t="str"><v>Rank</v></c><c t="str"><v>Trail</v></c><c t="str"><v>Distance</v></c></row>
+    <row r="3"><c><v>1</v></c><c t="str"><v>Silver Meadow</v></c><c><v>10</v></c></row>`)
+  const { open, dialog } = await openFiles(hq, { 'Trails.xlsx': archive(data) })
+  await hq.resize(520, 500)
+  await open('Trails.xlsx')
+  const titles = dialog.locator('.sheet-titles')
+  await expect(titles).toHaveText(title)
+  expect(await titles.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+  await expect(dialog.getByRole('columnheader', { name: 'Rank' })).toBeInViewport()
+  await expect(dialog.getByRole('tab', { name: label })).toBeInViewport()
+  const ask = dialog.locator('.sheet-ask')
+  await expect(ask).toBeInViewport({ ratio: 1 })
+  await ask.click()
+  await expect(dialog.locator('.file-question')).toBeInViewport({ ratio: 1 })
 })
 
 test('a workbook never substitutes an unrelated worksheet for an invalid or external relationship', async ({
@@ -359,8 +414,145 @@ test('Files opens by menu, pin and search with bounded sparse previews and a rea
   await find.press('Enter')
   await open('Stock.tsv')
   await expect(dialog.locator('tbody tr')).toHaveCount(3)
+  await expect(dialog.locator('tbody th')).toHaveText(['2', '3', '4'])
+  await dialog.locator('tbody tr').last().locator('.copy-cell').last().click()
+  await expect(dialog.locator('.sheet-address')).toHaveText('B4')
+  await expect(dialog.locator('.sheet-value')).toHaveText('Cool')
   await dialog.getByRole('button', { name: 'Copy table' }).press('Enter')
   await expect.poll(clipboard).toBe('Item\tNote\nMaple\t"Warm\twood"\n\t\nOak\tCool')
   await back()
   expect(server.calls.some((c) => c.method === 'prompt.submit')).toBe(false)
+})
+
+test('sheet coordinates, spans, frozen labels and zoom survive a compact window and a wide worksheet', async ({ hq }) => {
+  const book = workbook()
+  const fields = [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'AA']
+  const labels = fields.map((letter) => {
+    const name = letter === 'A' ? 'Material name' : 'Field ' + letter
+    return '<c r="' + letter + '3" t="str"><v>' + name + '</v></c>'
+  }).join('')
+  book['xl/worksheets/items.xml'] = sheet(`
+    <row r="1"><c r="A1" t="str"><v>Project costs</v></c></row>
+    <row r="3">${labels}</row>
+    <row r="4"><c r="A4" t="str"><v>Oak</v></c><c r="B4"><v>9</v></c>
+      <c r="C4" t="str"><v>Combined</v></c><c r="AA4"><f>B4*2</f><v>18</v></c></row>
+    <row r="5"><c r="A5" t="str"><v>Cedar</v></c></row>
+    <row r="6"><c r="A6" t="str"><v>Ash</v></c><c r="D6" t="str"><v>Detail</v></c></row>
+    <row r="80"><c r="A80" t="str"><v>Pine</v></c><c r="AA80" t="str"><v>Last needle</v></c></row>
+  `).replace('</worksheet>', `<mergeCells>
+    <mergeCell ref="A1:D1"/><mergeCell ref="C4:D5"/><mergeCell ref="A4:B4"/>
+    <mergeCell ref="bad"/><mergeCell ref="A6:XFD1048576"/>
+  </mergeCells></worksheet>`)
+  const { page, resize, server } = hq
+  const { dialog, open } = await openFiles(hq, { 'Costs.xlsx': archive(book) })
+  await resize(520, 500)
+  await open('Costs.xlsx')
+  const grid = dialog.locator('.table-scroll')
+  const tabs = dialog.getByRole('tablist', { name: 'Sheets' })
+  const ask = dialog.getByRole('button', { name: 'Ask Jasper', exact: true })
+  const cell = (ref: string) => grid.getByRole('button', { name: new RegExp('^' + ref + ' · ') })
+  const address = dialog.locator('.sheet-address')
+  const reset = dialog.getByRole('button', { name: 'Reset zoom' })
+  await expect(dialog.locator('.sheet-titles')).toHaveText('Project costs')
+  await expect(grid.locator('thead tr').last().locator('th').first()).toHaveText('3')
+  await expect(grid.locator('.sheet-letters th').nth(27)).toHaveText('AA')
+  await expect(grid.locator('tbody tr')).toHaveCount(77)
+  await expect(dialog.getByLabel('Ask about this file')).toHaveCount(0)
+  await expect(ask).toBeInViewport()
+  await expect(tabs).toBeInViewport()
+  const [bar, trigger] = await Promise.all([tabs.boundingBox(), ask.boundingBox()])
+  expect(Math.abs(bar!.y + bar!.height / 2 - trigger!.y - trigger!.height / 2)).toBeLessThan(2)
+  await expect(cell('B4')).toHaveText('9')
+  const merged = grid.locator('td[rowspan="2"][colspan="2"]')
+  await expect(merged).toHaveText('Combined')
+  await cell('C4').click()
+  await expect(address).toHaveText('C4')
+  await page.keyboard.press('ArrowRight')
+  await expect(cell('E4')).toBeFocused()
+  await page.keyboard.press('ArrowLeft')
+  await page.keyboard.press('ArrowDown')
+  await expect(cell('C6')).toBeFocused()
+  await page.keyboard.press('ArrowRight')
+  await expect(cell('D6')).toBeFocused()
+  await page.keyboard.press('ArrowUp')
+  await expect(cell('C4')).toBeFocused()
+
+  const measure = () => grid.evaluate((el) => {
+    const header = el.querySelector('thead')!
+    const name = el.querySelector('tbody [data-label]')!
+    const style = getComputedStyle(name)
+    return {
+      left: name.getBoundingClientRect().left,
+      top: header.getBoundingClientRect().top,
+      width: name.getBoundingClientRect().right - el.getBoundingClientRect().left,
+      viewport: el.clientWidth,
+      lines: [style.borderRightWidth, style.borderBottomWidth],
+      banded: style.backgroundColor !== getComputedStyle(el.querySelector('tbody tr:nth-child(2) [data-label]')!).backgroundColor,
+      type: parseFloat(style.fontSize),
+    }
+  })
+  await expect(grid).toHaveAttribute('data-frozen', 'true')
+  const before = await measure()
+  expect(before.lines).toEqual(['1px', '1px'])
+  expect(before.banded).toBe(true)
+  expect(before.width).toBeLessThanOrEqual(before.viewport / 2 + 1)
+  await grid.evaluate((el) => {
+    el.scrollLeft = el.scrollWidth
+    el.scrollTop = el.scrollHeight
+  })
+  const after = await measure()
+  expect(after.left).toBeCloseTo(before.left)
+  expect(after.top).toBeCloseTo(before.top)
+  await expect(cell('AA80')).toBeInViewport()
+  await cell('AA80').click()
+  await expect(address).toHaveText('AA80')
+  await expect(dialog.locator('.sheet-value')).toHaveText('Last needle')
+  await dialog.getByRole('button', { name: 'Zoom out' }).press('Enter')
+  await expect(reset).toHaveText('90%')
+  expect((await measure()).type).toBeLessThan(before.type)
+  await reset.press('Enter')
+  await dialog.getByRole('button', { name: 'Zoom in' }).press('Enter')
+  await expect(reset).toHaveText('110%')
+  expect((await measure()).type).toBeGreaterThan(before.type)
+  await expect(cell('AA80')).toBeInViewport()
+  const zoomIn = dialog.getByRole('button', { name: 'Zoom in' })
+  for (let n = 110; n < 200; n += 10) await zoomIn.press('Enter')
+  await expect(reset).toHaveText('200%')
+  await expect(zoomIn).toBeDisabled()
+  await expect(grid).toHaveAttribute('data-frozen', 'false')
+  await reset.click()
+  await expect(grid).toHaveAttribute('data-frozen', 'true')
+  await expect(reset).toHaveText('100%')
+  expect((await measure()).type).toBe(before.type)
+
+  const filter = dialog.getByLabel('Filter rows')
+  await filter.fill('needle')
+  await expect(grid.locator('mark')).toBeInViewport()
+  await expect(merged).toHaveCount(0)
+  await expect(address).toHaveText('AA80')
+  await filter.fill('')
+  await expect(merged).toHaveCount(1)
+  await cell('AA4').click()
+  await expect(dialog.locator('.sheet-value')).toHaveText('=B4*2')
+  await grid.getByRole('button', { name: 'Material name', exact: true }).press('Enter')
+  await expect(merged).toHaveCount(0)
+  await expect(address).toHaveText('AA4')
+  await expect(cell('AA4')).toHaveText('18')
+  await dialog.getByRole('button', { name: 'Clear sort' }).click()
+  await expect(merged).toHaveCount(1)
+
+  await ask.click()
+  const question = dialog.getByLabel('Ask about this file')
+  await expect(question).toBeFocused()
+  await question.fill('What is the total?')
+  await tabs.getByRole('tab', { name: 'Empty' }).click()
+  await expect(question).toHaveValue('What is the total?')
+  await question.press('Escape')
+  await expect(ask).toBeFocused()
+  await expect(dialog.locator('.file-question')).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  await expect(dialog.getByRole('alert')).toContainText('Discard unsaved edits?')
+  await dialog.getByRole('button', { name: 'Discard', exact: true }).click()
+  await expect(page.locator('#composer')).toHaveValue('Keep the original outline')
+  expect(server.calls.some((c) => c.method === 'prompt.submit' || c.method === 'file.attach')).toBe(false)
 })
