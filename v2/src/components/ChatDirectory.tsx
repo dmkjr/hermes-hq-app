@@ -1080,6 +1080,8 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
    const folders=folderKeys(projects)
    return {roots:[...folders.keys()],own:new Set([...folders].flatMap(([folder,owner])=>owner===key?[folder]:[]))}
  },[projects,key])
+ // A project without a folder is saved under its own key.
+ const inProject=useCallback((saved?:string)=>saved===key||projectFolders.has(saved??''),[key,projectFolders])
  const membership=useHQ(s=>s.prefs.projectMembership)
  const finder=useMemo(()=>projectFinder(saved,membership),[saved,membership])
  const findProject=useRef(finder)
@@ -1186,8 +1188,8 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
  },[loadProfileTree,key,home,limit,owner,projectRootsList,projectFolders,claw])
  // Phase 2b (non-blocking archive wave): Done list hydrates independently without delaying primary paint.
  const loadProjectArchived=useCallback(async (profile:string,signal:AbortSignal,force:boolean)=>{
-   const {rows,more,failed}=await fetchArchivedSessions(owner,profile,limit,{force,signal})
-   return {rows,more,failed,owner:key,limit}
+   const {rows,more,failed,readAt}=await fetchArchivedSessions(owner,profile,limit,{force,signal})
+   return {rows,more,failed,readAt,owner:key,limit}
  },[owner,key,limit])
  // Scope holder & chatProfiles updates per-profile so arriving projects.list profiles
  // (including Home bots with 0 projects) load cleanly without aborting other bots,
@@ -1279,21 +1281,22 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
    for(const [profile,result] of chats.value.results){
      if(result.owner!==key||result.provisional)continue
      const arch=archivedChats.value?.results.get(profile)
-     const archiveAuthoritative=arch?.owner===key&&!arch.failed&&!arch.more
+     // A chat just marked done has left the open list before the older done list has it. It still belongs here.
+     const archiveAuthoritative=arch?.owner===key&&!arch.failed&&!arch.more&&arch.readAt>=result.readAt
      if(!result.more&&!result.partial&&archiveAuthoritative)for(const id of Object.keys(mapping)){
        if(mapping[id]===result.owner&&id.startsWith('['+JSON.stringify(profile)+','))delete mapping[id]
      }
      for(const row of result.rows)mapping[JSON.stringify([profile,row.id])]=result.owner
      if(arch?.owner===key){
        const known=existing
-       const archivedMembers=projectConversations(profile,key,projectRootsList,[],result.tree,result.marks,projectFolders,
-         {rows:arch.rows,member:id=>projectFolders.has(known?.[JSON.stringify([profile,id])]??'')},result.holderIds)
+       const archivedMembers=projectConversations(profile,key,projectRootsList,[],[],result.marks,projectFolders,
+         {rows:arch.rows,member:id=>inProject(known?.[JSON.stringify([profile,id])])||result.tree.some(chat=>chat.id===id)},result.holderIds)
        for(const row of archivedMembers)mapping[JSON.stringify([profile,row.id])]=result.owner
      }
    }
    const projectMembership=Object.fromEntries(Object.entries(mapping).slice(-3000))
    if(!shallowEqualRecords(projectMembership,existing))pref({projectMembership})
- },[chats.value,archivedChats.value,key,home,projectRootsList,projectFolders])
+ },[chats.value,archivedChats.value,key,home,projectRootsList,projectFolders,inProject])
  const start=(profile:string)=>{
   const next=group?.find(h=>h.profile===profile)
   if(!next){
@@ -1323,8 +1326,8 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
          const activeIds=new Set(baseRows.map(r=>r.id))
          const archMembers=home
            ? homeConversations([],arch.rows,auth.marks,row=>findProject.current(profile,row))
-           : projectConversations(profile,key,projectRootsList,[],auth.tree,auth.marks,projectFolders,
-               {rows:arch.rows,member:id=>projectFolders.has(known?.[JSON.stringify([profile,id])]??'')},auth.holderIds)
+           : projectConversations(profile,key,projectRootsList,[],[],auth.marks,projectFolders,
+               {rows:arch.rows,member:id=>inProject(known?.[JSON.stringify([profile,id])])||auth.tree.some(chat=>chat.id===id)},auth.holderIds)
          const extra=archMembers.filter(r=>!activeIds.has(r.id))
          map.set(profile,[...baseRows,...extra].filter(r=>!pendingSet.has(pairKey(profile,r.id))))
        }else{
@@ -1353,7 +1356,7 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
      }
    }
    return {loadedRows:map,provisionalProfiles:provisional}
- },[chatProfiles,chats.value,archivedChats.value,previewChats.value,key,home,pendingSet,membership,projectRootsList,projectFolders,owner,group])
+ },[chatProfiles,chats.value,archivedChats.value,previewChats.value,key,home,pendingSet,membership,projectRootsList,projectFolders,inProject,owner,group])
  // A chat started or written in here shows at once, not only when the gateway next lists the project.
  // Nothing to add keeps the same rows, so other chats' activity doesn't rebuild the page.
  const {rowsByProfile,provisionalOpenIds}=useMemo(()=>{
@@ -1621,6 +1624,8 @@ export function ChatProjects({bot, project: key, setProject: pick, workspace = f
    // A note this Mac kept on its own has nothing to restore on the gateway.
    // A chat archived a moment ago may not be in the archive list yet.
    if(archive||row.archived||sessionListMarks(profile)[row.id]?.archived){
+     // The done list alone doesn't say which project a chat was in, and this one may not have been saved yet.
+     if(archive&&!home)pref({projectMembership:{...get().prefs.projectMembership,[JSON.stringify([profile,row.id])]:key}})
      if(!await changeSession(profile,projectListRow(row),archive?'archive':'restore',{done:archive}))return
      if(!archive)toast(uiText('Back in Active'))
    }

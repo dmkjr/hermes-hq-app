@@ -934,7 +934,8 @@ export class Fixture {
       case 'projects.list':
         return { projects:this.projectLists.get(profile)??[] }
       case 'projects.project_sessions':
-        return {project:{id:p.project_id,label:'Folder',shelfSessions:this.projectRows.get(profile+'/'+p.project_id)??[]}}
+        // Hermes leaves archived chats out of a project's list.
+        return {project:{id:p.project_id,label:'Folder',shelfSessions:(this.projectRows.get(profile+'/'+p.project_id)??[]).filter(row=>!this.archivedSessions.has(String(row.id)))}}
       case 'learning.frames':
         return { count: 0, buckets: [] }
       case 'usage.bars':

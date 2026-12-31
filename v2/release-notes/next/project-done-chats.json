@@ -1,0 +1,7 @@
+{
+  "for": ["mac", "windows"],
+  "kind": "fixed",
+  "title": "Finished chats stay in their project",
+  "detail": "A chat you mark as done in a project without a folder moves to Done there, instead of disappearing from the project.",
+  "test": "Open a project that has no folder and mark a chat as done. It should appear under Done, and still be there after you go back and open it again."
+}
