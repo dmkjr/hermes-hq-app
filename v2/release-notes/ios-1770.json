@@ -2,6 +2,7 @@
   "build": "1770",
   "platform": "ios",
   "version": "2.0.2",
+  "date": "2026-12-30",
   "summary": "Full-page spreadsheets, faster chats with lower memory use, and full replies when you come back mid-answer.",
   "improved": [
     {

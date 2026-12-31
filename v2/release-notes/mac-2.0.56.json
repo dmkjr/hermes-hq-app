@@ -2,6 +2,7 @@
   "build": "2.0.56",
   "platform": "mac",
   "version": "2.0.56",
+  "date": "2026-12-30",
   "summary": "Full-page spreadsheets, faster chats and project switching, shorter Kanban Done columns, and instant new project chats.",
   "improved": [
     {
