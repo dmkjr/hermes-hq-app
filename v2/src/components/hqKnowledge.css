@@ -1,0 +1,85 @@
+.agent-form .hq-note,
+.hq-skills .hq-note {
+  min-height: 76px;
+}
+.agent-form .hq-about {
+  min-height: min(38vh, 300px);
+}
+.hq-skills .hq-steps {
+  min-height: min(34vh, 260px);
+}
+.agent-banner > .spacer {
+  flex: 1 1 200px;
+}
+.agent-empty > span {
+  max-width: 380px;
+  line-height: 1.5;
+}
+.agent-empty > strong,
+.hq-skills .search-empty strong {
+  color: var(--text);
+  font-weight: 500;
+}
+.hq-quote {
+  max-height: 30vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.hq-skills .search-empty span {
+  max-width: 400px;
+  line-height: 1.5;
+}
+/* Level with the button that closes the page. */
+.hq-skills .apps-header [data-page-refresh] {
+  align-self: flex-start;
+}
+.hq-skills .app-detail,
+.hq-skills .app-list {
+  flex: 1;
+  min-height: 0;
+}
+.hq-skills .app-detail p {
+  max-width: none;
+}
+.hq-skills .apps-search {
+  flex-wrap: wrap;
+}
+.hq-skills .apps-search .search-field {
+  flex: 1 1 200px;
+}
+.hq-skills .row + .row {
+  border-top: 1px solid var(--stroke);
+}
+.hq-skills .dialog-footer .hq-saved {
+  margin-right: auto;
+}
+.hq-found .row input {
+  flex: none;
+}
+.hq-found label.row:hover:has(:enabled) {
+  background: var(--hover);
+}
+.hq-found label.row:has(:focus-visible) {
+  outline: 2px solid var(--blue);
+  outline-offset: -2px;
+}
+.hq-found .row-body small {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.hq-found .hq-tag {
+  flex: none;
+}
+.hq-skills .app-list .app-grid + .hint {
+  margin-top: 14px;
+}
+.hq-found .app-issue {
+  color: var(--danger);
+}
+@media (max-width: 620px) {
+  .hq-notes-actions small {
+    flex-basis: 100%;
+  }
+}

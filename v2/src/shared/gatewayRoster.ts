@@ -11,6 +11,7 @@ export type RemoteBot = {
   gateway: string
   gatewayName: string
   engine?: 'openclaw'
+  harness?: 'hq'
   bot: GatewayBot
   tag: boolean
   /** A group chat's first members, from the same gateway, for its faces. */
@@ -118,6 +119,7 @@ export function remoteRoster(
       gateway: section.id,
       gatewayName: name,
       engine: section.engine,
+      ...(section.harness ? { harness: section.harness } : {}),
       bot,
       ...(bot.room && bot.members ? { faces: joined(bot) } : {}),
       tag: global || filtering || (used.get(bot.name.toLowerCase()) ?? 0) > 1,

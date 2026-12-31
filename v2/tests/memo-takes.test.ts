@@ -80,6 +80,13 @@ test('an unsent recording is encrypted, reopens after a quit, and leaves nothing
   assert.equal(later.open({ key: 'otto::', profile: 'otto' }), null)
 })
 
+test('a recording for a linked chat whose owner is known is kept, and any other key is refused', (t) => {
+  const takes = setup(t).open()
+  const key = 'hq.ownerDraft:["studio","bot","ivy","side"]'
+  assert.deepEqual(takes.perform({ action: 'save', key, clip: clip() }).map((take) => take.key), [key])
+  assert.throws(() => takes.perform({ action: 'save', key: 'hq.other:x', clip: clip() }), /valid chat/)
+})
+
 test('recordings follow their account, chat and Bot', (t) => {
   const { folder, open, account } = setup(t)
   const takes = open()

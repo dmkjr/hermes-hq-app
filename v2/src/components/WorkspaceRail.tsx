@@ -34,7 +34,7 @@ import { filesDetails } from '../filesPlaces'
 import { appProviders, retiredTools, marketplaceGroup, railItem, openRail, placeOnShow } from '../rail'
 import { desktopGroups as nativeGroups } from '../shared/clawSections'
 import { destinations, workPages } from '../workspace'
-import { isOpenClaw } from '../shared/availability'
+import { engineName, isHQ, isOpenClaw } from '../shared/availability'
 import { nativeShortcuts, nativeTools, openNative } from '../native'
 import { keyboardContext, Button, Dialog, Menu, useResource, type Action, type MenuPoint } from './ui'
 import { usePluginNotices } from '../pluginUpdates'
@@ -204,7 +204,7 @@ export const WorkspaceRail = memo(function WorkspaceRail({ compact }: { compact:
   const jobProfiles = useMemo(() => jobOwners ? jobOwners.split('\n') : [], [jobOwners])
   const online = useHQ((s) => s.status === 'online')
   useJobReads(jobProfiles, online && pins.includes('jobs'), gatewayScope(host))
-  useWaitingReads(online && !claw, gatewayScope(host))
+  useWaitingReads(online && (!claw || isHQ(host)), gatewayScope(host))
   const jobIssues = useJobCount(jobProfiles, jobAppearance)
   const jobsOut = useJobsRunning(jobProfiles)
   const toggle=togglePin
@@ -410,7 +410,7 @@ export const WorkspaceRail = memo(function WorkspaceRail({ compact }: { compact:
           {...moreBadge(connectorIssues.length, needs)}
           data-place="more"
           ref={more}
-          title={hidden ? uiText('More') + ' · ' + uiText(hidden === 'openclaw' ? 'OpenClaw' : railItem(hidden).label) : uiText("More")}
+          title={hidden ? uiText('More') + ' · ' + uiText(hidden === 'openclaw' ? engineName(host) : railItem(hidden).label) : uiText("More")}
           aria-label={uiText("More")}
           aria-expanded={expanded}
           aria-controls="workspace-more"
@@ -525,13 +525,13 @@ export const WorkspaceRail = memo(function WorkspaceRail({ compact }: { compact:
             <div className="inset-group">{pluginPages.map(page => toolRow(pluginPageId(page.name), undefined, owners(page.profiles)))}</div>
           </section>
         )}
-        <section aria-labelledby="more-insights">
+        {(!isHQ(host) || railAvailable('usage', host)) && <section aria-labelledby="more-insights">
           <h3 id="more-insights">{uiText("Insights")}</h3>
           <div className="inset-group">
             {toolRow('usage')}
             {!prefs.railUsage && expanded && <UsageLimits />}
           </div>
-        </section>
+        </section>}
         <section aria-labelledby="more-chats">
           <h3 id="more-chats">{uiText("Chats")}</h3>
           <div className="inset-group">
@@ -668,7 +668,7 @@ export function ConfirmWorkspaceExit() {
         </>
       }
     >
-      <div className="dialog-body">Your unsaved {kind} will be lost if you leave.</div>
+      <div className="dialog-body">{uiText(`Your unsaved ${kind} will be lost if you leave.`)}</div>
     </Dialog>
   )
 }

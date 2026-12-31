@@ -47,7 +47,7 @@ const Step = memo(function Step({ call, date }: { call: Message; date: Intl.Date
       <summary className="row">
         <ToolStatus call={call} size={16} />
         <span className="row-body">
-          <span>{title}</span>
+          <span>{uiText(title)}</span>
           {detail && <small>{detail}</small>}
         </span>
         <ChevronDown size={15} />

@@ -55,13 +55,29 @@ npm run dev
 
 If HQ can already reach your Bots, it opens your chats. Otherwise, [connect an existing OpenClaw gateway](#connect-openclaw-to-hq) or choose where Hermes runs. OpenClaw works without installing Hermes.
 
+### Run Bots with HQ
+
+HQ can run Bots on this Mac without Hermes or OpenClaw. The apps you download don’t have this yet. HQ run from this source does. Windows and Linux work the same way.
+
+1. Choose **Run Bots on this Mac** on the welcome screen, or in **More → Gateways → More ways to connect**.
+2. Choose what runs the Bot. HQ lists what is ready first: your own copy of Claude Code or Codex, a local server such as Ollama or LM Studio, or an API key for Anthropic, OpenAI or OpenRouter. **Custom address** takes any server that works with OpenAI’s chat format. If nothing is ready yet, HQ first asks what you have: a Claude or ChatGPT plan, nothing to pay, or an API key. HQ looks again when you come back from installing something.
+3. Give the Bot a name and check its model, folder and what it may do. **Ask first** is the default. Choose **Create Bot**. HQ sends nothing until you write the first message.
+
+HQ uses Claude Code and Codex as you installed and signed in to them, and their use is billed to your own account. Keys are encrypted on this Mac. Change them later in **Settings → Models & keys**.
+
+Each Bot has its own folder in **HQ › Bots** in your home folder. These Bots work while HQ is open. Schedules run while HQ is open and this Mac is awake. A missed one runs once when both are true again. iPhone, iPad and Android can’t run them, but an iPhone or iPad can use them from your Mac: **Settings → Phones**.
+
+**Memory** in **More** or Bot Info shows the notes a Bot saved. Add, edit or delete them there. **About you** is one text that every Bot reads, and only you can change it.
+
+**Skills** are written steps your Bots follow when a task calls for them. Write your own, or choose **Add skills…** to copy ones you have in Claude Code, Codex, Hermes or a folder. Choose which Bots have each skill. A skill never lets a Bot do more than you allow. Add only skills you trust.
+
 ### Use this Mac
 
 **Already have Hermes?** Choose **Start Hermes**. If you started it elsewhere, choose **Try again**. To change models before connecting, choose **Set up Hermes → Set up a model in HQ** when available. If HQ can’t start Hermes, the guide includes a diagnostic command you can run in Terminal.
 
 **New to Hermes?** Install it once on this Mac.
 
-1. Choose **I’m starting from scratch → Open installation guide**. In the [Hermes Agent guide](https://hermesagent.com/docs/getting-started/installation), find “Without Hermes Desktop” and copy the macOS command.
+1. Choose **I’m starting from scratch → Open installation guide** (**Set up Hermes** where HQ can run Bots itself). In the [Hermes Agent guide](https://hermesagent.com/docs/getting-started/installation), find “Without Hermes Desktop” and copy the macOS command.
 2. Press ⌘ Space, type Terminal and press Return. Paste the command and review it before pressing Return. Follow the prompts to choose a provider, sign in and select a model.
 3. Return to HQ and choose **Check installation**, then **Start Hermes** if prompted.
 
@@ -223,7 +239,7 @@ You can add and switch gateways without HQ Workspace. Remote windows keep suppor
 | Start another conversation | Choose **+ → New chat** beside the message field. **+ → Chat history** also opens the saved chat picker. |
 | Work in parallel | Right-click a saved message and choose **Reply in a thread**. Sending the first reply creates a Hermes branch through that message. Each side has its own composer and Stop button. |
 | Send context | Paste, drop, or pick files. The **+** menu also accepts folders in direct chats. For groups, each message can carry up to eight files, 15 MB each and 25 MB combined, on supported gateways. |
-| Manage an active reply | Expand tool steps, respond to a request, stop a turn, or queue another message. Choose **×** beside a queued message to cancel just that message. On iPhone and iPad, a waiting bubble also offers **Cancel**. |
+| Manage an active reply | Expand tool steps, respond to a request, stop a turn, or queue another message. Bots that HQ runs take messages at any time: keep writing and sending, and HQ handles the rest. Choose **×** beside a queued message to cancel just that message. On iPhone and iPad, a waiting bubble also offers **Cancel**. |
 | Start a group | Choose **New group chat** from the account menu or the **+** menu beside the message field and select two to six eligible profiles. Type `@` to address members. Edit members in **Activity**. |
 | Find a file or link | Click the chat title to open details, then **Library**. Save a message from its context menu. Load earlier pages to include older files and links. |
 | Switch models | Hover over the model below the chat title for its full ID. Choose **+ → Model** for this chat. On either gateway, **Bot Info → Brain** shows **Default model** for the Bot and **Model & effort · This chat** for the open conversation. Changing an OpenClaw Bot’s default requires management access. Manage Hermes provider accounts in **Settings → Models & providers**. |

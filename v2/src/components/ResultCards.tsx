@@ -73,7 +73,7 @@ import { cardTask, type CardTask } from '../shared/cardTask'
 import { useCardTasks } from '../cardTasks'
 import type { TaskList } from '../shared/tasks'
 import { attachmentOf } from '../shared/messages'
-import { isOpenClaw } from '../shared/availability'
+import { isHQ, isOpenClaw } from '../shared/availability'
 import { bareChoice } from '../shared/questions'
 import type { Message } from '../shared/types'
 import {
@@ -898,7 +898,7 @@ function ChoiceControls({
     !!thread.loading ||
     !!thread.cachedAt ||
     !!thread.error ||
-    !!thread.submitting ||
+    (!!thread.submitting && !isHQ(get().host)) ||
     sending ||
     dismissing ||
     !!thread.prompts ||
@@ -929,7 +929,7 @@ function ChoiceControls({
     })
     return () => cancelAnimationFrame(frame)
   }, [selected, card.kind])
-  const needsIdle = !!thread.running || thread.queued.length > 0
+  const needsIdle = !isHQ(get().host) && (!!thread.running || thread.queued.length > 0)
   const allowCart = cart?.allow
   const editable =
     !!allowCart && !disabled && !needsIdle && !status && !selected && choices.some((c) => c.action === 'pay')

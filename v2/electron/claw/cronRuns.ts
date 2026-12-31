@@ -17,7 +17,10 @@ import {
   type Values,
   ours,
 } from './fields'
-import { body, row, screen, type Page } from './page'
+import type { ClawWord } from '../../src/shared/clawWords'
+import { wordsText } from '../../src/shared/clawWords'
+import { modelPair } from './models'
+import { body, cleanWords, row, screen, type Page } from './page'
 import { agentOf, openChat } from './sessions'
 import { bytes } from './systems'
 
@@ -102,19 +105,27 @@ export function runFilter(
 ) {
   return row(
     count === 1 ? '1 run' : count + ' runs',
-    parts(f.query, word(statuses, f.status), word(deliveries, f.delivery), word(orders, f.sort)),
+    parts(f.query, word(statuses, f.status), !p.host.hq && word(deliveries, f.delivery), word(orders, f.sort)),
     p.link(
       'Filter runs',
-      (v: Values) => next({ query: v.query, status: v.status, delivery: v.delivery, sort: v.sort }),
+      (v: Values) => next({ query: v.query, status: v.status, delivery: v.delivery ?? f.delivery, sort: v.sort }),
       [
         textField('query', 'Summary, error, or task', f.query, true),
         ours(pick('status', 'Status', statuses, f.status)),
-        ours(pick('delivery', 'Delivery', deliveries, f.delivery)),
+        // The Bots of HQ keep their results in their own chats.
+        ...(p.host.hq ? [] : [ours(pick('delivery', 'Delivery', deliveries, f.delivery))]),
         ours(pick('sort', 'Order', orders, f.sort)),
       ],
     ),
   )
 }
+/** What a run of HQ's own Bots waits for. No other gateway says. */
+export const waitsFor = (d: Data): { label: string; tone: 'wait' } | undefined =>
+  d.waiting === 'approval' ? { label: 'Waiting for your approval', tone: 'wait' }
+    : d.waiting === 'question' ? { label: 'Waiting for your answer', tone: 'wait' }
+    : undefined
+// HQ names its services with ids of its own, which say nothing to a person.
+export const modelWord = (p: Page, model: unknown) => (p.host.hq && modelPair(model).model) || model
 export function runRow(
   p: Page,
   run: Data,
@@ -128,12 +139,14 @@ export function runRow(
       summary(run) || (run.status ? '' : 'Completed'),
       run.deliveryError,
       duration(run.durationMs),
-      run.model,
+      modelWord(p, run.model),
       tokens(run),
       deliveryWord(run.deliveryStatus),
     ),
     opens(p, run, job, agentId),
   )
+  const waits = waitsFor(run)
+  if (waits) return { ...entry, status: waits }
   return outcome(run.status) === 'error' ? { ...entry, tone: 'bad' as const } : entry
 }
 const sessionOfRun = (run: Data, agentId: string): Data => {
@@ -202,7 +215,7 @@ function transcript(
           parts(statusWord(run.status), when(run)) || 'Run',
           parts(
             duration(run.durationMs) && 'Duration ' + duration(run.durationMs),
-            run.model,
+            modelWord(p, run.model),
             deliveryWord(run.deliveryStatus),
             tokens(run, true),
           ),
@@ -235,13 +248,18 @@ function transcript(
   })
 }
 export const scheduler = (p: Page) => p.optional('cron.status').catch(() => undefined)
-export function schedulerWords(d: Data) {
+export function schedulerLine(d: Data): ClawWord[] {
   const next = Number(d.nextWakeAtMs)
-  return parts(
-    typeof d.enabled === 'boolean' ? (d.enabled ? 'Enabled' : 'Disabled') : '',
-    typeof d.jobs === 'number' ? d.jobs + (d.jobs === 1 ? ' job' : ' jobs') : '',
-    next > 0 ? (next > Date.now() ? dated('Next wake', next) : 'Next wake now') : '',
-  )
+  return cleanWords([
+    typeof d.enabled === 'boolean' && [d.enabled ? 'Enabled' : 'Disabled'],
+    typeof d.jobs === 'number' && jobCount(d.jobs),
+    next > 0 && (next > Date.now() ? ['Next wake %@', dated('', next).trim()] : ['Next wake now']),
+  ])
+}
+export const jobCount = (n: number): ClawWord => (n === 1 ? ['1 job'] : ['%@ jobs', String(n)])
+export const schedulerRow = (title: string, d?: Data, ...actions: Parameters<typeof row>[2][]) => {
+  const words = d ? schedulerLine(d) : []
+  return { ...ours(row(title, wordsText(words, (key) => key), ...actions)), ...(words.length && { words }) }
 }
 export function everyRun(agentId: string, f: RunFilter = allRuns) {
   return screen('Cron runs and status', async (p) => {
@@ -250,7 +268,7 @@ export function everyRun(agentId: string, f: RunFilter = allRuns) {
       scheduler(p),
       p.call('cron.runs', { scope: 'all', limit: 100, ...(f.status === 'all' ? {} : { status: f.status }) }),
     ])
-    if (status) p.group('Scheduler', [ours(row('Scheduler', schedulerWords(status)))], true)
+    if (status) p.group('Scheduler', [schedulerRow('Scheduler', status)], true)
     // The gateway already chose by status, which may use a word HQ does not know.
     const list = shownRuns(rows(response.entries ?? response.runs ?? response.items), { ...f, status: 'all' })
     p.group('Search runs', [runFilter(p, f, (next) => everyRun(agentId, next), list.length)], true)

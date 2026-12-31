@@ -14,7 +14,8 @@ import {transcribesOnGateway,voiceWords} from '../shared/availability'
 import { heardWords, memoRecording, stopPlayback, stopSpeaking, type MemoClip } from '../voice'
 import { memoSpeed,memoSpeedKey } from '../shared/voicePreferences'
 import { get, pref, useHQ, modal, addFiles, send, sendTyped, toast, set } from '../store'
-import { isRemote } from '../shared/availability'
+import { isHQ, isRemote } from '../shared/availability'
+import type { HostInfo } from '../shared/types'
 import { attachmentLimitError, maxChatFiles } from '../shared/attachmentLimit'
 import { fixDictation } from '../shared/talk'
 import { learnWordFixes } from '../shared/wordTidy'
@@ -37,6 +38,9 @@ import {
 import { Button, Dialog, Spinner, Toggle } from './ui'
 import { releasePreview } from './MediaPlayer'
 import './voiceMemo.css'
+
+/** A recording can follow a reply that still runs. HQ's own Bots take one at any moment. */
+const behind = (host?: HostInfo) => (isHQ(host) ? 'always' : true)
 
 type Phase = 'idle' | 'starting' | 'hold' | 'locked' | 'decoding' | 'review'
 type Gesture = {
@@ -179,7 +183,7 @@ export function VoiceMemo({ profile, linked }: RecorderProps) {
   const live = ['starting', 'hold', 'locked'].includes(phase)
   const hasTake = phase !== 'idle'
   const safeSend = useHQ(
-    (s) => linked?.canSend ?? canSendWithMemo(threadMeta(s)[key], s.status === 'online', true),
+    (s) => linked?.canSend ?? canSendWithMemo(threadMeta(s)[key], s.status === 'online', behind(s.host)),
   )
   // What the message already holds.
   const together = useHQ((s) => {
@@ -406,7 +410,7 @@ export function VoiceMemo({ profile, linked }: RecorderProps) {
       })
       if (!stillHere(id)) return
       const now = get().threads[key]
-      const clean = canSendWithMemo(now, get().status === 'online', true) && !get().gatewayOpen
+      const clean = canSendWithMemo(now, get().status === 'online', behind(get().host)) && !get().gatewayOpen
       // addFiles updates synchronously. Inspect the actual result before submitting.
       await addFiles([file], key)
       if (!stillHere(id)) return
@@ -421,7 +425,7 @@ export function VoiceMemo({ profile, linked }: RecorderProps) {
         !get().gatewayOpen &&
         // Only the memo came on top of what was there. Words typed meanwhile go with it.
         updated.files.length === now.files.length + 1 &&
-        canSendWithMemo({ ...updated, files: updated.files.filter((f) => f.id !== file.id) }, get().status === 'online', true)
+        canSendWithMemo({ ...updated, files: updated.files.filter((f) => f.id !== file.id) }, get().status === 'online', behind(get().host))
       learnFixes(heard)
       memoRecovery.forget(scope)
       modal()

@@ -40,6 +40,7 @@ export type GatewaySource = {
   id: string
   name: string
   engine?: 'openclaw'
+  harness?: 'hq'
   sleeping?: boolean
   generation: string
   permissions: string
@@ -87,6 +88,7 @@ function sameBrowseSections(prev: BrowseSection[], next: BrowseSection[]): boole
       a.sleeping !== b.sleeping ||
       a.background !== b.background ||
       a.engine !== b.engine ||
+      a.harness !== b.harness ||
       a.row !== b.row ||
       a.signedOut !== b.signedOut ||
       a.bots.length !== b.bots.length
@@ -303,7 +305,7 @@ export class GatewaySourceBroker {
   private sectionFor(source: GatewaySource): GatewaySection {
     const entry = this.entries.get(source.id)
     const presence = source.presence?.() ?? (entry && stamp(entry.source) === stamp(source) ? entry.value : { state: 'connecting' as const, bots: [] })
-    return { id: source.id, name: source.name, ...(source.sleeping ? {sleeping:true} : {}), ...(source.engine ? { engine: source.engine } : {}), ...safePresence(presence, true, true) }
+    return { id: source.id, name: source.name, ...(source.sleeping ? {sleeping:true} : {}), ...(source.engine ? { engine: source.engine } : {}), ...(source.harness ? { harness: source.harness } : {}), ...safePresence(presence, true, true) }
   }
   /** With last messages, for main only. Main and the picker below strip them for whoever may not show them. */
   sections(list = this.sources()): GatewaySection[] {

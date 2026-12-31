@@ -83,6 +83,7 @@ export function promptReview(q: Question) {
     q.context,
     q.protectedKind,q.site,q.recommended,
     ...(q.vaultOrigin || q.onePasswordUnlock ? [q.vaultOrigin,q.onePasswordUnlock] : []),
+    ...(q.notes ? [q.notes] : []),
   ])
 }
 
@@ -143,7 +144,7 @@ export function outcome(q:Question,answer:import('./types').Ops['answer'][0], ti
   const id=promptReceiptId(q)
   if(q.type==='approval'){
     const labels:Record<string,string>={once:'Approved once',session:'Approved for this session',always:'Always allowed',deny:'Denied'}
-    return {id,time,role:'note',text:q.rpc?'Response sent · Awaiting confirmation':(labels[answer.value]??'Decision sent'),protectedTurn:true}
+    return {id,time,role:'note',text:q.rpc&&!q.settled?'Response sent · Awaiting confirmation':(labels[answer.value]??'Decision sent'),protectedTurn:true}
   }
   if (answer.dismiss) {
     const questions = promptQuestions(q)

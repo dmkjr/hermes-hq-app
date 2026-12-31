@@ -18,7 +18,7 @@ export async function macFixture(dir: string, sample?: 'tasks' | 'usage') {
     platform: 'node',
     format: 'cjs',
     target: 'node22',
-    define: { HQ_MAC_BETA: 'false' },
+    define: { HQ_MAC_BETA: 'false', HQ_OWN_BOTS: 'false' },
     external: ['electron', 'cpu-features', './crypto/build/Release/sshcrypto.node'],
     plugins: [
       {

@@ -4,7 +4,10 @@ import { maxChatFiles } from './attachmentLimit'
 // Never let a delayed recording send somebody else's draft, a queued message,
 // or a turn in a different session that reused the main chat's key.
 // `queue` is for a chat that can hold it behind the reply that runs now, as on iPhone.
-export function canSendMemo(t: Thread | undefined, online: boolean, queue = false) {
+// HQ's own Bots take a recording at any moment, so for them it is 'always'.
+export type MemoWait = boolean | 'always'
+export function canSendMemo(t: Thread | undefined, online: boolean, queue: MemoWait = false) {
+  const always = queue === 'always'
   return (
     !!t &&
     online &&
@@ -12,24 +15,24 @@ export function canSendMemo(t: Thread | undefined, online: boolean, queue = fals
     !t.files.length &&
     !t.links?.length &&
     !t.quoted &&
-    !t.submitting &&
+    (always || !t.submitting) &&
     (queue || !t.running) &&
     !t.loading &&
-    !t.prompts.length &&
+    (always || !t.prompts.length) &&
     (queue || !t.queued.length) &&
     (queue || !t.held) &&
     !t.error &&
     !t.readonly &&
     !t.archived &&
     !t.promptDisconnected &&
-    !t.rows?.some((row) => row.delivery && !(queue && row.delivery === 'queued')) &&
+    (always || !t.rows?.some((row) => row.delivery && !(queue && row.delivery === 'queued'))) &&
     !t.branch &&
     !t.cachedAt
   )
 }
 /** Typed words, attachments, links and a quoted reply already in the draft go out with the memo, in one message.
  * A chat command never does. */
-export function canSendWithMemo(t: Thread | undefined, online: boolean, queue = false) {
+export function canSendWithMemo(t: Thread | undefined, online: boolean, queue: MemoWait = false) {
   return !!t && !t.draft.trimStart().startsWith('/') && t.files.length < maxChatFiles &&
     !t.files.some((file) => file.memo || file.missing) &&
     canSendMemo({ ...t, draft: '', files: [], links: undefined, quoted: undefined }, online, queue)

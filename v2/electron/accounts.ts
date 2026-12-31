@@ -2,9 +2,9 @@ import { isSSHRecord, type SSHRecord } from './sshIdentity'
 import { SSHGateway } from './sshGateway'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { accessHeaders, createRemoteSession, isRemoteCredentials, validAccess, type RemoteCredentials } from './remoteAuth'
-import { isOpenClawCredentials, openClawAddress, type OpenClawCredentials } from './openClawTransport'
+import { createOpenClawCredentials, isOpenClawCredentials, openClawAddress, type OpenClawCredentials } from './openClawTransport'
 import { isHermesCloud } from '../src/shared/browserSetup'
 import type { AccessToken } from '../src/shared/gateways'
 import type { RemoteGatewayState } from '../src/shared/types'
@@ -19,7 +19,11 @@ type Cipher = {
 function isDeviceGrant(device: unknown): device is OpenClawCredentials {
   return isOpenClawCredentials(device) && !!device.deviceToken
 }
-type ClawAccount = { base: string; device: OpenClawCredentials; access?: AccessToken }
+// `harness` marks the Bots HQ runs itself. The rest is a complete device record,
+// so an older HQ lists it as an offline gateway and keeps every other one.
+type ClawAccount = { base: string; device: OpenClawCredentials; access?: AccessToken; harness?: 'hq' }
+/** Part of what names this account everywhere, so it never changes. Nothing listens here unless phones may connect. */
+export const hqAddress = 'ws://127.0.0.1:18931/'
 // A service token only travels over an encrypted connection.
 const validClawAccess = (base: string, access?: AccessToken) => access === undefined || (base.startsWith('wss://') && validAccess(access))
 type Account = { id: string; name: string; credentials: RemoteCredentials | ClawAccount | SSHRecord }
@@ -138,6 +142,7 @@ export class GatewayAccounts {
         base: credentials.base,
         ...('ssh' in credentials?{transport:'ssh' as const}:{}),
         ...('device' in credentials ? { engine: 'openclaw' as const } : {}),
+        ...('device' in credentials && credentials.harness === 'hq' ? { harness: 'hq' as const } : {}),
         ...(!('ssh' in credentials) && credentials.access ? { access: true as const } : {}),
       })),
     }
@@ -149,7 +154,7 @@ export class GatewayAccounts {
   }
   identity(id:string){
     const credentials=this.find(id).credentials
-    if ('device' in credentials) return {user:'This Mac',provider:'OpenClaw'}
+    if ('device' in credentials) return {user:'This Mac',provider:credentials.harness === 'hq' ? 'HQ' : 'OpenClaw'}
     if ('ssh' in credentials) return {user:credentials.ssh.user,provider:'SSH'}
     const {userId,provider='nous'}=credentials
     return {user:userId,provider}
@@ -224,6 +229,33 @@ export class GatewayAccounts {
   isOpenClaw(id: string) {
     return !!id && this.read().accounts.some(account => account.id === id && 'device' in account.credentials)
   }
+  isHQ(id: string) {
+    return !!id && this.read().accounts.some(({ id: other, credentials }) =>
+      other === id && 'device' in credentials && credentials.harness === 'hq')
+  }
+  /** The account of the Bots HQ runs here, once they are turned on. */
+  get hq(): string | undefined {
+    return this.read().accounts.find(({ id }) => this.isHQ(id))?.id
+  }
+  /** One record at most. Its key pair and token only keep the record valid: windows never sign in with them. */
+  addHQ(name = '') {
+    const prior = this.hq
+    if (prior) {
+      this.select(prior)
+      return prior
+    }
+    const id = randomUUID()
+    const device: OpenClawCredentials = {
+      privateKey: createOpenClawCredentials().privateKey,
+      deviceToken: randomBytes(32).toString('base64url'),
+    }
+    const label = name.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 64) || 'HQ'
+    this.save({ active: id, accounts: [
+      { id, name: label, credentials: { base: hqAddress, device, harness: 'hq' } },
+      ...this.read().accounts,
+    ] })
+    return id
+  }
   openClaw(id: string) {
     const credentials = this.find(id).credentials
     if (!('device' in credentials)) throw Error('Choose an OpenClaw gateway.')
@@ -235,6 +267,7 @@ export class GatewayAccounts {
     if (openClawAddress(base) !== base || !isDeviceGrant(device) || !validClawAccess(base, access)) throw Error('Incomplete OpenClaw sign-in.')
     if (existing) {
       const previous = this.openClaw(existing)
+      if (previous.harness) throw Error('Choose an OpenClaw gateway.')
       if (previous.base !== base || previous.device.privateKey !== device.privateKey || (previous.device.tlsFingerprint && previous.device.tlsFingerprint !== device.tlsFingerprint))
         throw Error('The OpenClaw gateway changed. Add a new gateway instead.')
     }

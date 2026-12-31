@@ -17,9 +17,9 @@ import type { Bot, Thread } from '../shared/types'
 import { errorText } from '../shared/identity'
 import { Prompt } from './Prompts'
 import { promptReview } from '../shared/questions'
-import { isOpenClaw } from '../shared/availability'
+import { isHQ, isOpenClaw } from '../shared/availability'
 import { stopTalk, talkQuestion } from '../shared/talk'
-import { set, get, interrupt, modal, send, toast, update, useHQ } from '../store'
+import { set, get, interrupt, modal, send, sendable, toast, update, useHQ } from '../store'
 import { hearInterruption, MicrophoneChanged, record, speak, stopSpeaking, type Recording } from '../voice'
 import { watchAudioSession } from '../audioOutput'
 import { Button, Dialog } from './ui'
@@ -220,26 +220,32 @@ function StandardVoice({bot,t,from}:{bot:Bot;t:Thread;from?:Fallback & {live?:bo
     heard()
     repeat(false)
     if (stopTalk(text, stopWords.current)) return end()
+    if (isHQ(get().host)) {
+      await sendable(at())
+      if (attempt.current !== id) return
+    }
     const thread = get().threads[at()]
     if (
       !thread ||
       thread.profile !== bot.id ||
       (session.current && thread.sid !== session.current) ||
-      thread.running ||
-      thread.submitting ||
+      // HQ's own Bots hear the person at any time, also while they work.
+      (!isHQ(get().host) &&
+        (thread.running ||
+          thread.submitting ||
+          thread.held ||
+          thread.queued.length > 0 ||
+          thread.prompts.length > 0)) ||
       thread.error ||
       thread.loading ||
       thread.cachedAt ||
       thread.archived ||
       thread.readonly ||
-      thread.held ||
       thread.branch ||
-      thread.queued.length ||
-      thread.prompts.length ||
       get().status !== 'online' ||
       get().gatewayOpen
     ) {
-      pause('Chat is busy. Return to chat to continue.')
+      pause(isHQ(get().host) ? 'This chat can’t take messages now. Return to chat to continue.' : 'Chat is busy. Return to chat to continue.')
       return
     }
     last.current = thread.rows.findLast((m) => m.role === 'assistant' || m.role === 'error')?.id

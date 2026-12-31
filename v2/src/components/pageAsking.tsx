@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { inspectAttachment } from './inspectAttachment'
 import { releasePreview } from './MediaPlayer'
 import { Dialog } from './ui'
-import { isRemote } from '../shared/availability'
+import { isHQ, isRemote } from '../shared/availability'
 import { errorText, keyFor } from '../shared/identity'
 import { uiText } from '../shared/localization'
 import { pagePrompt, pageSendGap, type PageRequest, type PageSendResult } from '../shared/pageAsk'
@@ -158,7 +158,8 @@ export function usePageAsking({ file, pin, profile, chat, page, shown, replace }
       if ('error' in prompt) return resolve({ ok: false, error: prompt.error })
       const s = store.get()
       const thread = s.threads[chat ?? keyFor(profile)]
-      if (asking.current || sending || thread?.running || thread?.submitting)
+      const working = !isHQ(s.host) && (thread?.running || thread?.submitting)
+      if (asking.current || sending || working)
         return resolve({ ok: false, error: 'busy' })
       if (Date.now() - lastSend.current < pageSendGap) return resolve({ ok: false, error: 'throttled' })
       if (s.status !== 'online' || s.host?.readOnly) return resolve({ ok: false, error: 'undelivered' })

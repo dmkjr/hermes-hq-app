@@ -1,4 +1,4 @@
-import { Keyboard, WandSparkles, type LucideIcon } from 'lucide-react'
+import { Keyboard, Smartphone, WandSparkles, type LucideIcon } from 'lucide-react'
 import type { AgentPage, AgentRoute } from '../shared/agent'
 import type { SettingsTab } from '../store'
 import { navigationIcons as art, pinIcon } from './NavigationIcon'
@@ -12,6 +12,7 @@ export const preferenceIcons: Record<SettingsTab, LucideIcon> = {
   Notifications: art.notifications,
   'Voice & microphone': art.voice,
   'Device Access': art.access,
+  Phones: Smartphone,
   'Backup & recovery': art.backup,
   'About HQ Bot': art.about,
   'Tools & permissions': art.capabilities,

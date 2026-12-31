@@ -65,3 +65,29 @@ export class KeepAwake {
     }
   }
 }
+
+/**
+ * Keeps this computer from sleeping while a Bot that HQ runs is working, also when no window shows it. Electron tells
+ * whether the computer runs on battery but not how much is left, so there one hold lasts as long as a window's would.
+ */
+export class WorkAwake {
+  private on = false
+  constructor(
+    private awake: Pick<KeepAwake, 'hold' | 'release'>,
+    private owner: string,
+    private onBattery: () => boolean,
+  ) {}
+  working(on: boolean) {
+    if (on === this.on) return
+    this.on = on
+    if (on) this.hold()
+    else this.awake.release(this.owner)
+  }
+  /** Plugged in or unplugged. */
+  powerChanged() {
+    if (this.on) this.hold()
+  }
+  private hold() {
+    this.awake.hold(this.owner, 'app', this.onBattery() ? replyCap : undefined)
+  }
+}

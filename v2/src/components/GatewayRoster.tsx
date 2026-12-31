@@ -182,7 +182,7 @@ function RemoteFace({ bot, faces, size }: { bot: RemoteBot['bot']; faces?: Remot
 }
 
 function RemoteRow({ row, tile, chats, hidden }: { row: RemoteBot; tile?: boolean; chats?: GatewayChildren; hidden?: boolean }) {
-  const { bot, gateway, gatewayName, engine, tag, faces } = row
+  const { bot, gateway, gatewayName, engine, harness, tag, faces } = row
   const secret = hidden || row.hidden
   const status = bot.attention
     ? uiText('Needs you')
@@ -197,7 +197,7 @@ function RemoteRow({ row, tile, chats, hidden }: { row: RemoteBot; tile?: boolea
   const openChat = () => (linked ? openLinkedBot(gateway, bot.profile) : void open(gateway, bot.profile, bot.attention))
   // The last message, as this window's own rows show it. Without one, what the Bot does.
   const nothing = !bot.lastActive && !bot.room ? uiText('No messages yet') : ''
-  const quiet = bot.room ? uiText('Group chat') : tag ? '@' + bot.profile : engine === 'openclaw' ? 'OpenClaw' : gatewayName
+  const quiet = bot.room ? uiText('Group chat') : tag ? '@' + bot.profile : harness === 'hq' ? uiText('On this Mac') : engine === 'openclaw' ? 'OpenClaw' : gatewayName
   const line = bot.attention || bot.working ? status : bot.preview || status || bot.role || nothing || quiet
   return (
     <>

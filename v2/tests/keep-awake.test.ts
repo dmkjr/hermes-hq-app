@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { KeepAwake, replyCap } from '../electron/keepAwake'
+import { KeepAwake, replyCap, WorkAwake } from '../electron/keepAwake'
 import { awakeLevel } from '../src/shared/keepAwake'
 
 function setup() {
@@ -76,4 +76,25 @@ test('out of sight only sound keeps HQ running', () => {
   assert.equal(awakeLevel('reply', false), undefined)
   for (const reason of ['voice', 'note', 'microphone'] as const)
     assert.equal(awakeLevel(reason, false), 'app')
+})
+test('a working Bot holds the computer awake, on battery no longer than ten minutes', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { awake, kinds } = setup()
+  let battery = false
+  const bots = new WorkAwake(awake, 'hq-bots', () => battery)
+  bots.working(true)
+  t.mock.timers.tick(5 * replyCap)
+  assert.deepEqual(kinds(), ['prevent-app-suspension'])
+  battery = true
+  bots.powerChanged()
+  t.mock.timers.tick(replyCap - 1)
+  assert.equal(kinds().length, 1)
+  t.mock.timers.tick(1)
+  assert.deepEqual(kinds(), [])
+  battery = false
+  bots.powerChanged()
+  assert.equal(kinds().length, 1)
+  bots.working(false)
+  bots.powerChanged()
+  assert.deepEqual(kinds(), [])
 })

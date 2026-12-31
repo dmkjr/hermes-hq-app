@@ -1,6 +1,6 @@
 import { computerText, computerWords } from '../computerText'
 import { macOrWindows } from '../shared/computer'
-import { voiceWords } from '../shared/availability'
+import { isHQ, voiceWords } from '../shared/availability'
 import { uiText } from '../shared/localization'
 import { useEffect, useState } from 'react'
 import { pref, useHQ } from '../store'
@@ -139,10 +139,11 @@ function SpeechModel({ language }: { language: string }) {
 
 /** OpenClaw has no speech service for apps, so there is only this Mac to choose. */
 export function ClawWordSettings() {
+  const hq = useHQ((s) => isHQ(s.host))
   const language = useHQ((s) => s.prefs.recognitionLanguage)
   return (
     <>
-      <Row detail={computerText("This Mac turns your speech into words. OpenClaw receives the words, and a voice memo’s recording when it fits.")}>
+      <Row detail={computerText(hq ? "This Mac turns your speech into words. Your Bot receives the words." : "This Mac turns your speech into words. OpenClaw receives the words, and a voice memo’s recording when it fits.")}>
         {computerText("Recognized on this Mac")}
       </Row>
       <SpeechModel key={language} language={language || 'system'} />

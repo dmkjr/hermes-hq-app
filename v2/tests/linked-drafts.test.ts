@@ -57,3 +57,11 @@ test('Only the newest hundred drafts stay', () => {
   assert.equal(readLinkedDraft('k4').text, '')
   assert.equal(readLinkedDraft('k5').text, 'words 5')
 })
+
+test('messages that were not sent are kept with their chat', () => {
+  const unsent = [{ id: 'one', text: 'Use blue', time: 1, files: ['plan.png'] }]
+  saveLinkedDraft('u', { text: '', unsent }, 'studio')
+  assert.deepEqual(readLinkedDraft('u'), { text: '', unsent })
+  saveLinkedDraft('u', { text: '' }, 'studio')
+  assert.deepEqual(readLinkedDraft('u'), { text: '' })
+})

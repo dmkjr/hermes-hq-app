@@ -5,7 +5,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { Brain, Check, ChevronDown, ChevronRight, Copy, DollarSign, Search, Star, X } from 'lucide-react'
 import type { Bot, Thread } from '../shared/types'
 import { useBotModel } from '../botModel'
-import { canOpenAgent } from '../shared/availability'
+import { canOpenAgent, engineName, isHQ } from '../shared/availability'
 import { errorText } from '../shared/identity'
 import { headerModel } from '../shared/header-model'
 import { matchWords } from '../shared/agent'
@@ -50,6 +50,7 @@ import { ProviderAuthNote } from './ProviderAuthNote'
 import { useCatalogChanges } from './useCatalogChanges'
 import { readProfileCatalog, useUsage, useUsageProfile } from './useUsage'
 import { ChatModelPanel } from './ChatModelPanel'
+import { HQAccessRow } from './HQSetup'
 import { ClawApprovalsRow } from './ClawApprovalsRow'
 import {
   foldedProviders,
@@ -114,6 +115,7 @@ function LoginPicker({
   setQuick: (quick: boolean) => void
 }) {
   const claw = useHQ((s) => s.host?.engine === 'openclaw')
+  const hq = useHQ((s) => isHQ(s.host))
   const defaults = useBotModel(bot, manage)
   const advanced = useHQ((s) => canOpenAgent(s.host, 'settings', '#models'))
   const sid = !manage && bot.id === t.profile ? t.sid : undefined
@@ -430,7 +432,7 @@ function LoginPicker({
         if ((!persisted || effort === '') && changed && effort != null && base) {
           const response = await window.hq.call('sessionChange', { ...base, action: 'reasoning', effort })
           if (['failed', 'error', 'rejected'].includes(response.status))
-            throw new Error((claw ? 'OpenClaw' : 'Hermes') + ' could not apply this reasoning effort.')
+            throw new Error(engineName(get().host) + ' could not apply this reasoning effort.')
           if (!waiting) await loadChat(key, true)
         }
         if (changed && waiting) update(key, { reasoning: effort || undefined })
@@ -609,7 +611,9 @@ function LoginPicker({
               <small>
                 {bot.name} ·{' '}
                 {manage
-                  ? claw
+                  ? hq
+                    ? uiText('New chats start with it')
+                    : claw
                     ? uiText('OpenClaw agent')
                     : uiText('Hermes profile')
                   : uiText('This chat only')}
@@ -658,6 +662,7 @@ function LoginPicker({
               thread={t}
               bot={bot}
               chatKey={chatKey}
+              providerName={raw.find((p) => p.slug === current)?.name}
               controls={controls.value}
               refresh={controls.reload}
               locked={locked}
@@ -753,10 +758,15 @@ function LoginPicker({
                 <Feedback {...result} loading={result.loading && !result.value} />
                 {result.value && !providers.length && (
                   <p className="hint">
-                    {claw
+                    {hq
+                      ? uiText('Add a key, a local server or an installed app to choose a model.')
+                      : claw
                       ? uiText('No models are available for this OpenClaw account.')
                       : uiText('Set up a model provider in Hermes to choose a model.')}
                   </p>
+                )}
+                {hq && result.value && !providers.length && (
+                  <button className="link" onClick={() => openAgent('model')}>{uiText('Models & keys')}</button>
                 )}
                 {providers.length > 0 && !result.loading && !groups.length && (
                   <div className="model-empty">
@@ -1037,7 +1047,8 @@ function LoginPicker({
             capabilities={capabilities}
           />
         )}
-        {!manage && claw && <ClawApprovalsRow profile={bot.id} disabled={!!readonly || busy} />}
+        {!manage && hq && <HQAccessRow bot={bot} disabled={!!readonly || busy} />}
+        {!manage && claw && !hq && <ClawApprovalsRow profile={bot.id} disabled={!!readonly || busy} />}
         {quick && <QuickUsage chat={t} current={current} fallback={bot.provider} />}
         {quick && result.error && (
           <p role="alert" className="error">

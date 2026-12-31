@@ -233,7 +233,7 @@ export function schedule(v: Values, previous?: unknown): Data {
         : {}),
   }
 }
-export function scheduleFields(job: Data = {}, create = false): ClawField[] {
+export function scheduleFields(job: Data = {}, create = false, hq = false): ClawField[] {
   const rule = record(job.schedule)
   return [
     textField(
@@ -262,19 +262,22 @@ export function scheduleFields(job: Data = {}, create = false): ClawField[] {
         'Cron time zone',
         rule.tz,
         true,
-        'For example, America/Chicago. Leave empty to use the gateway time zone.',
+        hq
+          ? 'For example, America/Chicago. Leave empty to use this Mac’s time zone.'
+          : 'For example, America/Chicago. Leave empty to use the gateway time zone.',
       ),
       when: { key: 'schedule', schedule: 'cron' },
     },
-    {
+    // A saved value still shows, so that saving never drops it unseen.
+    ...(hq && rule.staggerMs == null ? [] : [{
       ...numberField('stagger', 'Cron stagger in milliseconds', rule.staggerMs, true),
-      when: { key: 'schedule', schedule: 'cron' },
-    },
-    {
+      when: { key: 'schedule', schedule: 'cron' as const },
+    }]),
+    ...(hq && rule.anchorMs == null ? [] : [{
       ...numberField('anchor', 'Interval anchor in Unix milliseconds', rule.anchorMs, true),
-      when: { key: 'schedule', schedule: 'every' },
-    },
-    ours(
+      when: { key: 'schedule', schedule: 'every' as const },
+    }]),
+    ...(hq ? [] : [ours(
       pick(
         'wake',
         'Wakes the Bot',
@@ -284,13 +287,14 @@ export function scheduleFields(job: Data = {}, create = false): ClawField[] {
         ],
         text(job.wakeMode),
       ),
-    ),
+    )]),
     toggle('remove', 'Delete job after run', job.deleteAfterRun === true),
   ]
 }
 // Where a job runs. The gateway saves the current chat as its own session name.
-export const targetWords = (target: unknown) => {
+export const targetWords = (target: unknown, hq = false) => {
   const id = text(target)
+  if (hq) return id === 'main' ? 'The Bot’s main chat' : 'A new chat each time'
   return (
     { isolated: 'Isolated', main: 'Main session', current: 'Current' }[id] ??
     (id.startsWith('session:') ? 'Saved conversation' : id)
@@ -305,14 +309,14 @@ export function modelChoices(data: Data): Models {
     const { model, provider } = modelPair(item.id, item.provider)
     if (!model || item.available === false || item.manualSelectionAllowed === false) continue
     const id = !provider || provider === 'openclaw' ? model : provider + '/' + model
-    if (safe(id) === id) found.set(id, parts(label(item, 'name') || model, provider))
+    if (safe(id) === id) found.set(id, parts(label(item, 'name') || model, label(item, 'providerName') || provider))
   }
   return [...found]
 }
 // Keep a saved value that is no longer offered, so a save never changes it.
 const kept = (value: string, options: [string, string][]): [string, string][] =>
   !value || options.some(([id]) => id === value) ? options : [...options, [value, value]]
-export function taskFields(job: Data = {}, models: Models = []): ClawField[] {
+export function taskFields(job: Data = {}, models: Models = [], hq = false): ClawField[] {
   const payload = record(job.payload)
   const target = text(job.sessionTarget)
   const model = text(payload.model)
@@ -323,9 +327,9 @@ export function taskFields(job: Data = {}, models: Models = []): ClawField[] {
         'target',
         'Runs in',
         [
-          ['isolated', 'Isolated'],
-          ['main', 'Main session'],
-          ['current', 'Current'],
+          ['isolated', hq ? targetWords('isolated', hq) : 'Isolated'],
+          ['main', hq ? targetWords('main', hq) : 'Main session'],
+          ...(hq ? [] : [['current', 'Current'] as [string, string]]),
           ...(target.startsWith('session:') ? [[target, targetWords(target)] as [string, string]] : []),
         ],
         target,
@@ -334,13 +338,14 @@ export function taskFields(job: Data = {}, models: Models = []): ClawField[] {
     longField('prompt', 'Instructions', label(payload, 'message', 'text')),
     models.length
       ? {
-          ...pick('model', 'Model', kept(model, [['', 'Default (global model)'], ...models]), model),
+          ...pick('model', 'Model', kept(model, [['', hq ? 'The Bot’s own model' : 'Default (global model)'], ...models]), model),
           when,
           optional: true,
+          ...(hq && { ours: [''] }),
         }
       : { ...textField('model', 'Model', model, true, 'Use provider/model.'), when },
-    {
-      ours: true,
+    ...(hq ? [] : [{
+      ours: true as const,
       ...pick(
         'thinking',
         'Thinking level',
@@ -356,7 +361,7 @@ export function taskFields(job: Data = {}, models: Models = []): ClawField[] {
       when,
       optional: true,
     },
-    { ...numberField('timeout', 'Timeout in seconds', payload.timeoutSeconds, true), when },
+    { ...numberField('timeout', 'Timeout in seconds', payload.timeoutSeconds, true), when }]),
   ]
 }
 export function instructions(v: Values, previous?: Data) {
@@ -390,7 +395,7 @@ export function timing(v: Values, previous?: Data) {
     // cron.update accepts a string, including an empty one to clear a prior description.
     ...(v.description || previous ? { description: v.description || '' } : {}),
     schedule: schedule(v, previous?.schedule),
-    wakeMode: v.wake,
+    ...(v.wake === undefined ? {} : { wakeMode: v.wake }),
     deleteAfterRun: v.remove === 'true',
   }
 }

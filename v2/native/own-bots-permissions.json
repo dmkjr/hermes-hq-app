@@ -1,0 +1,5 @@
+{
+  "NSFaceIDUsageDescription": ["$(HQ_DISPLAY_NAME) uses Face ID before it opens a shell on your computer and before it allows what a Bot asks to do on your Mac.", "终端在电脑上打开 Shell 前，以及允许机器人在你的 Mac 上执行它请求的操作前，需要使用面容 ID。", "終端機在電腦上開啟 Shell 前，以及允許機器人在你的 Mac 上執行它要求的操作前，需要使用 Face ID。"],
+  "NSCameraUsageDescription": ["$(HQ_DISPLAY_NAME) uses the camera to take photos for chats and scan setup codes.", "使用相机为聊天拍照和扫描设置二维码。", "使用相機為聊天拍照和掃描設定 QR 碼。"],
+  "NSLocalNetworkUsageDescription": ["$(HQ_DISPLAY_NAME) discovers and connects to HQ on your Mac, and to Hermes and OpenClaw gateways, on your local network or Tailscale.", "查找并连接你 Mac 上的 HQ，以及本地网络或 Tailscale 上的 Hermes 和 OpenClaw 网关。", "尋找並連接你 Mac 上的 HQ，以及區域網路或 Tailscale 上的 Hermes 與 OpenClaw 閘道。"]
+}

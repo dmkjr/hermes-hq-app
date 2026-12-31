@@ -7,7 +7,7 @@ import { ClawPanelView } from './ClawPanelView'
 import type { FeatureProps } from './AgentHub'
 import { useEffect, useState } from 'react'
 import { useHQ } from '../../store'
-import { canOpenAgent } from '../../shared/availability'
+import { canOpenAgent, isHQ } from '../../shared/availability'
 import {
   sessionWorkspaceKey,
   clawSections,
@@ -105,7 +105,7 @@ export function ClawSections({
   const place = (key: ClawSection) => !work || !!clawWorkSection(key)
   const picker = (
     <Select
-      label={uiText("OpenClaw section")}
+      label={uiText(isHQ(host) ? "View" : "OpenClaw section")}
       value={activeSection}
       options={Object.entries(clawSections)
         .filter(([key]) => (listed(key as ClawSection) && place(key as ClawSection)) || key === activeSection)
@@ -118,7 +118,7 @@ export function ClawSections({
   if (!allowed.length)
     return (
       <Section>
-        <Row>{uiText("No OpenClaw sections are available on this connection.")}</Row>
+        <Row>{uiText(isHQ(host) ? "Connecting…" : "No OpenClaw sections are available on this connection.")}</Row>
       </Section>
     )
   if (isClawTool(activeSection))

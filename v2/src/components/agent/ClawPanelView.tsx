@@ -1,3 +1,4 @@
+import { isHQ } from '../../shared/availability'
 import { uiText } from '../../shared/localization'
 import { errorWords } from '../../shared/errorWords'
 import { allowance } from '../../shared/allowance'
@@ -365,6 +366,9 @@ function Tucked({ title, actions, begin }: { title: string; actions: ClawAction[
   )
 }
 export function ControlUiButton({ profile, failed }: { profile: string; failed: (message: string) => void }) {
+  // HQ's own Bots have no other window to open.
+  const hq = useHQ((s) => isHQ(s.host))
+  if (hq) return null
   return (
     <button
       type="button"
@@ -400,6 +404,8 @@ export function ClawPanelView({ section, profile, sessionKey, lock, protect, go,
   const [busy, wait] = useState(true)
   const [error, fail] = useState('')
   const [stopping, stop] = useState(false)
+  // A confirmed change is on its way, so there is nothing left to lose. It may itself open another page.
+  const [confirming, sending] = useState(false)
   const [paused, pause] = useState(false)
   const [filter, find] = useState('')
   const [control, choose] = useState<ClawAction>()
@@ -436,6 +442,7 @@ export function ClawPanelView({ section, profile, sessionKey, lock, protect, go,
     report('')
     passive.current = background
     wait(true)
+    sending(input.action === 'confirm')
     fail('')
     notify('')
     try {
@@ -488,6 +495,7 @@ export function ClawPanelView({ section, profile, sessionKey, lock, protect, go,
           return
         }
         wait(false)
+        sending(false)
       }
     }
   }
@@ -526,12 +534,12 @@ export function ClawPanelView({ section, profile, sessionKey, lock, protect, go,
   }, [profile, section, sessionKey])
   useLayoutEffect(() => {
     lock(editing || busy || !!panel?.live)
-    protect(editing ? 'setting edit' : undefined)
+    protect(editing && !confirming ? 'setting edit' : undefined)
     return () => {
       protect()
       lock(false)
     }
-  }, [editing, busy, lock, protect, panel?.live])
+  }, [editing, confirming, busy, lock, protect, panel?.live])
   useEffect(() => {
     if (!panel?.live) return
     const targetPage = panel.id
@@ -861,7 +869,7 @@ export function ClawPanelView({ section, profile, sessionKey, lock, protect, go,
                 plain
                 icon={RefreshCw}
                 size={15}
-                label={uiText("Refresh OpenClaw view")}
+                label={uiText(isHQ(get().host) ? "Refresh" : "Refresh OpenClaw view")}
                 disabled={busy}
                 onClick={() => void run({ profile, page: panel.id, action: 'refresh' })}
               />

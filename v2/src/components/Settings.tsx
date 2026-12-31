@@ -14,7 +14,7 @@ import { hqLinks, interfaceFonts, textSizes } from '../shared/desktop'
 import { suggestMessageKey } from '../shared/promptSuggestion'
 import { GatewayDirectory } from './Gateways'
 import { bulkToolsets, sortedToolsets, toolSortKey } from '../shared/gatewayTools'
-import { canOpenAgent, canOpenWork, canUseMicrophone, isRemote, isOpenClaw } from '../shared/availability'
+import { canOpenAgent, canOpenWork, canUseMicrophone, clawLook, engineName, isHQ, isRemote, isOpenClaw } from '../shared/availability'
 import {
   autoReadKey,
   readsAloud,
@@ -110,6 +110,7 @@ import { NewChatKeys } from './ChatKeys'
 import { Backup } from './Backup'
 import { GatewayBackup } from './GatewayBackup'
 import { HQImport } from './HQImport'
+import { HQPhones } from './HQPhones'
 import { WhatsNew } from './WhatsNew'
 import { BuildNotes } from './BuildNotes'
 import { buildNotes } from '../buildNotes'
@@ -418,6 +419,7 @@ function Voice({ bot, focus, go, preferences }: PageProps) {
   const [devices, load] = useState<MediaDeviceInfo[]>([])
   const readOnly = useHQ((s) => s.host?.readOnly)
   const claw = useHQ((s) => isOpenClaw(s.host))
+  const hq = useHQ((s) => isHQ(s.host))
   const enabled = useHQ((s) => canUseMicrophone(s.host, s.prefs))
   const [help, showHelp] = useState(false)
   const [checking, check] = useState(false)
@@ -720,7 +722,7 @@ function Voice({ bot, focus, go, preferences }: PageProps) {
         </Section>
       )}
       {claw && enabled && <Section title={uiText('Diagnostics')}>{diagnosticsRow}</Section>}
-      {claw ? (
+      {claw && !hq ? (
         <Section title="OpenClaw">
           <Row action={() => go('system', 'speech')}>{uiText('OpenClaw voice and speech')}</Row>
         </Section>
@@ -747,6 +749,7 @@ function AppearanceTab(props: PageProps) {
     })),
   )
   const claw = useHQ((s) => isOpenClaw(s.host))
+  const look = useHQ((s) => clawLook(s.host))
   const hasThemes = useHQ((s) => s.host?.clawCatalogs?.themes)
   const systemContrast = useMedia('(prefers-contrast: more)')
   const boardAvailable = useHQ((s) => railAvailable('board', s.host))
@@ -791,8 +794,8 @@ function AppearanceTab(props: PageProps) {
             >
               {uiText('Accent color')}
             </Row>
-            <ThemePicker claw={claw} />
-            {claw && hasThemes && <GatewayThemeRows key={props.bot.id} profile={props.bot.id} />}
+            <ThemePicker claw={look} />
+            {look && hasThemes && <GatewayThemeRows key={props.bot.id} profile={props.bot.id} />}
             <Row
               detail={systemContrast ? uiText('Increase Contrast is on in system settings.') : undefined}
               right={
@@ -1005,7 +1008,7 @@ function AppearanceTab(props: PageProps) {
                 {uiText(title)}
               </Row>
             ))}
-            <MessageStyle claw={claw} contrast={highContrast} profile={props.bot.id} name={props.bot.name} />
+            <MessageStyle claw={look} contrast={highContrast} profile={props.bot.id} name={props.bot.name} />
           </Section>
           <Section title={uiText('Message bar and buttons')}>
             <Row
@@ -1075,7 +1078,7 @@ function AppearanceTab(props: PageProps) {
                 pref({
                   chatStyle: {},
                   wallpapers: clearBackgrounds(false, current.wallpapers),
-                  appearance: resetTheme(current.appearance, claw),
+                  appearance: resetTheme(current.appearance, look),
                 })
               }}
               right={<RotateCcw size={16} />}
@@ -1099,7 +1102,7 @@ function AppearanceTab(props: PageProps) {
                   theme: 'system',
                   accent: 'bot',
                   toolbar: {},
-                  appearance: resetTheme(get().prefs.appearance, claw, true),
+                  appearance: resetTheme(get().prefs.appearance, look, true),
                 })
               }}
               right={<RotateCcw size={16} />}
@@ -1124,6 +1127,7 @@ function ChatBrowserTab() {
     })),
   )
   const claw = useHQ((s) => isOpenClaw(s.host))
+  const hq = useHQ((s) => isHQ(s.host))
   const browsers = useResource(async () => window.hq.call('linkBrowsers', undefined), [])
   // A browser that was removed counts as the default one, and is taken up again if it comes back.
   const browser = browsers.value?.find((row) => row.id === p.linkBrowser)
@@ -1180,7 +1184,7 @@ function ChatBrowserTab() {
             >
               {uiText('File changes')}
             </Row>
-            {claw && (
+            {claw && !hq && (
               <Row
                 detail={uiText(
                   'Show active task progress above the message bar. It stays in the chat’s Info either way.',
@@ -1299,6 +1303,7 @@ function TypingShortcutsTab({ bot, leave }: PageProps) {
     })),
   )
   const claw = useHQ((s) => isOpenClaw(s.host))
+  const hq = useHQ((s) => isHQ(s.host))
   return (
         <>
           <Section title={uiText('Typing and sending')}>
@@ -1326,7 +1331,7 @@ function TypingShortcutsTab({ bot, leave }: PageProps) {
                 {uiText('Suggest next message')}
               </Row>
             )}
-            <Row
+            {!hq && <Row
               detail={uiText(
                 claw
                   ? 'Steer adds a detail or correction to guide the current reply. Queue sends your message separately after the current reply finishes. Press %@ to switch once.'
@@ -1346,7 +1351,7 @@ function TypingShortcutsTab({ bot, leave }: PageProps) {
               }
             >
               {uiText('Send while replying')}
-            </Row>
+            </Row>}
           </Section>
           <NewChatKeys bot={bot} showShortcuts={() => leave(() => modal('shortcuts'))} />
         </>
@@ -1364,6 +1369,7 @@ function NotificationsTab(props: PageProps) {
     })),
   )
   const claw = useHQ((s) => isOpenClaw(s.host))
+  const hq = useHQ((s) => isHQ(s.host))
   const scheduled = useHQ((s) => s.host?.quitReminders)
   const push = useHQ((s) => s.host?.macPush)
   const macAppearance = useHQ((s) => s.host?.platform === 'darwin')
@@ -1423,8 +1429,8 @@ function NotificationsTab(props: PageProps) {
                 blocked
                   ? uiText('Not in effect until notifications are allowed in System Settings.')
                   : push
-                    ? uiText('Show alerts from this gateway on this Mac.')
-                    : uiText('Keep this gateway’s window open and connected for reply and approval alerts.')
+                    ? uiText(hq ? 'Show alerts from your Bots on this Mac.' : 'Show alerts from this gateway on this Mac.')
+                    : uiText(hq ? 'Show alerts from your Bots on this Mac.' : 'Keep this gateway’s window open and connected for reply and approval alerts.')
               }
             />
             {push && <MacPushSettings />}
@@ -1543,6 +1549,8 @@ export function SettingsContent(props: PageProps) {
       return <NotificationsTab {...props} />
     case 'Device Access':
       return <MacAccessSettings key={props.focus} focus={props.focus} protect={props.protect} />
+    case 'Phones':
+      return <HQPhones />
     case 'Voice & microphone':
       return <Voice key={props.bot.id} {...props} />
     case 'Backup & recovery':
@@ -1820,7 +1828,7 @@ function Usage({ bot, t, go }: FeatureProps) {
           <Row
             right={
               <small>
-                {s?.model || t.model || bot.model || (claw ? 'OpenClaw default' : uiText('Hermes default'))}
+                {s?.model || t.model || bot.model || (claw ? (isHQ(get().host) ? uiText('Default model') : 'OpenClaw default') : uiText('Hermes default'))}
               </small>
             }
           >
@@ -1960,7 +1968,7 @@ function About({ bot, leave }: FeatureProps) {
           }
           right={<small>{gatewayVersion || uiText('Version unavailable')}</small>}
         >
-          {isOpenClaw(host) ? 'OpenClaw' : remote ? uiText('Remote gateway') : 'Hermes Agent'}
+          {isHQ(host) ? uiText('Bots on this Mac') : isOpenClaw(host) ? 'OpenClaw' : remote ? uiText('Remote gateway') : 'Hermes Agent'}
         </Row>
         <Row icon={Monitor} right={<small>{host?.system}</small>}>
           {platformName(host?.platform)}
@@ -2068,7 +2076,7 @@ function About({ bot, leave }: FeatureProps) {
                 void copy(
                   'HQ Bot ' +
                     host?.version +
-                    (isOpenClaw(host) ? ' · OpenClaw ' : ' · Hermes ') +
+                    ' · ' + engineName(host) + ' ' +
                     (gatewayVersion || (remote ? 'remote · ' + online : 'version unavailable')) +
                     ' · ' +
                     host?.platform +

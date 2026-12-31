@@ -7,7 +7,7 @@ import { threadMeta } from '../threadViews'
 import {ChevronLeft,ChevronRight,FolderOpen,Download,Share,MessagesSquare} from 'lucide-react'
 import type {Attachment,FilePreview,FolderRef} from '../shared/types'
 import {errorText} from '../shared/identity'
-import {isOpenClaw,isRemote} from '../shared/availability'
+import {isHQ,isOpenClaw,isRemote} from '../shared/availability'
 import {blank,type PhotoEdits} from '../shared/photoMarkup'
 import {addFiles,get,modal,navigate,openWebLink,selectBot,setDraft,startDraft,set,toast,update,useHQ} from '../store'
 import {Button,Dialog,Feedback,Spinner,copy} from './ui'
@@ -127,7 +127,9 @@ export function FileViewer(){
   const otherBot=useHQ(s=>s.bots.find(b=>b.id===profile&&!b.members))
   const remote=useHQ(s=>isRemote(s.host))
   const claw=useHQ(s=>isOpenClaw(s.host))
+  const hq=useHQ(s=>isHQ(s.host))
   const readOnly=useHQ(s=>s.host?.readOnly)
+  const own=hq&&file.id.startsWith('path:')
   const gallery=index>=0&&photos.length>1
   const pin=origin?.pin
   const link=file.mime==='text/uri-list'
@@ -179,7 +181,7 @@ export function FileViewer(){
   const path=v?.path||file.path
   const generated=v?.type==='text'&&/\.html?$/i.test(file.name)
   const canDraft=threadInfo.exists&&threadInfo.profile===profile&&threadInfo.sid===viewer.sid&&!threadInfo.readonly&&!threadInfo.archived&&!threadInfo.submitting&&
-    !threadInfo.hasPrompts&&!readOnly&&!threadInfo.loading&&!get().workEdit&&
+    (!threadInfo.hasPrompts||hq)&&!readOnly&&!threadInfo.loading&&!get().workEdit&&
     (!profile.startsWith('room:')||threadInfo.roomFiles)
   const newDraft=!window.hq?.utility&&threadInfo.profile!==profile&&!!otherBot&&!readOnly&&!inReply
   const canAsk=(canDraft||newDraft)&&!file.roomFile&&!profile.startsWith('room:')&&!link
@@ -206,7 +208,7 @@ export function FileViewer(){
   function eligible(){
     const s=get(),t=s.threads[key]
     if(s.modal!=='file'||s.viewer!==viewer||!t||t.sid!==viewer.sid||t.profile!==profile||t.readonly||t.archived||t.submitting||
-      t.loading||t.prompts.length||s.workEdit||s.host?.readOnly)throw Error('Return to the original chat before editing its draft.')
+      t.loading||t.prompts.length&&!isHQ(s.host)||s.workEdit||s.host?.readOnly)throw Error('Return to the original chat before editing its draft.')
     return t
   }
   function finish(note:string,keepOpen=false){
@@ -274,7 +276,7 @@ export function FileViewer(){
     readOnly,
     threadReadonly: threadInfo.readonly,
     archived: threadInfo.archived,
-    busy: !!(threadInfo.submitting || threadInfo.loading || threadInfo.hasPrompts || get().workEdit),
+    busy: !!(threadInfo.submitting || threadInfo.loading || (threadInfo.hasPrompts && !hq) || get().workEdit),
     roomBlocked: !!(file.roomFile || profile.startsWith('room:')),
     hasLink: link,
   })
@@ -286,7 +288,7 @@ export function FileViewer(){
     </div>:path?<><span className="file-path ellipsis muted" title={path}>{path}</span>
       <button className="secondary" onClick={()=>void copy(path)}>{link?uiText("Copy link"):uiText("Copy path")}</button>
       {v&&v.size>0&&<small>{formatBytes(v.size)}</small>}
-      {!linked&&!link&&!remote&&!pin&&<button className="secondary" onClick={()=>void(file.folderRef?window.hq.call('folderReveal',file.folderRef):window.hq.call('showFile',{path})).catch(toast)}>
+      {!linked&&!link&&(!remote||own)&&!pin&&<button className="secondary" onClick={()=>void(own?window.hq.call('hqFile',{profile,sid:origin?.sid||viewer.sid||'',path:file.path!,action:'reveal'}):file.folderRef?window.hq.call('folderReveal',file.folderRef):window.hq.call('showFile',{path})).catch(toast)}>
         <FolderOpen size={15}/>{uiText("Show in Finder")}</button>}
     </>:undefined}>
     <div className="dialog-body">

@@ -3,6 +3,7 @@ import { KeyRound, X } from 'lucide-react'
 import { uiText } from '../shared/localization'
 import type { Message } from '../shared/types'
 import { codeRequest } from '../shared/verificationCode'
+import { isHQ, isOpenClaw } from '../shared/availability'
 import { send, toast, useHQ } from '../store'
 import { threadMeta } from '../threadViews'
 import { Button } from './ui'
@@ -49,8 +50,8 @@ export function VerificationCode({ chatKey }: { chatKey: string }) {
       !t.cachedAt &&
       !t.error &&
       !t.loading &&
-      !t.submitting &&
-      !(t.running && s.host?.engine === 'openclaw')
+      (!t.submitting || isHQ(s.host)) &&
+      !(t.running && isOpenClaw(s.host) && !isHQ(s.host))
     )
   })
   const [code, type] = useState('')

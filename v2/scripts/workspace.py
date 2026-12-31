@@ -67,6 +67,29 @@ def apply_changes(src, mobile, folder=CHANGES):
                                  'assembled with every change before it.') from None
 
 
+def own_bots(src):
+    """Bots from the person's own Mac: always in simulator and Debug builds, in one for testers only with HQ_OWN_BOTS=1."""
+    choice = os.environ.get('HQ_OWN_BOTS', '')
+    if choice not in ('0', '1'):
+        return
+    path = src / 'App/HQMac/HQOwnBots.swift'
+    old, new = ('false', 'true') if choice == '1' else ('true', 'false')
+    text = path.read_text()
+    if text.count('static let on = ' + old) != 1:
+        raise SystemExit('Review HQOwnBots.swift before using HQ_OWN_BOTS.')
+    path.write_text(text.replace('static let on = ' + old, 'static let on = ' + new))
+    if choice == '1':
+        # Only this build asks for the camera, network and Face ID in words that name the Mac.
+        plist = src / 'App/Info.plist'
+        text = plist.read_text()
+        for key, (english, *_) in json.loads((BASE / 'native/own-bots-permissions.json').read_text()).items():
+            text, count = re.subn(f'(<key>{key}</key><string>)[^<]*', lambda m: m[1] + english, text)
+            if count != 1:
+                raise SystemExit('Review ' + key + ' in Info.plist before using HQ_OWN_BOTS.')
+        plist.write_text(text)
+        print('“Use Bots from my Mac” is on in this build.')
+
+
 def configure_phone_provider(src):
     """Fill the public archive's phone-provider template before XcodeGen.
 
@@ -536,6 +559,8 @@ def assemble(src, mobile, *, profile=False):
         run('git', 'apply', '--directory=' + str(src.relative_to(BASE)), BASE / 'native/phone-return-read.patch', cwd=BASE)
     # New work goes in native/changes, not in the list above.
     apply_changes(src, mobile)
+    if mobile:
+        own_bots(src)
     shutil.copy2(BASE / 'native/Localization.swift', src / 'App/Kit/HQCopy.swift')
     if not mobile:
         # The pinned iOS app declares an arm64-only capability. Catalyst also

@@ -42,6 +42,17 @@ export function fileParams(ref: ArtifactRef) {
   return { path: ref.path, ...(ref.sid ? { session_id: ref.sid } : {}) }
 }
 
+/** The files a row of a chat names, which a person can open from there. */
+export function mentionedFiles(row: Message, cwd?: string) {
+  const image = generatedSource(row) ?? (!row.name ? row.imagePath : undefined)
+  const paths =
+    row.role === 'assistant' || row.role === 'user'
+      ? [...(row.files ?? []), ...fileLinks(row.text)].map((f) => f.path)
+      : [image]
+  if (row.role === 'tool') paths.push(...madePages(row, cwd))
+  return paths.filter((path): path is string => !!path && gatewayFilePath(path))
+}
+
 // All calls originate in a single gateway window. The renderer never selects
 // the origin, headers, backend, query, or download route.
 export class RemoteFiles {
@@ -76,13 +87,7 @@ export class RemoteFiles {
           file.id = 'path:' + path
         }
       }
-      const image = generatedSource(row) ?? (!row.name ? row.imagePath : undefined)
-      const paths =
-        row.role === 'assistant' || row.role === 'user'
-          ? [...(row.files ?? []), ...fileLinks(row.text)].map((f) => f.path)
-          : [image]
-      if (row.role === 'tool') paths.push(...madePages(row, cwd))
-      for (const path of paths) if (path && gatewayFilePath(path)) this.allow({ profile, sid, path })
+      for (const path of mentionedFiles(row, cwd)) this.allow({ profile, sid, path })
     }
   }
   check(ref: ArtifactRef) {

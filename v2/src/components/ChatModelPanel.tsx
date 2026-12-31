@@ -8,6 +8,7 @@ import { useShallow } from 'zustand/react/shallow'
 import { offVisibilityChange, onVisibilityChange, windowHidden } from '../windowVisibility'
 import { Copy, RefreshCw } from 'lucide-react'
 import type { Bot, Thread } from '../shared/types'
+import { isHQ } from '../shared/availability'
 import { sessionFacts } from '../shared/sessionFacts'
 import { warmUntil } from '../shared/promptCache'
 import { formatClock } from './Message'
@@ -25,6 +26,7 @@ export function ChatModelPanel({
   bot,
   thread,
   chatKey,
+  providerName,
   controls,
   refresh,
   locked,
@@ -35,6 +37,7 @@ export function ChatModelPanel({
   bot: Bot
   thread: Thread
   chatKey: string
+  providerName?: string
   controls?: ChatControls
   refresh: () => void
   locked: string
@@ -99,6 +102,7 @@ export function ChatModelPanel({
   }, [warm])
   const facts = sessionFacts(thread, stats.value, host?.gatewayName || host?.machine, time, (ms) =>
     formatClock(ms, language || '', timezone || ''),
+    isHQ(host) ? { Bot: bot.name, Provider: providerName } : undefined,
   )
   const mode = controls?.mode
   const access = draft ? false : controls?.fullAccess

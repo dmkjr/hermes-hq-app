@@ -34,3 +34,6 @@ export const keepWords = (name: string, mac: boolean) =>
       : 'Remove the saved sign-in for %@ from this computer? The gateway and its chats stay.',
     name,
   )
+/** HQ's own Bots stay where they are: only the window leaves the list. */
+export const hqKeepWords =
+  'Remove these Bots from your gateways? The Bots, their chats and their files stay on this Mac. Replies under way and schedules stop until you run Bots here again. Choose Run Bots on this Mac to open them again.'

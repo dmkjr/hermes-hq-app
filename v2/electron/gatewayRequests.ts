@@ -22,6 +22,8 @@ export type RequestGateway = {
   /** Unique among the saved gateways. */
   name: string
   openClaw: boolean
+  /** HQ runs these Bots itself. */
+  hq?: boolean
   /** Connected already. The card never wakes or connects a gateway by itself. */
   online: boolean
   /** Chats its Bots list already marks as waiting. */
@@ -55,6 +57,7 @@ type Held = {
   id: string
   client: Client
   openClaw: boolean
+  hq?: boolean
   items: Item[]
   readAt: number
   ok: boolean
@@ -83,7 +86,7 @@ const maxArrived = 200
 
 /** Refusals that Hermes or this app gives before anything is settled. */
 const refused =
-  /changed|expired|no longer pending|no longer open|not accept this answer|Reconnect|Choose an available decision|already resolved|Review this question|needs the whole answer|respond in OpenClaw/i
+  /changed|expired|no longer pending|no longer open|not accept this answer|Reconnect|Choose an available decision|already resolved|Review this question|needs the whole answer|respond in OpenClaw|Already (allowed|declined) on|You replied instead|The reply was stopped/i
 
 const answerable = (q: Question) =>
   !q.operation && (q.type === 'approval' || (q.type === 'clarify' && (!q.rpc || !!q.questions?.length)))
@@ -99,6 +102,7 @@ function shown(q: Question, ticket: string, openClaw: boolean, sent: boolean): Q
     rpc: q.rpc,
     title: q.title,
     detail: q.detail,
+    notes: q.notes,
     toolExplanation: q.toolExplanation,
     context: approval ? q.context : undefined,
     approval: q.approval,
@@ -351,6 +355,7 @@ export class GatewayRequests {
       id: g.id,
       client,
       openClaw: g.openClaw,
+      hq: g.hq,
       items: [],
       arrived: [],
       arrivedKeys: new Set(),
@@ -374,7 +379,8 @@ export class GatewayRequests {
       held.items = []
       this.source.changed()
       return
-    } else if (event.kind === 'request') {
+    } else if (held.hq && event.kind === 'clawChange' && event.page === 'attention') held.stale = true
+    else if (event.kind === 'request') {
       const frame = event.request.frame
       const key = event.sid + '\u0000' + (frame ?? '')
       if (!held.arrivedKeys.has(key)) {
@@ -494,7 +500,8 @@ export class GatewayRequests {
     const base = { profile, bot, since: this.now() }
     if (!chat?.sid)
       return [{ ...base, sid, ticket: this.known(held, profile, sid) ?? randomUUID() }]
-    if (chat.archived || !ordinaryChat({ id: chat.sid, session_id: chat.storedId, source: chat.source })) return []
+    // HQ names every chat that waits, so a schedule's own chat belongs here too.
+    if (chat.archived || (!held.hq && !ordinaryChat({ id: chat.sid, session_id: chat.storedId, source: chat.source }))) return []
     const rows = chat.prompts.map((prompt): Item => {
       const review = promptReview(prompt)
       const same = held.items.find(
@@ -551,6 +558,7 @@ export class GatewayRequests {
           bot: item.bot,
           sid: item.sid,
           openClaw: g.openClaw,
+          ...(g.hq && { hq: true }),
           ...(own ? { blocked: 'window' as const } : locked ? { blocked: 'gateway' as const } : item.readOnly ? { blocked: 'chat' as const } : {}),
           ...(q && answerable(q) ? { question: shown(q, item.ticket, g.openClaw, sent) } : q ? { ownChat: true } : {}),
         })

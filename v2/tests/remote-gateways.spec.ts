@@ -163,7 +163,7 @@ test('More → Gateways signs into a separate HQ chat and preserves the local dr
     await expect(selected).toContainText('Connected')
     const account = await remote.evaluate(() => window.hq.call('gatewayList', undefined))
     expect(account.active).toBeTruthy()
-    expect(account.gateways).toEqual([{ id: account.active, name: 'Studio', base }])
+    expect(account.gateways).toEqual([{ id: account.active, name: 'Studio', base, open: true }])
     await button(remote, 'Sign in again').click()
     await expect(remote.getByLabel('Gateway address')).toHaveValue(base)
     await remote.keyboard.press('Escape')

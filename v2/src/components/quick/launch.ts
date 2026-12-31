@@ -4,7 +4,7 @@ import { commandInput, commandRefusal, resolveCommand } from '../../shared/herme
 import { needsReview } from '../../shared/commandPlan'
 import { saveCommand } from '../../shared/transcript'
 import {hasSessionDraft} from '../../sessionActions'
-import {canUseMicrophone,isRemote,isOpenClaw} from '../../shared/availability'
+import {canUseMicrophone,isHQ,isRemote,isOpenClaw} from '../../shared/availability'
 import {jobKey,quickPageOf,routineIssue,stepIssue,tag,verifiedLink,type QuickAction,type QuickStep} from '../../shared/quickActions'
 import {openPage,pageAvailable} from './pages'
 import {tilePage} from '../../shared/tiles'
@@ -104,7 +104,7 @@ export function verifyFavorite(action:QuickAction){
 export function verifyDelivery(profile:string){
  const chat=get().threads[keyFor(profile)]
  if(chat?.rows.some(m=>m.delivery==='unknown'))throw Error('Delivery unconfirmed. Check the original chat before sending again.')
- if(chat?.held||chat?.queued.length)throw Error('Finish the pending turn in this chat before sending.')
+ if(!isHQ(get().host)&&(chat?.held||chat?.queued.length))throw Error('Finish the pending turn in this chat before sending.')
 }
 
 async function runCommand(profile:string,command:string,check:()=>void,final:boolean) {

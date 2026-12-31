@@ -36,6 +36,10 @@
         "mac": "If HQ already shows your local Bots, carry on. Otherwise choose Start Hermes, or Try again if you started it elsewhere. Local Hermes and an address pointing to a different computer can show different Bots."
       },
       {
+        "label": "Bots without a gateway",
+        "mac": "Choose Run Bots on this Mac on Welcome or in More → Gateways. Pick Claude Code, Codex, a local model or an API key, name the Bot and create it. Its chats and files stay on this Mac, and it works while HQ is open. More → Memory shows what it noted and what you tell every Bot about you. More → Skills holds steps your Bots follow."
+      },
+      {
         "label": "Hermes at an address",
         "text": "On Welcome, choose I have an address. Enter the same HTTPS address and port you used before, then sign in with the same account. If you used a private network, reconnect to it first. Keep the host awake."
       },
@@ -172,7 +176,7 @@
       },
       {
         "label": "While a reply is running",
-        "mac": "Check Send while replying in Typing & shortcuts. Queue waits. Steer redirects the current reply. Auto can start background work. Use Cancel on a waiting message to remove just that item.",
+        "mac": "Write to a Bot that HQ runs whenever you like. It reads your message as soon as it can. With other Bots, check Send while replying in Typing & shortcuts. Queue waits. Steer redirects the current reply. Auto can start background work. Use Cancel on a waiting message to remove just that item.",
         "mobile": "A waiting bubble is still queued. Use Cancel on that bubble if you change your mind. Stopping a running reply is a separate action. Check what already happened before requesting it again."
       },
       {
@@ -192,7 +196,7 @@
       },
       {
         "label": "Pick the right list",
-        "mac": "On Hermes, More → Tasks is the shared to-do list. Kanban is a separate board. Memory opens notes and appears on Local Hermes only. A remote gateway shows Tasks when its HQ Tasks add-on is installed. OpenClaw has its own work tools, such as Workboard.",
+        "mac": "On Hermes, More → Tasks is the shared to-do list. Kanban is a separate board. Memory opens notes. It appears on Local Hermes and for Bots that HQ runs. A remote gateway shows Tasks when its HQ Tasks add-on is installed. OpenClaw has its own work tools, such as Workboard.",
         "mobile": "On Hermes, More → Tasks opens the shared to-do list. Kanban keeps separate boards. OpenClaw has its own work tools, such as Workboard. The gateway and your access determine what you see."
       },
       {

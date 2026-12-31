@@ -16,7 +16,7 @@ import {
 import type { ClawSessionInfo } from '../shared/clawSession'
 import { snoozeTimes } from '../shared/clawSession'
 import { clawFacts, snoozedUntil } from '../shared/clawSessionList'
-import { canOpenAgent } from '../shared/availability'
+import { canOpenAgent, isHQ } from '../shared/availability'
 import { errorText, storedId } from '../shared/identity'
 import { protectedChat } from '../shared/sessionReview'
 import type { Bot, Thread } from '../shared/types'
@@ -350,8 +350,12 @@ function ConfirmSession({ target, name, close }: { target: Asked; name: string; 
         <p>
           {uiText(
             reset
-              ? 'This clears the session’s conversation context on your OpenClaw gateway so you can start fresh.'
-              : 'This removes the chat and its history from your OpenClaw gateway. You can’t undo this.',
+              ? isHQ(get().host)
+                ? 'This clears the conversation so you can start fresh. The Bot’s notes and files stay.'
+                : 'This clears the session’s conversation context on your OpenClaw gateway so you can start fresh.'
+              : isHQ(get().host)
+                ? 'This removes the chat and its history from this Mac. You can’t undo this.'
+                : 'This removes the chat and its history from your OpenClaw gateway. You can’t undo this.',
           )}
         </p>
         {error && (

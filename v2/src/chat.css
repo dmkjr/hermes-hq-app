@@ -1022,6 +1022,28 @@ button.working-indicator:hover,
 .prompt pre {
   max-height: 16vh;
 }
+.prompt pre.part {
+  max-height: 10vh;
+}
+/* A skill is read before it is allowed, so more of it shows at once. */
+.prompt pre.words {
+  max-height: 24vh;
+  font-family: inherit;
+  font-size: var(--type-body);
+}
+/* The card scrolls instead, so its buttons come after the end of the text. */
+.prompt pre.words.open,
+.prompt pre.open {
+  max-height: none;
+}
+.prompt-more {
+  margin-block: 4px 6px;
+}
+.prompt-note {
+  display: block;
+  margin-block: 4px;
+  color: var(--muted);
+}
 .queue {
   padding: 6px 12px;
   color: var(--muted);
@@ -1554,6 +1576,9 @@ button.working-indicator:hover,
 .device-request {max-height:min(62vh, 460px)}
 .device-request > small {display:block; margin-top:var(--gap-compact)}
 .device-request .prompt-options {position:sticky; bottom:-14px; margin-block:0 -14px; padding-block:var(--gap-compact) 14px; background:inherit}
+/* A request of HQ's own Bots names a file and shows what changes. In a short window that scrolls and the buttons stay. */
+.hq-request {max-height:min(62vh, 460px)}
+.hq-request .prompt-options {position:sticky; z-index:1; bottom:-14px; margin-block:0 -14px; padding-block:var(--gap-compact) 14px; background:inherit}
 
 .room-info .dialog-body { overflow-wrap:anywhere }
 .group-photo { display:flex; align-items:center; gap:var(--gap-compact); margin-bottom:var(--gap-compact) }

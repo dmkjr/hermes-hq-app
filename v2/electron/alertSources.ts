@@ -192,29 +192,8 @@ export function clawAlerts(
       return changed()
     }
     if (name === 'sessions.changed') return changed()
-    const asks = /^(?:(?:exec|plugin|openclaw)\.approval|question)\.(requested|removed|resolved)$/.exec(name)
-    if (!asks && name !== 'session.approval') return
-    const over = asks ? asks[1] !== 'requested' : payload.phase === 'terminal'
-    if (name.startsWith('question.')) {
-      const id = 'question:' + string(payload.id)
-      return over ? settled(id) : ask(id, string(payload.sessionKey), clawQuestion(id, payload))
-    }
-    const item = asks ? payload : record(payload.approval)
-    const from = asks ? name.split('.')[0] : string(item.kind)
-    const family =
-      from === 'plugin' ? 'plugin' : from === 'openclaw' || from === 'system-agent' ? 'system-agent' : 'exec'
-    const info = decisionInfo(item, family)
-    const id = family + ':' + info.id
-    if (over) return settled(id)
-    if (info.invalid || info.expired) return
-    ask(id, info.sid || string(payload.sessionKey), {
-      id,
-      type: 'approval',
-      generation: 0,
-      expiresAt: info.expiresAt || undefined,
-      title: info.title,
-      detail: info.command,
-    })
+    const event = askedEvent(name, payload)
+    if (event) event.over ? settled(event.id) : ask(event.id, event.sid, event.question)
   }
   const ask = (id: string, sid: string, question: Question | undefined) => {
     const bot = bots.find((b) => b.session === sid || sid.startsWith('agent:' + b.id + ':'))
@@ -246,6 +225,38 @@ export function clawAlerts(
       rosterDirty = true
     },
     close: () => chat.close(),
+  }
+}
+type AskedEvent = { id: string; over: true } | { id: string; over: false; sid: string; question?: Question }
+/** What an event says about a request: that it waits for the person, or that it is over. */
+export function askedEvent(name: string, payload: Record<string, unknown>): AskedEvent | undefined {
+  const asks = /^(?:(?:exec|plugin|openclaw)\.approval|question)\.(requested|removed|resolved)$/.exec(name)
+  if (!asks && name !== 'session.approval') return
+  const over = asks ? asks[1] !== 'requested' : payload.phase === 'terminal'
+  if (name.startsWith('question.')) {
+    const id = 'question:' + string(payload.id)
+    return over ? { id, over } : { id, over, sid: string(payload.sessionKey), question: clawQuestion(id, payload) }
+  }
+  const item = asks ? payload : record(payload.approval)
+  const from = asks ? name.split('.')[0] : string(item.kind)
+  const family =
+    from === 'plugin' ? 'plugin' : from === 'openclaw' || from === 'system-agent' ? 'system-agent' : 'exec'
+  const info = decisionInfo(item, family)
+  const id = family + ':' + info.id
+  if (over) return { id, over }
+  if (info.invalid || info.expired) return
+  return {
+    id,
+    over,
+    sid: info.sid || string(payload.sessionKey),
+    question: {
+      id,
+      type: 'approval',
+      generation: 0,
+      expiresAt: info.expiresAt || undefined,
+      title: info.title,
+      detail: info.command,
+    },
   }
 }
 function clawQuestion(id: string, payload: Record<string, unknown>): Question | undefined {

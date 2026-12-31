@@ -74,6 +74,8 @@ export function openChat(p: Page, d: Data, method = 'sessions.list') {
   const agent = agentOf(d),
     key = keyOf(d)
   if (!p.host.chat || !agent || !sessionOf(key, agent)) return
+  // Looking at a chat changes nothing, so there is nothing to review first.
+  if (p.host.hq) return p.can(method) && p.here('Open conversation', () => p.host.chat!(agent, key))
   return p.edit(
     'Open conversation',
     method,

@@ -18,6 +18,18 @@ def swift_literals(text):
     return {re.sub(r'\\u\{([0-9A-Fa-f]{1,6})\}', lambda m: chr(int(m[1], 16)), value) for value in found}
 
 
+def mac_sentences(catalog):
+    """What HQ on a Mac says to a phone: whole sentences in English, which the phone shows in its own language."""
+    said = set()
+    for path in (BASE / 'electron/hqHost').rglob('*.ts'):
+        for match in re.finditer(r"""//.*|'((?:\\.|[^'\\\n])*)'|"((?:\\.|[^"\\\n])*)\"""", path.read_text()):
+            text = (match[1] or match[2] or '').replace("\\'", "'")
+            if ' ' in text:
+                said.add(text)
+    # phoneRules names the button in these notes as the phone does.
+    return {key for key in catalog if key.replace('“Allow in This Chat”', '“Allow in this chat”') in said}
+
+
 def strings_entry(key, value):
     return json.dumps(key, ensure_ascii=False) + ' = ' + json.dumps(value, ensure_ascii=False) + ';'
 
@@ -26,12 +38,18 @@ def write_strings(src):
     catalog = json.loads((BASE / 'src/shared/chinese.json').read_text())
     permissions = json.loads((BASE / 'native/localized-permissions.json').read_text())
     plist = (src / 'App/Info.plist').read_text()
+    # With Bots from the person's own Mac switched on, the prompts name them too (own_bots in workspace.py).
+    for key, (english, *pair) in json.loads((BASE / 'native/own-bots-permissions.json').read_text()).items():
+        if f'<key>{key}</key><string>{english}</string>' in plist:
+            permissions[key] = pair
     # Include literals from shared models as well as screens. Formatted SwiftUI
     # strings use placeholders in the table in place of interpolated names and counts.
     literals = set()
     for folder in ('App', 'HermesKit', 'Shared'):
         for path in (src / folder).rglob('*.swift'):
             literals.update(swift_literals(path.read_text()))
+    if (src / 'HermesKit/HQMac').is_dir():
+        literals |= mac_sentences(catalog)
     for index, locale in enumerate(('zh-Hans', 'zh-Hant')):
         folder = src / 'App/Resources' / (locale + '.lproj')
         folder.mkdir(exist_ok=True)

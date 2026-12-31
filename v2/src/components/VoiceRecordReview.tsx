@@ -2,6 +2,7 @@ import { uiText } from '../shared/localization'
 import { errorWords } from '../shared/errorWords'
 import { useRef, useState } from 'react'
 import { ChevronDown } from 'lucide-react'
+import { isHQ } from '../shared/availability'
 import { get, send, useHQ } from '../store'
 import type { VoiceRecord } from '../shared/voiceRecord'
 import type { Bot, Receipt } from '../shared/types'
@@ -44,12 +45,13 @@ export function VoiceRecordReview({
       s.host?.readOnly ||
       thread.readonly ||
       thread.archived ||
-      thread.running ||
+      (!isHQ(s.host) &&
+        (thread.running ||
+          thread.held ||
+          thread.submitting ||
+          thread.queued.length > 0 ||
+          thread.prompts.length > 0)) ||
       thread.branch ||
-      thread.held ||
-      thread.submitting ||
-      thread.queued.length ||
-      thread.prompts.length ||
       thread.loading ||
       thread.cachedAt ||
       thread.error ||

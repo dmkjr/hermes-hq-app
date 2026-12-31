@@ -264,6 +264,14 @@
   .welcome-scroll {
     padding: 16px 20px;
   }
+  /* Up to four choices fit here once only the first keeps its second line. */
+  .welcome-choice:nth-child(n+2) small {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
   .welcome-choice {
     padding: 8px 10px;
   }

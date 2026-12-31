@@ -3,7 +3,7 @@ import { get, pref, toast, useHQ } from './store'
 import { wallpaper, type Place, type Wallpapers } from './shared/wallpaper'
 import { drawnBackdrop, type Backdrop } from './shared/backdrops'
 import { desktopKey } from './shared/macTheme'
-import { isOpenClaw } from './shared/availability'
+import { clawLook } from './shared/availability'
 import { wallpaperURL } from './wallpaperArt'
 import './wallpaper.css'
 
@@ -141,7 +141,7 @@ function useBuiltIn(place: Place, preset: Backdrop | undefined, color: string | 
 }
 /** OpenClaw's desktop look draws its own lines behind chats, as on the iPhone. */
 export const useContourLines = () =>
-  useHQ((s) => isOpenClaw(s.host) && s.prefs.appearance[desktopKey] === true)
+  useHQ((s) => clawLook(s.host) && s.prefs.appearance[desktopKey] === true)
 
 export function useWallpapers() {
   const lines = useContourLines()

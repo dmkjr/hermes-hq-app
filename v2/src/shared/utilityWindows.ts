@@ -12,7 +12,7 @@ export type WindowView =
   | { kind: 'tasks'; task?: string; taskView?: Workspace['taskView'] }
   | ({ kind: 'file' } & Required<Pick<State, 'preview' | 'viewer'>> & Pick<State, 'fileSource'>)
 export type UtilityLaunch = WindowView & { profile: string; bots: Bot[] }
-export type GatewayEntry = 'add' | 'ssh' | 'cloud' | 'cloud-agent' | 'openclaw'
+export type GatewayEntry = 'add' | 'ssh' | 'cloud' | 'cloud-agent' | 'openclaw' | 'hq'
 export type UtilityIntent =
   | { type: 'chat'; profile: string; sid?: string; note?: string }
   | { type: 'computer'; profile:string; setup?: boolean }

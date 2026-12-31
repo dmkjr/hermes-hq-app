@@ -114,7 +114,7 @@ export class Outbox {
     if (q.action === 'add') this.add(q)
     else if (q.action === 'pause' || q.action === 'resume') {
       for (const item of this.list())
-        if (item.profile === q.profile && item.key === q.key)
+        if (item.profile === q.profile && item.key === q.key && (q.id === undefined || item.id === q.id))
           if (q.action === 'resume') this.active.add(item.id)
           else this.active.delete(item.id)
     } else {

@@ -2,7 +2,7 @@ import { uiText } from '../shared/localization'
 import { useEffect, useId, useState, type KeyboardEvent, type RefObject } from 'react'
 import type { Thread } from '../shared/types'
 import { builtIns, commandOptions, type ClawCommand } from '../shared/clawCommands'
-import { canOpenAgent } from '../shared/availability'
+import { canOpenAgent, isHQ } from '../shared/availability'
 import { gatewayScope } from '../sessionReads'
 import { get, interrupt, modal, newChat, openAgent, setDraft, toast, useHQ } from '../store'
 import { Dialog, Row, Section, Spinner } from './ui'
@@ -21,6 +21,7 @@ function Catalog({
   close: () => void
   choose: (name: string) => void
 }) {
+  const hq = useHQ((s) => isHQ(s.host))
   const [query, filter] = useState('')
   const groups = new Map<string, ClawCommand[]>()
   for (const item of items) {
@@ -35,7 +36,7 @@ function Catalog({
     groups.get(item.category)!.push(item)
   }
   return (
-    <Dialog label={uiText("OpenClaw commands")} header onClose={close}>
+    <Dialog label={uiText(hq ? "Chat commands" : "OpenClaw commands")} header onClose={close}>
       <div className="claw-catalog">
         <label className="search-field">
           <input
@@ -149,6 +150,10 @@ export function runClawCommand(
     case '/reset':
     case '/clear':
       opts.expand('')
+      if (isHQ(state.host)) {
+        toast(uiText('Start a new chat with /new to start fresh. Notes your Bot saved stay.'))
+        return true
+      }
       if (!opts.t.sid) toast('Start a conversation first.')
       else if (!canOpenAgent(state.host, 'system', 'sessionWorkspace/' + opts.t.sid))
         toast('Session workspace isn’t available for this chat.')
@@ -170,6 +175,7 @@ export function useClawCommands(
   online: boolean,
 ) {
   const id = useId()
+  const hq = useHQ((s) => isHQ(s.host))
   const owner = useHQ((s) => gatewayScope(s.host, s.gatewayTabs?.id))
   const scope = owner + '\u001f' + key + '\u001f' + (t.sid || '')
   const [expanded, expand] = useState('')
@@ -181,7 +187,8 @@ export function useClawCommands(
   const viewing = enabled && expanded === scope
   const draft = eligible && t.draft.startsWith('/') && !/[\n\r]/.test(t.draft) ? t.draft : ''
   const parsed = enabled ? classifyClawCommand(t.draft) : undefined
-  const requested = enabled && online && !!(viewing || draft)
+  // HQ's own Bots have no commands beyond the ones built in.
+  const requested = enabled && online && !hq && !!(viewing || draft)
   useEffect(() => {
     if (!requested) {
       save(undefined)
@@ -209,7 +216,9 @@ export function useClawCommands(
     expand('')
   }, [scope])
   const loaded = data?.scope === scope ? data : undefined
-  const items = loaded ? [...builtIns, ...loaded.items] : builtIns
+  // Side Chat belongs to an OpenClaw gateway.
+  const own = hq ? builtIns.filter((item) => item.name !== '/btw') : builtIns
+  const items = loaded ? [...own, ...loaded.items] : own
   const options = !viewing && draft && draft !== hidden ? commandOptions(items, draft) : []
   const index = position < options.length ? position : -1
   const active = index >= 0 ? id + '-' + index : undefined
@@ -292,7 +301,7 @@ export function useClawCommands(
       ? { 'aria-controls': id, 'aria-activedescendant': active, 'aria-autocomplete': 'list' as const }
       : {},
     list: options.length > 0 && (
-      <div id={id} className="mention-list claw-command-list" role="listbox" aria-label={uiText("OpenClaw commands")}>
+      <div id={id} className="mention-list claw-command-list" role="listbox" aria-label={uiText(hq ? "Chat commands" : "OpenClaw commands")}>
         {options.map((o, i) => (
           <button
             key={i}

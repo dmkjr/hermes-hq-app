@@ -11,6 +11,8 @@ export type GatewayRequest = {
   bot: string
   sid: string
   openClaw: boolean
+  /** HQ runs this Bot itself. */
+  hq?: boolean
   /** Nothing can be answered here: this window, that gateway, or only that chat, is read-only. */
   blocked?: 'window' | 'gateway' | 'chat'
   /** Absent when its words are not known here, or when it must be answered in its own chat. */

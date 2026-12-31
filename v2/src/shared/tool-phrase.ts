@@ -63,6 +63,21 @@ const phrases: Record<string, string> = {
   session_status: 'checking this chat',
   subagents: 'checking on helpers',
   update_plan: 'updating the plan',
+  run_command: 'running a command',
+  list_files: 'looking through files',
+  fetch_page: 'reading a page',
+  ask_person: 'asking you something',
+  askuserquestion: 'asking you something',
+  remember: 'saving a note',
+  forget: 'removing a note',
+  use_skill: 'using a skill',
+  read_skill_file: 'reading a file of a skill',
+  save_skill: 'saving a skill',
+  search_chats: 'searching its chats',
+  read_chat: 'reading an earlier chat',
+  schedule_list: 'checking its schedules',
+  schedule_add: 'adding a schedule',
+  schedule_remove: 'deleting a schedule',
 }
 
 // Hermes names first, then OpenClaw's.
@@ -73,6 +88,7 @@ const fileVerbs: Record<string, string> = {
   read: 'reading',
   write: 'writing',
   edit: 'editing',
+  edit_file: 'editing',
 }
 
 function argumentsOf(raw: unknown): Record<string, unknown> {

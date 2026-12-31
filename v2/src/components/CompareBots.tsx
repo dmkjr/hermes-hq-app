@@ -1,6 +1,7 @@
 import { uiText } from '../shared/localization'
 import { useLayoutEffect, useRef, useState } from 'react'
 import type { Bot } from '../shared/types'
+import { isHQ } from '../shared/availability'
 import { useHQ } from '../store'
 import { Dialog, Feedback, Row, Section, useResource } from './ui'
 import { Face } from './Face'
@@ -45,6 +46,7 @@ function Values({ items }: { items?: string[] }) {
   )
 }
 function Comparison({ bots, back }: { bots: [Bot, Bot]; back: () => void }) {
+  const hq = useHQ((s) => isHQ(s.host))
   const ref = useRef<HTMLButtonElement>(null)
   useLayoutEffect(() => ref.current?.focus(), [])
   const result = useResource(
@@ -90,7 +92,7 @@ function Comparison({ bots, back }: { bots: [Bot, Bot]; back: () => void }) {
               {bots.map((bot, i) => (
                 <td key={bot.id}>
                   {info[i].model || bot.model || uiText("Default")}
-                  <small>{info[i].provider || bot.provider}</small>
+                  {!hq && <small>{info[i].provider || bot.provider}</small>}
                 </td>
               ))}
             </tr>

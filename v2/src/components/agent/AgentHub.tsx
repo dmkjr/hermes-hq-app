@@ -37,7 +37,7 @@ import { pinIcon } from '../NavigationIcon'
 import { configurationIcon, preferenceIcons } from '../SettingsIcons'
 import { SettingsFinder, type Destination } from './SettingsFinder'
 import { ClawSections } from './ClawSections'
-import { canOpenAgent, canOpenPreference, isOpenClaw, isRemote } from '../../shared/availability'
+import { canOpenAgent, canOpenPreference, isHQ, isOpenClaw, isRemote } from '../../shared/availability'
 import type { Bot, Thread } from '../../shared/types'
 import { DetachButton, useUtilityEdits } from '../../utilityWindows'
 import { Button, Dialog } from '../ui'
@@ -48,6 +48,7 @@ import { ConfigView, Review, SaveBar, useConfig } from './Config'
 import { Console, Memories, TaskBoard } from './Workspace'
 import { isSetupArea, modelAreas } from '../../shared/modelSetup'
 import { AgentFeatures } from './Features'
+import { HQModels } from '../HQSetup'
 import { SettingsGateways } from '../Gateways'
 import '../../agent.css'
 
@@ -73,6 +74,7 @@ const sections = [
       tab('Notifications'),
       tab('Voice & microphone'),
       tab('Device Access'),
+      tab('Phones'),
       tab('Backup & recovery'),
       tab('About HQ Bot'),
     ],
@@ -172,12 +174,13 @@ export default function AgentHub({ bot, t, local = false }: { bot: Bot; t?: Thre
   const reviewOpen = review && dirty
   const host = useHQ((s) => s.host)
   const remote = isRemote(host)
+  const hq = !local && isHQ(host)
   const groups = local
     ? recovery
     : sections
         .map((group) => ({
           ...group,
-          name: isOpenClaw(host) && group.name === 'Hermes services' ? 'OpenClaw' : group.name,
+          name: isOpenClaw(host) && group.name === 'Hermes services' ? (hq ? 'HQ' : 'OpenClaw') : group.name,
           items: group.items
             .filter(({ route }) =>
               route.page === 'preferences'
@@ -185,6 +188,7 @@ export default function AgentHub({ bot, t, local = false }: { bot: Bot; t?: Thre
                 : canOpenAgent(host, route.page, route.query),
             )
             .map((item) => {
+              if (hq && item.route.page === 'model') return { ...item, name: 'Models & keys' }
               if (!remote) return item
               if (item.route.page === 'system')
                 return { ...item, name: isOpenClaw(host) ? 'OpenClaw tools' : 'System status' }
@@ -196,7 +200,7 @@ export default function AgentHub({ bot, t, local = false }: { bot: Bot; t?: Thre
             }),
         }))
         .filter((group) => group.items.length)
-  if (isOpenClaw(host) && !local) {
+  if (isOpenClaw(host) && !hq && !local) {
     for (const { group, entries } of nativeGroups) {
       if (group !== 'OpenClaw · Agent' && group !== 'OpenClaw · Gateway') continue
       groups.push({
@@ -445,7 +449,7 @@ export default function AgentHub({ bot, t, local = false }: { bot: Bot; t?: Thre
       {groups.map((group) => (
         <div key={group.name} role="group" aria-label={uiText(group.name)}>
           {group.name !== 'Bot' && <small>{uiText(group.name)}</small>}
-          {(local || group.name === 'Bot' || group.name === 'OpenClaw') && (
+          {(local || group.name === 'Bot' || group.name === 'OpenClaw' || group.name === 'HQ') && (
             <label className="agent-target" title={'Editing @' + bot.id}>
               <Face bot={bot} size={29} />
               <span>
@@ -454,7 +458,7 @@ export default function AgentHub({ bot, t, local = false }: { bot: Bot; t?: Thre
               </span>
               <ChevronDown size={14} />
               <select
-                aria-label={isOpenClaw(host) ? uiText("OpenClaw agent") : uiText("Hermes profile")}
+                aria-label={hq ? uiText("Bot") : isOpenClaw(host) ? uiText("OpenClaw agent") : uiText("Hermes profile")}
                 value={bot.id}
                 disabled={config.saving}
                 onChange={(e) => changeProfile(e.target.value)}
@@ -615,6 +619,8 @@ export default function AgentHub({ bot, t, local = false }: { bot: Bot; t?: Thre
                   protect={protect}
                   go={go}
                 />
+              ) : route.page === 'model' && hq ? (
+                <HQModels />
               ) : route.page === 'console' ? (
                 <Console {...props} key={route.query} />
               ) : route.page === 'memory' ? (

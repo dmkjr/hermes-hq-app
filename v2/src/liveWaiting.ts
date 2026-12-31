@@ -116,7 +116,8 @@ export function useWaitingReads(active: boolean, scope: string, initialDelay = W
       plan()
     }
     const off = window.hq.listen((event) => {
-      if (event.kind !== 'refresh' || event.rooms || event.jobs || event.tasks || event.projects) return
+      const asked = event.kind === 'clawChange' && event.page === 'attention'
+      if (!asked && (event.kind !== 'refresh' || event.rooms || event.jobs || event.tasks || event.projects)) return
       dirty = true
       if (!windowHidden()) plan()
     })

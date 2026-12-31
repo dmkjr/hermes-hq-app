@@ -143,11 +143,11 @@ export function ChatStarters({ bot, thread, first, session }: { bot: Bot; thread
   }
   return (
     <div className="chat-starters" role="group" aria-label={uiText("Start with a draft")}>
-      {first && <button className="secondary" onClick={() => insert('What can you help me with?')}>{uiText("Draft a first question")}</button>}
+      {first && <button className="secondary" onClick={() => insert(uiText('What can you help me with?'))}>{uiText("Draft a first question")}</button>}
       {suggestions.map(({ title, draft }) => {
         const Icon = sessionTips.get(title) ?? FileText
-        return <button key={title} className="pill small" title={draft} onClick={() => insert(draft)}>
-          {session && <Icon size={16} aria-hidden="true" />}{title}
+        return <button key={title} className="pill small" title={uiText(draft)} onClick={() => insert(uiText(draft))}>
+          {session && <Icon size={16} aria-hidden="true" />}{uiText(title)}
         </button>
       })}
     </div>

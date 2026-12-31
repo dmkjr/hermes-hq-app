@@ -80,7 +80,7 @@ export type GatewayPresence = {state:'online'|'offline'|'connecting'|'closed'; b
   hidden?:GatewayBot[]
   /** Offline because its saved sign-in no longer works. */
   signedOut?:boolean}
-export type GatewaySection = GatewayPresence & {id:string; name:string; engine?: 'openclaw'; background?: boolean; sleeping?: boolean}
+export type GatewaySection = GatewayPresence & {id:string; name:string; engine?: 'openclaw'; harness?: 'hq'; background?: boolean; sleeping?: boolean}
 export type BrowseSection = Omit<GatewaySection, 'bots' | 'hidden'> & {row:string; bots:(GatewayBot & {row:string})[]}
 export type BrowseRequest = {view:string; action:'start'|'refresh'|'stop'|'open'; row?:string}
 export type BrowseResult = {sections?:BrowseSection[]; local?:{profile:string; sid?:string}}

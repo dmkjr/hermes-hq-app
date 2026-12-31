@@ -62,7 +62,7 @@ test('Saved v1 Open Bot and Memo reach only the explicitly reselected Studio cha
       await fakeInput(remote)
       await remote.locator('#composer').fill('Studio draft')
       const { active, gateways } = await remote.evaluate(() => window.hq.call('gatewayList', undefined))
-      expect(gateways).toEqual([{ id: active, name: 'Studio', base }])
+      expect(gateways).toEqual([{ id: active, name: 'Studio', base, open: true }])
       for (const row of legacy.defaults['dispatch.voice.bots']) expect(row.account).toBe(base + '\nnous:42')
       const selection = (profile: string, user = '42') => {
         const identity = JSON.stringify([active, base, { user, provider: 'nous' }])

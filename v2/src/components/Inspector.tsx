@@ -45,7 +45,7 @@ import { openWork } from '../rail'
 import { ClawRoomRow, useClawRoom } from './ClawRoom'
 import type { ClawSection } from '../shared/clawSections'
 import { workRoute } from '../shared/gatewayActions'
-import { canOpenAgent, isOpenClaw, isRemote } from '../shared/availability'
+import { canOpenAgent, isHQ, isOpenClaw, isRemote } from '../shared/availability'
 import { BrowserProfileRow } from './BrowserProfileRow'
 import {DisplayHistory} from './DisplayHistory'
 import { CloudScreen } from './CloudScreen'
@@ -79,6 +79,7 @@ export function Editable({
 }) {
   const [editing, edit] = useState(false)
   const sharedName = useHQ(s=>isOpenClaw(s.host) && field === 'name')
+  const hq = useHQ(s=>isHQ(s.host))
   const readOnly = useHQ(s=>isOpenClaw(s.host)
     ? sharedName && (!!s.host?.readOnly || !s.host?.clawCatalogs?.identity)
     : !!s.host?.readOnly)
@@ -97,7 +98,7 @@ export function Editable({
       saving(false)
     }
   }
-  const label = uiText(bot.members ? 'Rename group' : sharedName ? 'Rename Bot on OpenClaw' : field === 'name' ? 'Rename Bot' : 'Change description')
+  const label = uiText(bot.members ? 'Rename group' : sharedName && !hq ? 'Rename Bot on OpenClaw' : field === 'name' ? 'Rename Bot' : 'Change description')
   if (!editing || readOnly)
     return (
       <button
@@ -377,6 +378,7 @@ function Activity({ bot, t }: { bot: Bot; t: Thread }) {
   const canGroup=useHQ(s=>s.status==='online'&&!s.host?.readOnly)
   const groups=useHQ(s=>s.bots).filter(b=>b.members?.includes(bot.id)&&!b.hidden)
   const host = useHQ(s=>s.host)
+  const ownHQ = isHQ(host)
   // OpenClaw keeps these on the gateway. A connection lists only what it may open.
   const places = (list: typeof clawBotPlaces) => !claw ? [] : list
     .filter(([section]) => canOpenAgent(host, 'system', section))
@@ -416,7 +418,7 @@ function Activity({ bot, t }: { bot: Bot; t: Thread }) {
     <>
       {t.running && (
         <Section title={uiText("In progress")}>
-          {recent.length ? (
+          {recent.length && !(ownHQ && t.prompts.length) ? (
             recent.map((m) => (
               <Row key={m.id} right={<Spinner size={14} />}>
                 {m.text}

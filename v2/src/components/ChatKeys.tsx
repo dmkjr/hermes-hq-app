@@ -4,6 +4,7 @@ import { DefaultFolder } from './DefaultFolder'
 import {projectKey} from '../shared/projectChats'
 import {useState} from 'react'
 import {Dialog,Feedback,Row,Section,Select,Toggle,useResource} from './ui'
+import {isHQ} from '../shared/availability'
 import {current,get,guardWorkspace,modal,pref,selectBot,startDraft,toast,useHQ,workProfile,type Preferences} from '../store'
 import {errorText,storedId,sessionCount,mainBotProfile} from '../shared/identity'
 import {readOnlyMessage} from '../shared/readOnly'
@@ -309,7 +310,7 @@ export function RemoveChat({t,deleting}:{t:Thread;deleting:boolean}){
     {result.value&&<p>{[result.value.title||t.title||'Untitled chat',sessionCount(result.value,claw)].filter(Boolean).join(' · ')}</p>}
     {denied?<p role="alert">{uiText("This connection can’t delete chats.")}</p>:
      blocked?<p role="alert">{uiText("Finish pending work and check for unsent messages first.")}</p>:
-     claw&&deleting?<p>{uiText("This removes the chat and its history from your OpenClaw gateway. You can’t undo this.")}</p>:
+     claw&&deleting?<p>{uiText(isHQ(get().host)?"This removes the chat and its history from this Mac. You can’t undo this.":"This removes the chat and its history from your OpenClaw gateway. You can’t undo this.")}</p>:
       <p>{deleting?uiText("The chat will be deleted after eight seconds. You can undo during that time."):uiText("You can restore this chat from Archived in Sessions.")}</p>}
   </div>
  </Dialog>

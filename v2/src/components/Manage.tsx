@@ -31,7 +31,9 @@ import {
 import type { Bot, Inspection } from '../shared/types'
 import { openNative } from '../native'
 import { botActions, workRoute } from '../shared/gatewayActions'
-import { canOpenAgent, isOpenClaw } from '../shared/availability'
+import { canOpenAgent, isHQ, isOpenClaw } from '../shared/availability'
+import { HQBotRows, HQInstructions } from './HQSetup'
+import { HQKnowledgeRows } from './HQKnowledge'
 import { openWork, openWorkRoute } from '../rail'
 import { botStatus } from '../hq/bot-status'
 import { liveStep, presenceOf, usePresence } from '../botPresence'
@@ -389,7 +391,7 @@ function BotPanels({ bot, editor }: { bot: Bot; editor?: ReturnType<typeof useBo
                 <button
                   className="row profile-model"
                   disabled={actions.defaultModel === 'readOnly'}
-                  onClick={() => modal('model', bot.id)}
+                  onClick={() => modal(connections === 'hq' ? 'edit' : 'model', bot.id)}
                 >
                   <span className="manage-mark">
                     {model ? <ProviderMark brand={model.brand} size={21} /> : <Cpu size={21} />}
@@ -397,7 +399,7 @@ function BotPanels({ bot, editor }: { bot: Bot; editor?: ReturnType<typeof useBo
                   <span className="row-body">
                     <small>{uiText("Default model")}{actions.defaultModel === 'readOnly' && ' · Read only'}</small>
                     <span title={model?.id}>
-                      {model?.name || (editor ? 'Use Hermes defaults' : 'Use gateway defaults')}
+                      {model?.name || (editor ? 'Use Hermes defaults' : isHQ(host) ? uiText('No model yet') : 'Use gateway defaults')}
                     </span>
                   </span>
                   {actions.defaultModel !== 'readOnly' && <ChevronRight className="muted" size={16} />}
@@ -421,14 +423,19 @@ function BotPanels({ bot, editor }: { bot: Bot; editor?: ReturnType<typeof useBo
                   </Row>
                 )}
               </Section>
+              {isHQ(host) && !bot.members && <HQBotRows key={bot.id} bot={bot} />}
               {(memory || skills || permissionsRow) && (
                 <Section title={uiText("Knowledge and tools")}>
-                  {memory && (
+                  {isHQ(host) && (
+                    <HQKnowledgeRows key={bot.id} bot={bot} memory={memory && (() => openWorkRoute(memory, bot.id))}
+                      skills={skills && (() => openWorkRoute(skills, bot.id))} />
+                  )}
+                  {memory && !isHQ(host) && (
                     <Row icon={BookOpen} action={() => openWorkRoute(memory, bot.id)}>
                       {uiText("Memory")}
                     </Row>
                   )}
-                  {skills && (
+                  {skills && !isHQ(host) && (
                     <Row
                       icon={Settings2}
                       action={() => openWorkRoute(skills, bot.id)}
@@ -452,6 +459,8 @@ function BotPanels({ bot, editor }: { bot: Bot; editor?: ReturnType<typeof useBo
           {view === 'Instructions' &&
             (editor ? (
               <BotInstructions editor={editor} />
+            ) : actions.instructions === 'hq' ? (
+              <HQInstructions key={bot.id} bot={bot} />
             ) : (
               <OpenClawInstructions key={bot.id} profile={bot.id} access={actions.instructions} />
             ))}
@@ -472,7 +481,7 @@ function BotPanels({ bot, editor }: { bot: Bot; editor?: ReturnType<typeof useBo
               <Section title={uiText("Profile")}>
                 <Row
                   icon={Pencil}
-                  detail={connections === 'gateway' ? uiText(host?.platform === 'darwin' ? "On this Mac" : "On this computer") : undefined}
+                  detail={connections !== 'apps' ? uiText(host?.platform === 'darwin' ? "On this Mac" : "On this computer") : undefined}
                   action={() => modal('edit', bot.id)}
                 >
                   Name and face
@@ -508,6 +517,10 @@ function BotPanels({ bot, editor }: { bot: Bot; editor?: ReturnType<typeof useBo
                 {connections === 'apps' ? (
                   <Row icon={Grid2X2Plus} action={() => modal('apps', bot.id)}>
                     {uiText("Connect apps")}
+                  </Row>
+                ) : connections === 'hq' ? (
+                  <Row icon={Settings2} detail={uiText('What runs your Bots')} action={() => openAgent('model', undefined, bot.id)}>
+                    {uiText('Models & keys')}
                   </Row>
                 ) : (
                   <Row icon={Settings2} detail={host?.gatewayName} action={() => openNative('gateway')}>

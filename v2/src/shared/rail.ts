@@ -2,7 +2,7 @@ import {clawPlaces,desktopGroups,desktopTools} from './clawSections'
 import {isGatewayTool} from './gatewayTools'
 import {workPages,defaultPins,type Destination} from '../workspace'
 import {workRoute} from './gatewayActions'
-import {canOpenAgent,canOpenPreference,isOpenClaw} from './availability'
+import { canOpenAgent, canOpenPreference, isHQ, isOpenClaw } from './availability'
 import {isPluginPage,pluginPageId} from './pluginPages'
 import type {AgentPage} from './agent'
 import type {SettingsTab} from '../store'
@@ -69,7 +69,10 @@ export function defaultRail(host?:HostInfo):Pins {
  return saveRail({ order: ['bots', 'sessions', 'jobs', 'gateway'], hidden: [] })
 }
 
+// What HQ's own Bots have today. Everything else stays out of More, pins and search.
+const hqPlaces=['bots','sessions','gateway','workspace-gateways','settings','config:voice','home']
 export function railAvailable(id:string,host?:HostInfo){
+ if(isHQ(host))return hqPlaces.includes(id)||isDivider(id)||isWork(id)&&['jobs','memory','skills'].includes(id)&&!!workRoute(host,id)
  if(id==='plugin-page.hermes-hq-gbrain')return !isOpenClaw(host)&&!!host?.gbrainProfile&&host.gbrainInstalled?.[host.gbrainProfile]===true
  if(isPluginPage(id))return !isOpenClaw(host)&&!!host?.pluginPages?.some(page=>pluginPageId(page.name)===id)
  if(isSettingsPlace(id)){

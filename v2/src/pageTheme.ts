@@ -1,14 +1,15 @@
 import { useMemo } from 'react'
 import { useMedia } from './components/ui'
 import { pageTheme, type AppLook, type PageTheme } from './shared/pageTheme'
+import { clawLook } from './shared/availability'
 import { get, useHQ, type Preferences } from './store'
 
 type Look = Omit<AppLook, 'dark'>
-const inputs = (prefs: Preferences, engine: string | undefined, system: boolean): Look => ({
+const inputs = (prefs: Preferences, claw: boolean, system: boolean): Look => ({
   appearance: prefs.appearance,
   look: prefs.interfaceStyle?.look,
   corners: prefs.interfaceStyle?.corners,
-  claw: engine === 'openclaw',
+  claw,
   contrast: system || (prefs.appearance['hqn.theme.highContrast'] ?? prefs.chatStyle?.contrast) === true,
 })
 
@@ -22,10 +23,10 @@ export function usePageThemes(): { now: PageTheme; sides: readonly [PageTheme, P
   const appearance = useHQ((s) => s.prefs.appearance)
   const style = useHQ((s) => s.prefs.interfaceStyle)
   const chat = useHQ((s) => s.prefs.chatStyle)
-  const engine = useHQ((s) => s.host?.engine)
+  const claw = useHQ((s) => clawLook(s.host))
   const sides = useMemo(
-    () => bothSides(inputs(get().prefs, engine, contrast)),
-    [contrast, appearance, style, chat, engine],
+    () => bothSides(inputs(get().prefs, claw, contrast)),
+    [contrast, appearance, style, chat, claw],
   )
   return { now: sides[(theme === 'system' ? system : theme === 'dark') ? 1 : 0], sides }
 }
@@ -37,5 +38,5 @@ const bothSides = (look: Look): [PageTheme, PageTheme] => [
 /** The light and dark sides of the app's theme. A desktop widget follows the Mac between them. */
 export function widgetThemes(): [PageTheme, PageTheme] {
   const { prefs, host } = get()
-  return bothSides(inputs(prefs, host?.engine, matchMedia('(prefers-contrast: more)').matches))
+  return bothSides(inputs(prefs, clawLook(host), matchMedia('(prefers-contrast: more)').matches))
 }

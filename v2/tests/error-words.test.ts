@@ -34,6 +34,9 @@ test('names and numbers inside an error stay as they came', () => {
     '发送前请重新附加 notes $& %@.txt。',
   )
   assert.equal(errorWords('Enter a whole number from 1 to 40.', 'zh-Hant'), '請輸入 1 到 40 之間的整數。')
+  // Whoever answers second hears where it was answered. A name that is not known has a sentence of its own.
+  assert.equal(errorWords('Already declined on Otto’s iPhone.', 'zh-Hans'), '已在 Otto’s iPhone 上拒绝。')
+  assert.equal(errorWords('Already allowed on your Mac.', 'zh-Hant'), '已在你的 Mac 上允許。')
   assert.equal(
     errorWords('plan.pdf changed or is missing. Choose it again.', 'zh-Hans'),
     'plan.pdf 已更改或缺失。请重新选择。',

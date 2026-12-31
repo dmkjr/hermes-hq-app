@@ -5,7 +5,7 @@ import scene from '../../assets/hq-dawn.svg'
 import cue from '../../assets/arrival/here.m4a'
 import { useAddOns } from '../addOns'
 import { arrivingBot, companions } from '../shared/arrival'
-import { isRemote } from '../shared/availability'
+import { isHQ, isRemote } from '../shared/availability'
 import { fillWords } from '../shared/hermesUpdate'
 import { uiText } from '../shared/localization'
 import { modal, selectBot, toast, useHQ } from '../store'
@@ -19,6 +19,8 @@ export function ArrivalHost() {
     (s) =>
       s.status === 'online' &&
       !!s.host &&
+      // Someone who just made their first Bot here is in its chat already.
+      !isHQ(s.host) &&
       !s.modal &&
       !s.gatewayOpen &&
       !s.recording &&

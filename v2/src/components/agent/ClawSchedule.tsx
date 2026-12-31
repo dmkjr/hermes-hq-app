@@ -20,6 +20,9 @@ import {
   type Frequency,
   type TimeFields,
 } from '../../shared/clawSchedule'
+import { isHQ } from '../../shared/availability'
+import { scheduleWords } from '../../shared/hqSetup'
+import { useHQ } from '../../store'
 import { Row, Select } from '../ui'
 
 const two = (n: number) => String(n).padStart(2, '0')
@@ -50,6 +53,7 @@ export function ScheduleField({
   zone: string
   change: (value: string) => void
 }) {
+  const hq = useHQ((s) => isHQ(s.host))
   const [frequency, choose] = useState<Frequency>(() => frequencyOf(value))
   const [typed, type] = useState<string>()
   const time = timeFields(value)
@@ -195,7 +199,7 @@ export function ScheduleField({
           detail={[
             first && uiText(field.saved ? 'Next run' : 'First run') + ' · ' + first,
             skip,
-            !zone && scheduleKind(value) === 'cron' && uiText('Times follow the clock on the gateway.'),
+            !zone && scheduleKind(value) === 'cron' && uiText(hq ? 'Times follow the clock on this Mac.' : 'Times follow the clock on the gateway.'),
           ]
             .filter(Boolean)
             .join(' · ')}
@@ -203,6 +207,7 @@ export function ScheduleField({
           {summary || uiText('Once')}
         </Row>
       )}
+      {hq && <Row className="schedule-when" detail={uiText(scheduleWords)}>{uiText('When it can run')}</Row>}
     </>
   )
 }

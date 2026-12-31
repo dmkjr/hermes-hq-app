@@ -33,7 +33,7 @@ const question = (patch: Partial<Question> = {}): Question => ({
 })
 
 /** Two saved gateways with the same Bot name, the same chat id and the same request id. */
-function fixture(options: { engine?: 'openclaw' } = {}) {
+function fixture(options: { engine?: 'openclaw'; hq?: boolean } = {}) {
   let now = 100_000
   const sources = ['A', 'B'].map((id) => ({
     id, name: id, generation: '1', permissions: 'write',
@@ -61,7 +61,7 @@ function fixture(options: { engine?: 'openclaw' } = {}) {
       readOnly: () => ownLock,
       gateways: async () =>
         sources.map((s) => ({
-          id: s.id, name: 'Studio ' + s.id, openClaw: options.engine === 'openclaw', online: gates[s.id].online,
+          id: s.id, name: 'Studio ' + s.id, openClaw: options.engine === 'openclaw', ...(options.hq && { hq: true }), online: gates[s.id].online,
           waiting: marks[s.id] ?? gates[s.id].chats,
         })),
       changed: () => changed++,
@@ -344,6 +344,16 @@ test('a refusal by Hermes lets the same request be reviewed and answered again',
   await f.answer({ ticket: again.ticket, value: 'once' })
   assert.equal(f.answers.length, 2)
   f.requests.close()
+})
+
+test('who was first is said as it is, never as an answer that may have arrived', async () => {
+  for (const words of ['Already allowed on Otto’s iPhone.', 'Already declined on your Mac.', 'You replied instead.', 'The reply was stopped, so this was not allowed.']) {
+    const f = fixture()
+    const { requests } = await f.read()
+    f.gates.B.answer = async () => { throw Error(words) }
+    await assert.rejects(f.answer({ ticket: requests[1].ticket, value: 'deny' }), { message: words })
+    f.requests.close()
+  }
 })
 
 test('only the offered decisions of each kind are accepted, and nothing right after it appears', async () => {
@@ -660,4 +670,14 @@ test('an onlooker steps aside from what it cannot show, and a chat window still 
   f.hermes.onlooker = false
   f.ask({ id: 'window', method: 'window.read', params: { session_id: 'chat' } })
   assert.equal(f.state.answers.at(-1)?.error?.code, -32601)
+})
+
+test('a schedule of HQ’s own Bots that waits is on the card, and a gateway’s stays off it', async () => {
+  for (const hq of [true, false]) {
+    const f = fixture({ hq })
+    f.gates.A.chat = { source: 'cron' }
+    const { requests } = await f.list()
+    assert.equal(requests.some((r) => r.gateway === 'A'), hq)
+    f.requests.close()
+  }
 })

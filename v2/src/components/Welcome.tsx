@@ -6,6 +6,7 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUpRight,
+  Bot,
   Check,
   ChevronRight,
   Cloud,
@@ -22,7 +23,7 @@ import {
   type LucideIcon,
 } from 'lucide-react'
 import scene from '../../assets/hq-dawn.svg'
-import { isOpenClaw, isRemote } from '../shared/availability'
+import { clawLook, isHQ, isRemote } from '../shared/availability'
 import { needsReauth } from '../shared/gateways'
 import { noBotsYet } from '../shared/rosterNotice'
 import { openNative } from '../native'
@@ -290,6 +291,7 @@ export function Welcome() {
   const still = useMedia('(prefers-reduced-motion: reduce)')
   const host = useHQ((s) => s.host)
   const remote = isRemote(host)
+  const hq = isHQ(host)
   const profile = useHQ((s) => (s.localBots.find((b) => b.id === s.active) ?? s.localBots[0])?.id)
   const local = useHQ((s) => (s.modal === 'agent' ? s.localBots.find((b) => b.id === s.target) : undefined))
   const status = useHQ((s) => s.status)
@@ -363,6 +365,18 @@ export function Welcome() {
       </main>
     )
   const startHere = installed && !readOnly
+  // Hermes that is already here stays first. Otherwise this is the shortest way to a first Bot.
+  const ownBots = !!host?.ownBots
+  const runHere = ownBots && !remote && !initial && !readOnly && (
+    <Choice
+      primary={!installed}
+      icon={Bot}
+      title={uiText('Run Bots on this Mac')}
+      detail={uiText('Use Claude Code, Codex, a local model or an API key.')}
+      disabled={busy}
+      action={() => set({ gatewayOpen: 'hq' })}
+    />
+  )
   return (
     <main
       className="welcome"
@@ -397,14 +411,16 @@ export function Welcome() {
             />
           ) : (
             <>
-              <h1>{empty ? uiText('No Bots Yet') : remote ? 'Reconnect to ' + host?.gatewayName : uiText("Welcome to HQ")}</h1>
+              <h1>{empty ? uiText('No Bots Yet') : hq ? (connecting ? uiText('Opening your Bots') : uiText('HQ couldn’t start your Bots')) : remote ? 'Reconnect to ' + host?.gatewayName : uiText("Welcome to HQ")}</h1>
               <p>
                 {initial ? (
                   <span role="status">
-                    <Spinner /> {remote ? uiText("Connecting to your gateway…") : uiText("Looking for Hermes on this Mac…")}
+                    <Spinner /> {hq ? uiText('Starting your Bots…') : remote ? uiText("Connecting to your gateway…") : uiText("Looking for Hermes on this Mac…")}
                   </span>
                 ) : empty ? (
-                  isOpenClaw(host) ? uiText('Agents you create on your OpenClaw gateway show up here.') : uiText('Bots you make in Hermes show up here.')
+                  hq ? uiText('Bots you make here show up in this list.') : clawLook(host) ? uiText('Agents you create on your OpenClaw gateway show up here.') : uiText('Bots you make in Hermes show up here.')
+                ) : hq ? (
+                  uiText('Your chats and files are still on this Mac.')
                 ) : remote ? (
                   login ? (
                     uiText("Sign in again to open your Bots and chats.")
@@ -414,9 +430,13 @@ export function Welcome() {
                 ) : readOnly ? (
                   uiText("This window is read-only. Start Hermes outside HQ, then try again.")
                 ) : installed ? (
-                  uiText("HQ found Hermes on this Mac. Start it to open your chats, or connect to a Bot elsewhere.")
+                  uiText(ownBots
+                    ? "HQ found Hermes on this Mac. Start it to open your chats, run Bots with HQ, or connect to a Bot elsewhere."
+                    : "HQ found Hermes on this Mac. Start it to open your chats, or connect to a Bot elsewhere.")
                 ) : (
-                  uiText("Your Bot runs on a computer or in the cloud. HQ brings its chats to this Mac.")
+                  uiText(ownBots
+                    ? "Run Bots on this Mac, or connect to Bots that already run somewhere else."
+                    : "Your Bot runs on a computer or in the cloud. HQ brings its chats to this Mac.")
                 )}
               </p>
               {(!initial || slow) && (
@@ -431,7 +451,7 @@ export function Welcome() {
                           detail={
                             login
                               ? uiText("Use the address saved for this gateway.")
-                              : uiText("Check the connection to your gateway.")
+                              : hq ? uiText('Start your Bots again.') : uiText("Check the connection to your gateway.")
                           }
                           disabled={login ? !!pending : busy}
                           action={() => {
@@ -455,12 +475,13 @@ export function Welcome() {
                         />
                       )
                     )}
+                    {runHere}
                     <Choice
-                      primary={!remote && !installed && !readOnly}
+                      primary={!ownBots && !remote && !installed && !readOnly}
                       icon={Link2}
                       title={uiText("I have an address")}
                       detail={
-                        isOpenClaw(host)
+                        clawLook(host)
                           ? uiText("Enter a Hermes link to add another gateway.")
                           : uiText("Enter a Hermes link and sign in.")
                       }
@@ -472,7 +493,7 @@ export function Welcome() {
                       detail={uiText("Find the address on another computer.")}
                       action={() => set({ gatewayOpen: 'guide' })}
                     />
-                    {!remote && !initial && !installed && !readOnly && (
+                    {!ownBots && !remote && !initial && !installed && !readOnly && (
                       <Choice
                         guide
                         icon={Sparkles}
@@ -488,6 +509,11 @@ export function Welcome() {
                     )}
                   </div>
                   <div className="welcome-links welcome-methods">
+                    {ownBots && !remote && !initial && !installed && !readOnly && (
+                      <button className="link" data-guide disabled={busy} onClick={setup}>
+                        <Laptop size={16} /> {uiText("Set up Hermes")}
+                      </button>
+                    )}
                     <button className="link" onClick={() => set({ gatewayOpen: 'openclaw' })}>
                       <Network size={16} /> {uiText("Connect to OpenClaw")}
                     </button>
@@ -550,7 +576,9 @@ export function Welcome() {
                             : failed === 'start'
                               ? uiText("Hermes didn’t start. Open setup to check your model and diagnose the connection.")
                               : failed && installation === 'missing'
-                                ? uiText("HQ couldn’t find Hermes. Choose “I’m starting from scratch” for installation help.")
+                                ? uiText(ownBots
+                                  ? "HQ couldn’t find Hermes. Choose “Set up Hermes” for installation help."
+                                  : "HQ couldn’t find Hermes. Choose “I’m starting from scratch” for installation help.")
                                 : uiText("HQ still can’t reach the gateway. Check that it’s running and try again.")}
                         </p>
                         {error && (
@@ -568,7 +596,7 @@ export function Welcome() {
                         {uiText("Cancel connection")}
                       </button>
                     )}
-                    {remote ? (
+                    {hq ? null : remote ? (
                       <button
                         className="link"
                         disabled={login ? busy : !!pending}

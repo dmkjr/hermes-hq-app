@@ -301,6 +301,8 @@ const virtualModules = new Map<string, string>([
     export const update = () => {}
     export const read = async () => {}
     export const sendQueued = async () => true
+    export const keepUnsent = () => {}
+    export const restoreSend = async () => {}
     `,
   ],
   [

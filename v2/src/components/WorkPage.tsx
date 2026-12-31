@@ -9,12 +9,14 @@ import { startFiltered } from '../filteredStart'
 import { guardWorkspace, modal, navigate, openAgent, openSessionDraft, set, settings, startDraft, useHQ } from '../store'
 import type { Bot, Thread } from '../shared/types'
 import type { Workspace } from '../workspace'
+import { isHQ } from '../shared/availability'
 import { workspaceLabel } from '../workspaceLabel'
 import { ClawSections } from './agent/ClawSections'
 import type { FeatureProps } from './agent/AgentHub'
 import { Inbox, Projects } from './agent/Projects'
 import { Conversation } from './agent/Conversation'
 import { Memories, TaskBoard } from './agent/Workspace'
+import { HQMemory } from './HQKnowledge'
 import { Routines } from './Details'
 import { faceSize } from './Face'
 import { GroupFace } from './Sidebar'
@@ -47,6 +49,7 @@ export default function WorkPage({
   const readOnly = useHQ(s => s.host?.readOnly)
   const askProject = useHQ(s => s.host?.engine !== 'openclaw' && s.prefs.askNewProject !== false)
   const recording = useHQ(s => !!s.recording)
+  const hq = useHQ(s => isHQ(s.host))
   const { page, profile } = route
   const groupFiles = page === 'files' && !!active.members && profile === active.id
   const bot = groupFiles ? active : bots.find((b) => b.id === profile && !b.members)
@@ -106,7 +109,7 @@ export default function WorkPage({
       case 'projects':
         return <Projects {...props} />
       case 'memory':
-        return <Memories {...props} />
+        return hq ? <HQMemory bot={bot} protect={protect} leave={guardWorkspace} /> : <Memories {...props} />
       case 'activity':
         return <Conversation {...props} activity />
       case 'inbox':

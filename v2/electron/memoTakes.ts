@@ -13,7 +13,7 @@ import { join } from 'node:path'
 import { SealedFile, type VaultCipher } from './continuity'
 import { draftKeyOK } from '../src/shared/continuity'
 import { memoMeta } from './speech'
-import { linkedDraftPrefix, type MemoTake, type MemoTakeRequest, type TakeRef } from '../src/shared/memoTakes'
+import { linkedDraftPrefixes, type MemoTake, type MemoTakeRequest, type TakeRef } from '../src/shared/memoTakes'
 import type { MemoClip } from '../src/voice'
 
 type Saved = MemoTake & {
@@ -72,7 +72,7 @@ export class MemoTakes {
   private check({ key, profile }: TakeRef) {
     if (
       profile === undefined
-        ? typeof key !== 'string' || key.length > 2048 || !key.startsWith(linkedDraftPrefix)
+        ? typeof key !== 'string' || key.length > 2048 || !linkedDraftPrefixes.some((prefix) => key.startsWith(prefix))
         : !draftKeyOK(key, profile)
     )
       throw Error('Choose a valid chat.')

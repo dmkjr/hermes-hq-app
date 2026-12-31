@@ -13,6 +13,7 @@ import {
   type ReactNode,
 } from 'react'
 import {
+  Bot,
   Check,
   Cloud,
   Copy,
@@ -25,7 +26,8 @@ import {
   Trash2,
 } from 'lucide-react'
 import { errorText } from '../shared/identity'
-import { keepWords, removalWords, signOutWords } from '../shared/gatewayRemoval'
+import { isHQ } from '../shared/availability'
+import { hqKeepWords, keepWords, removalWords, signOutWords } from '../shared/gatewayRemoval'
 import { CloudGateways, type CloudTarget } from './CloudGateways'
 import { CloudPanel } from './CloudPanel'
 import { GatewayUpdateButton, gatewayUpdate } from './HermesUpdate'
@@ -33,6 +35,7 @@ import { useGatewayVersions } from '../hermesUpdates'
 import { isHermesCloud } from '../shared/browserSetup'
 import { SSHSignIn } from './SSHSignIn'
 import { OpenClawSignIn } from './OpenClawSignIn'
+import { HQSetup } from './HQSetup'
 import { GatewaySignIn } from './GatewaySignIn'
 import { LinkedBotsDialog } from './LinkedBots'
 import type { RemoteGatewayState } from '../shared/types'
@@ -112,12 +115,14 @@ function useGatewayDirectory(close?: () => void, initialError = '', paused = fal
 }
 
 function signInFor(gateway?: Gateway, entry?: Entry) {
+  if (entry === 'hq' || gateway?.harness === 'hq') return HQSetup
   if (entry === 'ssh' || gateway?.transport === 'ssh') return SSHSignIn
   if (entry === 'openclaw' || gateway?.engine === 'openclaw') return OpenClawSignIn
   return GatewaySignIn
 }
 
 export function gatewayAddress(gateway: Gateway, platform?: string) {
+  if (gateway.harness === 'hq') return platform === 'darwin' ? 'On this Mac' : 'On this computer'
   const prefix = gateway.engine === 'openclaw' ? 'OpenClaw · ' : gateway.transport === 'ssh' ? 'SSH · ' : ''
   const base =
     !gateway.id && gateway.base === 'On this Mac' && platform !== 'darwin' ? 'On this computer' : gateway.base
@@ -149,7 +154,7 @@ function GatewayRows({
   const [menu, showMenu] = useState<{ at: MenuPoint; base: string }>()
   // This Mac has no address to copy.
   const context = (gateway: Gateway) =>
-    gateway.id
+    gateway.id && gateway.harness !== 'hq'
       ? (e: React.MouseEvent<HTMLElement>) => {
           e.preventDefault()
           showMenu({ at: { x: e.clientX, y: e.clientY, trigger: e.currentTarget }, base: gateway.base })
@@ -157,7 +162,7 @@ function GatewayRows({
       : undefined
   if (!list.value) return <Feedback {...list} />
   const identity =
-    account && [
+    account && selected?.harness !== 'hq' && [
       account.provider === 'nous' ? 'Nous' : account.provider,
       account.provider === 'OpenClaw' && account.user === 'This Mac' ? thisComputer(platform) : account.user,
     ].join(' · ')
@@ -174,7 +179,7 @@ function GatewayRows({
         <Row
           onContextMenu={context(selected)}
           className="gateway-current"
-          icon={selected.id ? Server : Laptop}
+          icon={selected.harness === 'hq' ? Bot : selected.id ? Server : Laptop}
           detail={
             <>
               {identity && <span title={identity}>{identity}</span>}
@@ -218,7 +223,7 @@ function GatewayRows({
         </Row>
       )}
       {others.map((gateway) => {
-        const Icon = gateway.id ? Server : Laptop
+        const Icon = gateway.harness === 'hq' ? Bot : gateway.id ? Server : Laptop
         const address = gatewayAddress(gateway, platform)
         const update = gateway.engine ? undefined : gatewayUpdate(gateway.id, versions, runs)
         return (
@@ -231,7 +236,7 @@ function GatewayRows({
               aria-busy={opening === gateway.id}
               onClick={() => void open(gateway)}
               onContextMenu={context(gateway)}
-              onKeyDown={gateway.id ? keyboardContext : undefined}
+              onKeyDown={context(gateway) ? keyboardContext : undefined}
             >
               <Icon size={17} />
               <span className="row-body">
@@ -244,7 +249,7 @@ function GatewayRows({
                 )}
               </span>
               <span className="gateway-switch">
-                {opening === gateway.id ? uiText('Switching…') : 'Switch'}
+                {opening === gateway.id ? uiText('Switching…') : uiText('Switch')}
               </span>
             </button>
             <GatewayUpdateButton
@@ -369,6 +374,7 @@ export function Gateways({
   const status = useHQ((s) => s.status)
   const connectionError = useHQ((s) => s.error)
   const mac = host?.platform === 'darwin'
+  const hq = isHQ(host)
   const tabs = useHQ((s) => s.gatewayTabs)
   const [all, setAll] = useState(false)
   const [returnTo, restore] = useState<string>()
@@ -416,13 +422,13 @@ export function Gateways({
   function controls(gateway: Gateway) {
     return (
       <>
-        <Button
+        {gateway.harness !== 'hq' && <Button
           plain
           size={16}
           icon={Copy}
           label={uiText('Copy address of %@').replace('%@', () => gateway.name)}
           onClick={() => void copy(gateway.base)}
-        />
+        />}
         <Button
           plain
           size={16}
@@ -444,10 +450,7 @@ export function Gateways({
             data-focus={returnTo === 'remove-' + gateway.id || undefined}
             icon={Trash2}
             disabled={working}
-            onClick={() => {
-              setError('')
-              setRemove(gateway)
-            }}
+            onClick={() => void askRemove(gateway)}
           />
         )}
       </>
@@ -475,6 +478,15 @@ export function Gateways({
     async () => (leaving && window.hq.call('gatewayPending', { id: leaving })) || undefined,
     [leaving],
   )
+
+  // Say so before the question, not after the answer. A window may have closed since the list was read.
+  async function askRemove(gateway: Gateway) {
+    setError('')
+    const saved = (await window.hq.call('gatewayList', undefined).catch(() => undefined))?.gateways
+    if (saved?.find((row) => row.id === gateway.id)?.open)
+      setError('Close that gateway’s window before removing it.')
+    else setRemove(gateway)
+  }
 
   async function forget() {
     if (working || !remove) return
@@ -579,6 +591,7 @@ export function Gateways({
     entry === 'access' ||
     entry === 'openclaw' ||
     entry === 'ssh' ||
+    entry === 'hq' ||
     entry === 'cloud' ||
     entry === 'cloud-agent'
   const directEdit = typeof edit === 'string'
@@ -738,12 +751,12 @@ export function Gateways({
               value={name}
               onChange={(e) => setName(e.target.value)}
             />
-            <p className="hint">{rename.base}</p>
+            <p className="hint">{gatewayAddress(rename, host?.platform)}</p>
           </form>
         ) : remove ? (
           <>
-            <p>{keepWords(remove.name, mac)}</p>
-            {(waiting.value || waiting.error) && <p>{removalWords(waiting.value)}</p>}
+            <p>{remove.harness === 'hq' ? uiText(hqKeepWords) : keepWords(remove.name, mac)}</p>
+            {remove.harness !== 'hq' && (waiting.value || waiting.error) && <p>{removalWords(waiting.value)}</p>}
           </>
         ) : signingOut && selected ? (
           <p>{signOutText}</p>
@@ -758,10 +771,20 @@ export function Gateways({
                 <GatewayRows directory={directory} controls={controls} returnTo={returnTo} />
               </Section>
               <p className="hint" role="status">
-                {opening !== undefined ? 'Opening gateway…' : 'Each gateway opens in its own HQ window.'}
+                {opening !== undefined ? 'Opening gateway…' : uiText('Each gateway opens in its own HQ window.')}
               </p>
               {(macOrWindows(host?.platform) || host?.platform === 'linux') && (
                 <Section title={uiText('More ways to connect')}>
+                  {!hq && host?.ownBots && !host.readOnly && (
+                    <Row
+                      icon={Bot}
+                      className={returnTo === 'hq' ? 'gateway-description gateway-return' : 'gateway-description'}
+                      action={() => setEdit('hq')}
+                      detail={uiText('Use Claude Code, Codex, a local model or an API key.')}
+                    >
+                      {uiText('Run Bots on this Mac')}
+                    </Row>
+                  )}
                   {macOrWindows(host?.platform) && (
                     <Row
                       icon={Cloud}
@@ -795,7 +818,7 @@ export function Gateways({
                 <Section
                   title={uiText('This window')}
                   action={
-                    selected.id && (
+                    selected.id && !hq && (
                       <button
                         className="link"
                         data-focus={returnTo === selected.id || undefined}
@@ -808,7 +831,7 @@ export function Gateways({
                   }
                 >
                   {/* A Hermes that Nous hosts is never behind someone's own Cloudflare Access. */}
-                  {selected.id &&
+                  {selected.id && !hq &&
                     !selected.transport &&
                     !selected.base.startsWith('ws://') &&
                     !isHermesCloud(selected.base) && (
@@ -834,6 +857,8 @@ export function Gateways({
                         ? 'OpenClaw gave this device read-only access. Check device permissions in OpenClaw.'
                         : host?.forcedReadOnly
                           ? 'Locked at launch.'
+                          : hq
+                          ? uiText('Browse without sending messages, decisions or changes. Saved drafts stay here.')
                           : 'Browse without sending messages, decisions or changes to this gateway. Saved drafts stay here.'
                     }
                     right={
@@ -845,9 +870,9 @@ export function Gateways({
                       />
                     }
                   >
-                    {uiText('Read-only gateway')}
+                    {uiText(hq ? 'Read-only' : 'Read-only gateway')}
                   </Row>
-                  <Row
+                  {!hq && <Row
                     className="gateway-description"
                     detail={
                       mac
@@ -873,9 +898,9 @@ export function Gateways({
                     }
                   >
                     {uiText('Check in the background')}
-                  </Row>
+                  </Row>}
                   {background.error && <Feedback {...background} />}
-                  {selected.id && (
+                  {selected.id && !hq && (
                     <Row
                       className="gateway-description"
                       detail={uiText(

@@ -10,7 +10,7 @@ import {workRoute} from './shared/gatewayActions'
 import {isDivider,isWork,railAvailable,inWindow,isSettingsPlace,settingsPlaces,workspaceEntries} from './shared/rail'
 import {onShow,retap} from './retap'
 import {openFilesPlace} from './filesPlaces'
-import {isOpenClaw} from './shared/availability'
+import {isHQ,isOpenClaw} from './shared/availability'
 import type {HostInfo} from './shared/types'
 
 // A bundled Workspace can also open another account's tools. More and
@@ -25,6 +25,8 @@ export function marketplaceGroup(host?: HostInfo) {
       ],
     }
   }
+  // HQ's own Bots have no shop to open.
+  if (isHQ(host)) return { heading: 'Installed', items: [] }
   // A manager may also expose tool reports or custom pages. Only promote
   // it here when the gateway offers discovery or an installed inventory.
   const catalogs = host?.clawCatalogs

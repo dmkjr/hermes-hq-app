@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import { uiText } from './shared/localization'
+import { isHQ } from './shared/availability'
 import { errorText, keyFor } from './shared/identity'
 import type { SessionOrigin } from './shared/sessionVisibility'
 import type { Receipt } from './shared/types'
@@ -95,7 +96,7 @@ async function deliver({ profile, id, words, row }: ChatRequest, scope: string) 
     throw Error(uiText('Reconnect before sending.'))
   // Words sent now could be read as the answer.
   if (thread.prompts.length) throw Error(uiText('Answer the question in this chat first.'))
-  if (thread.submitting || thread.branch || thread.held)
+  if ((thread.submitting && !isHQ(get().host)) || thread.branch || thread.held)
     throw Error(uiText('Finish what is waiting in this chat first.'))
   // Sent apart from the composer, so a draft and its files stay where they are.
   const pass: { id: string; receipt?: Receipt; error?: string } = { id: crypto.randomUUID() }

@@ -4,12 +4,14 @@ import {useState} from 'react'
 import {Trash2} from 'lucide-react'
 import {get,pref,toast,useHQ} from '../store'
 import {alias,editExtra,extras,hiddenKeys,hideModels,menuKey,menuModels,nameChange,safeName,validModelId} from '../shared/providerMenus'
+import {isHQ} from '../shared/availability'
 import {sameValue} from '../shared/sync'
 import type {ModelOptionProvider} from '../../vendor/hermes/gateway-contract.generated'
 import {Button,Select,Toggle,Row} from './ui'
 
 export function ProviderMenus({providers,current,onDone,catalogOnly}:{catalogOnly?:boolean;providers:ModelOptionProvider[];current?:string;onDone:()=>void}){
  const prefs=useHQ(s=>s.prefs.providerPrefs)
+ const hq=useHQ(s=>isHQ(s.host))
  const [base]=useState(prefs)
  const [draft,set]=useState(prefs)
  const [provider,choose]=useState(current)
@@ -52,8 +54,8 @@ export function ProviderMenus({providers,current,onDone,catalogOnly}:{catalogOnl
      <Select label={uiText("Provider to customize")} value={slug} options={providers.map(p=>[p.slug,p.name||p.slug])}
         change={id=>{choose(id);enter('');search('');fail('')}}/>
    </div>
-   <small>Labels and visibility apply to this gateway. The gateway still receives the original IDs. The current model stays visible.</small>
-   <Row detail={slug} right={<Toggle label={uiText("Show provider")} on={!disabled} change={v=>set(hideModels(draft,slug,['*'],!v))}/>}>{uiText("Show provider")}</Row>
+   <small>{hq?uiText('These names and choices only change what HQ shows. The current model stays visible.'):'Labels and visibility apply to this gateway. The gateway still receives the original IDs. The current model stays visible.'}</small>
+   <Row detail={hq?undefined:slug} right={<Toggle label={uiText("Show provider")} on={!disabled} change={v=>set(hideModels(draft,slug,['*'],!v))}/>}>{uiText("Show provider")}</Row>
    <input className="field" aria-label={uiText("Provider label")} maxLength={100} placeholder={p.name||slug}
      {...labelProps()}/>
    {!disabled&&<>

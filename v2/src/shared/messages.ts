@@ -36,6 +36,7 @@ import { botAuthor } from './botExchanges'
 import { publicAnswer, requestLines, responseText, silentRun } from './conversationText'
 import { commandExit } from './stepOutput'
 import { liftClips } from './clips'
+import { sentIn, startedWith, takenUp, waitingFrom } from './hqSending'
 import {
   contentText,
   reactionList,
@@ -95,10 +96,30 @@ export function toolTitle(name?: string) {
     session_status: 'Checked this chat',
     subagents: 'Checked on helpers',
     update_plan: 'Updated the plan',
+    // The tools of HQ's own Bots, and Claude Code's where the name says too little.
+    run_command: 'Ran a command',
+    edit_file: 'Edited a file',
+    list_files: 'Listed a folder',
+    fetch_page: 'Read a page',
+    ask_person: 'Asked you a question',
+    AskUserQuestion: 'Asked you a question',
+    remember: 'Saved a note',
+    forget: 'Removed a note',
+    use_skill: 'Used a skill',
+    read_skill_file: 'Read a file of a skill',
+    save_skill: 'Saved a skill',
+    search_chats: 'Searched its chats',
+    read_chat: 'Read an earlier chat',
+    schedule_list: 'Checked its schedules',
+    schedule_add: 'Added a schedule',
+    schedule_remove: 'Deleted a schedule',
   }
   if (!name) return 'Used a tool'
   return Object.hasOwn(known, name) ? known[name] : name.replace(/[_-]/g, ' ').replace(/^\w/, (x) => x.toUpperCase())
 }
+/** A step the person said no to never happened, so its usual words would be untrue. */
+export const refusedTitle = (failed: boolean, result: string) =>
+  failed && /^(?:The person said no\b|This was not allowed\.|Nobody answered this request\b|The person wrote a message instead of answering this request\b|This was stopped before anyone answered\b)/.test(result) ? 'Not allowed, so it didn’t run' : undefined
 export function short(text: string, max = 120) {
   const value = text.replace(spaces, ' ').trim()
   return value.length > max ? value.slice(0, max - 1) + '…' : value
@@ -731,7 +752,7 @@ export function streamEvents(chat: Thread, events: ChatEvent[], now = Date.now()
     if (
       first.type !== 'message.delta' ||
       hiddenBody(p) ||
-      (chat.streamId && chat.rows.at(-1)?.id !== chat.streamId) ||
+      (chat.streamId && chat.rows[waitingFrom(chat.rows) - 1]?.id !== chat.streamId) ||
       (first.seq != null && chat.seq != null && first.epoch === chat.epoch && first.seq <= chat.seq)
     ) {
       chat = eventIn(chat, first, now)
@@ -876,7 +897,10 @@ export function eventIn(
   const id = type + '-' + (run ?? now) + '-' + (seq ?? next.rows.length)
   const replace = (msg: Message) => {
     const i = next.rows.findIndex((r) => r.id === msg.id)
-    next.rows = i === -1 ? [...next.rows, msg] : next.rows.with(i, msg)
+    if (i !== -1) return void (next.rows = next.rows.with(i, msg))
+    // A reply goes on above the messages its Bot has not taken up yet.
+    const at = waitingFrom(next.rows)
+    next.rows = at === next.rows.length ? [...next.rows, msg] : next.rows.toSpliced(at, 0, msg)
   }
   const stream = next.streamId ? next.rows.find((m) => m.id === next.streamId) : undefined
   if (
@@ -975,6 +999,19 @@ export function eventIn(
       if (next.running) next.pendingThought = hiddenBody(p) ? undefined : readableThought(displayText(p))
       break
     }
+    case 'message.taken': {
+      next.rows = takenUp(next.rows, p.runs)
+      // What was said so far is finished, also when the Bot has nothing to add.
+      if (stream) replace({ ...stream, pending: false })
+      next.streamId = undefined
+      next.segmentBuffer = undefined
+      if (next.activity === 'Writing…') next.activity = 'Thinking…'
+      break
+    }
+    case 'message.sent': {
+      next.rows = sentIn(next.rows, p.message as Message)
+      break
+    }
     case 'message.reaction': {
       const target = next.rows.find(
         (m) => m.id === 'row:' + p.row_id || (!!m.reactionRow && m.reactionRow === p.row_id),
@@ -1036,7 +1073,7 @@ export function eventIn(
       next.error = undefined
       if (run) {
         next.queued = next.queued.filter((q) => q.admission_id !== run)
-        next.rows = next.rows.map((r) => (r.run === run ? { ...r, delivery: undefined } : r))
+        next.rows = startedWith(next.rows, run).map((r) => (r.run === run ? { ...r, delivery: undefined } : r))
       }
       break
     }
@@ -1094,7 +1131,7 @@ export function eventIn(
     }
     case 'message.interim': {
       const body = hiddenBody(p, true) ? '' : responseText(displayText(p, next.segmentBuffer?.source), true)
-      if (body.trim() && (!p.already_streamed || stream || next.rows.at(-1)?.text !== body)) {
+      if (body.trim() && (!p.already_streamed || stream || next.rows[waitingFrom(next.rows) - 1]?.text !== body)) {
         replace({
           role: 'assistant',
           id: stream?.id ?? id,
@@ -1162,7 +1199,7 @@ export function eventIn(
         id: tid,
         run: turn.id,
         time: old?.time ?? now,
-        text: label || old?.text || toolTitle(name),
+        text: refusedTitle(p.is_error === true, result) || label || old?.text || toolTitle(name),
         name,
         ...(inner || resume ? { deferredTool: true } : {}),
         args,
@@ -1219,8 +1256,9 @@ export function eventIn(
           ? { text: assistantMedia(body).text.trim(), files: [] }
           : deliveredFiles(body, p.resolved_files)
       next.segmentBuffer = undefined
-      const tail = next.rows.at(-1)
-      const last = tail?.role === 'note' && tail.id.endsWith('-unsaved') ? next.rows.at(-2) : tail
+      const end = waitingFrom(next.rows)
+      const tail = next.rows[end - 1]
+      const last = tail?.role === 'note' && tail.id.endsWith('-unsaved') ? next.rows[end - 2] : tail
       const savedId = record(p.persisted_turn).final_assistant_row_id
       const durableId = typeof savedId === 'number' ? 'row:' + savedId : undefined
       const duplicate =
@@ -1440,7 +1478,9 @@ export function eventIn(
               ? { expiredRule: { request: old.approvalId, keys: old.approval.rule } }
               : {}),
             text:
-              expired || timedOut
+              p.replied === true
+                ? 'You replied instead'
+                : expired || timedOut
                 ? 'Request expired'
                 : closed
                   ? 'Request closed'

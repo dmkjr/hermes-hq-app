@@ -2,6 +2,7 @@ import { anchoredAt, threadsFor, type ThreadInfo } from '../shared/threads'
 import { chunks, type Chunk } from '../shared/chat-steps'
 import { visibleQuestions } from '../shared/questions'
 import { foldVoiceTurns } from '../shared/voiceRecord'
+import { sentKey } from '../shared/hqSending'
 import type { Message, Thread } from '../shared/types'
 
 export type Placement = { info: ThreadInfo; newest: boolean }
@@ -50,6 +51,8 @@ export function sameData(a: unknown, b: unknown, depth = 0): boolean {
 export type HistoryBuildInput = {
   rows: Message[]
   prompts: Thread['prompts']
+  /** HQ's own Bots: a person's bubble goes by the name its message was sent with. */
+  ownKeys?: boolean
   markers: Placements
   expandedVoice: ReadonlySet<string>
   showSteps: boolean
@@ -74,6 +77,7 @@ export type HistoryBuildCache = {
 function sameBuildOptions(a: HistoryBuildInput, b: HistoryBuildInput) {
   return (
     a.prompts === b.prompts &&
+    a.ownKeys === b.ownKeys &&
     a.markers === b.markers &&
     a.expandedVoice === b.expandedVoice &&
     a.showSteps === b.showSteps &&
@@ -182,7 +186,11 @@ export function buildGroupedHistory(
         ? input.stampText(at)
         : undefined
     if (at) priorTime = at
-    const candidate: Group = { ...g, stamp }
+    const candidate: Group = {
+      ...g,
+      stamp,
+      ...(input.ownKeys && g.message?.role === 'user' && { shown: sentKey(g.message) }),
+    }
     const existing = prevById?.get(candidate.id)
     const kept = existing && sameOwners(existing, candidate) && sameData(existing, candidate) ? existing : candidate
     byId.set(kept.id, kept)

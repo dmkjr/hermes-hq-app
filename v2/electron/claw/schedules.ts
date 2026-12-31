@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util'
 import { record } from '../../src/shared/identity'
 import type { ClawField, ClawRow } from '../../src/shared/clawTools'
-import { everyRun, outcome, runHistory, scheduler, schedulerWords, scratchpad } from './cronRuns'
+import { everyRun, jobCount, modelWord, outcome, runHistory, scheduler, schedulerRow, scratchpad, waitsFor } from './cronRuns'
 import {
   cronContext,
   editableTarget,
@@ -27,7 +27,6 @@ import {
 import {
   at,
   chip,
-  count,
   dated,
   label,
   ours,
@@ -43,7 +42,8 @@ import {
   type Data,
   type Values,
 } from './fields'
-import { body, row, screen, type Page } from './page'
+import { body, row, screen, worded, type Page } from './page'
+import { openChat } from './sessions'
 
 const title = (job: Data) => parts(jobTitle(job), job.enabled === false ? 'Paused' : 'Enabled')
 function timingSummary(j: Data) {
@@ -65,11 +65,16 @@ const state = (j: Data) => {
 // How the job is doing: running now, or how its last run went.
 const health = (j: Data): ClawRow['status'] => {
   const d = record(j.state)
-  if (d.runningAtMs) return chip('running')
+  if (d.runningAtMs) return waitsFor(d) ?? chip('running')
   const last = text(d.lastRunStatus || d.lastStatus)
   return outcome(last) === 'ok' ? { label: 'Last run OK', tone: 'good' }
     : outcome(last) === 'error' ? { label: 'Last run failed', tone: 'bad' }
     : chip(last)
+}
+/** The chat of the run under way, when that run waits for the person. */
+const waitingChat = (p: Page, j: Data, agentId: string) => {
+  const d = record(j.state)
+  return !!waitsFor(d) && openChat(p, { key: d.sessionKey, agentId, title: jobTitle(j) }, 'cron.list')
 }
 const updated = 'This schedule or its owner changed. Refresh and review the latest job.'
 async function load(p: Page, id: string, agentId: string) {
@@ -130,7 +135,8 @@ function detail(agentId: string, id: string) {
     const payload = record(job.payload),
       d = record(job.delivery)
     const rev = text(job.configRevision)
-    const desc = parts(jobTitle(job), '@' + agentId, timingSummary(job), destination(d))
+    const { hq = false } = p.host
+    const desc = parts(jobTitle(job), '@' + agentId, timingSummary(job), !hq && destination(d))
     function update(name: string, fields: ClawField[], build: (v: Values) => Data, reason: string) {
       return (
         editable(fields) &&
@@ -160,14 +166,14 @@ function detail(agentId: string, id: string) {
       )
     }
     const enabled = job.enabled !== false
-    const parameters = scheduleFields(job)
+    const parameters = scheduleFields(job, false, hq)
     const known =
       ['agentTurn', 'systemEvent'].includes(text(payload.kind)) && editableTarget(job.sessionTarget)
     const offered =
       p.can('cron.update', 'admin') || p.can('cron.add', 'admin')
         ? await offers(p)
         : { channels: [], models: [] }
-    const task = taskFields(job, offered.models)
+    const task = taskFields(job, offered.models, hq)
     const destinations = deliveryFields(job, offered.channels)
     const safeTime =
       !!scheduleText(job.schedule) &&
@@ -183,6 +189,7 @@ function detail(agentId: string, id: string) {
           () => ({ enabled: !enabled }),
           enabled ? 'Pause automatic runs of' : 'Resume automatic runs of',
         ),
+        waitingChat(p, job, agentId),
         p.can('cron.runs') &&
           p.link(
             'Run history',
@@ -196,7 +203,12 @@ function detail(agentId: string, id: string) {
       ),
       !!text(job.description) && body('Description', text(job.description)),
       body(
-        parts('Instructions', targetWords(job.sessionTarget), payload.model, payload.thinking),
+        parts(
+          'Instructions',
+          targetWords(job.sessionTarget, hq),
+          (hq && offered.models.find(([id]) => id === payload.model)?.[1]) || modelWord(p, payload.model),
+          payload.thinking,
+        ),
         label(payload, 'message', 'text') || 'Managed by the gateway',
         known &&
           update(
@@ -211,7 +223,7 @@ function detail(agentId: string, id: string) {
           ),
       ),
       !known && row('Gateway-managed action', 'Edit this type of action on the gateway.'),
-      row(
+      !hq && row(
         'Delivery',
         destination(d),
         job.sessionTarget !== 'main' &&
@@ -232,8 +244,8 @@ function detail(agentId: string, id: string) {
     p.group('Advanced', [
       scheduleWords(job.schedule) !== scheduleText(job.schedule) &&
         row('Schedule code', parts(scheduleText(job.schedule), at(job, 'schedule', 'tz'))),
-      !!text(payload.kind) && row('Action type', text(payload.kind)),
-      row('Job ID', id),
+      !hq && !!text(payload.kind) && row('Action type', text(payload.kind)),
+      !hq && row('Job ID', id),
     ])
     p.group('Actions', [
       p.can('cron.scratch.get') &&
@@ -259,12 +271,14 @@ function detail(agentId: string, id: string) {
       p.can('cron.run', 'admin') &&
         row(
           'Manual run',
-          parts(jobTitle(job), destination(d)),
+          parts(jobTitle(job), !hq && destination(d)),
           p.edit(
             'Run now',
             'cron.run',
             [],
-            'Run this job once, even when paused. It may send output or incur charges. ' + desc + '.',
+            hq
+              ? 'Run this job once, even when paused. It can use your plan or cost money.'
+              : 'Run this job once, even when paused. It may send output or incur charges. ' + desc + '.',
             async () => {
               const current = await fresh(p, job, agentId)
               if (at(current, 'state', 'runningAtMs')) throw Error('This job is already running.')
@@ -274,7 +288,7 @@ function detail(agentId: string, id: string) {
               invalidateJobList(p.wire.scope ?? p.scope ?? p.wire)
               return 'Run requested. Check run history for the result.'
             },
-            { sensitive: true },
+            { sensitive: true, ...(hq && { summarize: () => [['Job name', jobTitle(job)]] }) },
           ),
         ),
       p.can('cron.remove', 'admin') &&
@@ -315,11 +329,12 @@ const offers = async (p: Page): Promise<Offers> => {
 }
 // New job and Clone job are one form. A clone starts from the saved job.
 function create(p: Page, title: string, agentId: string, offered: Offers, from: Data = {}) {
+  const { hq = false } = p.host
   const fields = [
     ...(offered.agents ? [pick('agent', 'Bot', offered.agents, agentId)] : []),
-    ...scheduleFields(from, true),
-    ...taskFields(from, offered.models),
-    ...deliveryFields(from, offered.channels, true),
+    ...scheduleFields(from, true, hq),
+    ...taskFields(from, offered.models, hq),
+    ...(hq ? [] : deliveryFields(from, offered.channels, true)),
     toggle('enabled', 'Enable this job', true),
     toggle('now', 'Run once now', false, 'Runs it as soon as it’s created, so you can check the result.'),
   ]
@@ -329,9 +344,11 @@ function create(p: Page, title: string, agentId: string, offered: Offers, from: 
     title,
     'cron.add',
     fields,
-    'Create a schedule for ' +
-      (offered.agents ? 'the chosen Bot' : '@' + agentId) +
-      '. Enabled jobs run automatically and can incur charges or deliver output to the selected destination.',
+    hq
+      ? 'Enabled jobs run by themselves while HQ is open. Each run can use your plan or cost money.'
+      : 'Create a schedule for ' +
+        (offered.agents ? 'the chosen Bot' : '@' + agentId) +
+        '. Enabled jobs run automatically and can incur charges or deliver output to the selected destination.',
     async (v) => {
       if (p.can('agents.list') && !rows((await p.call('agents.list')).agents).some((a) => a.id === owner(v)))
         throw Error(updated)
@@ -370,10 +387,12 @@ function groups(p: Page, list: Data[], owner: (j: Data) => string, named = false
             jobTitle(j),
             parts(named ? '@' + owner(j) : '', timingSummary(j), state(j)),
             validKey(jobID(j)) && p.link('Open job', detail(owner(j), jobID(j))),
+            waitingChat(p, j, owner(j)),
           ),
           ...(named && { bot: owner(j) }),
           status: health(j),
         })),
+      true,
     )
   }
 }
@@ -392,9 +411,9 @@ function everyJob(agentId: string) {
       .map((a): [string, string] => [text(a.id), label(record(a.identity), 'name') || label(a, 'name', 'id')])
     p.group('Scheduled jobs', [
       ours(
-        row(
+        worded(
           'All Bots',
-          list.length === 1 ? '1 job' : list.length + ' jobs',
+          [jobCount(list.length)],
           canAdd && create(p, 'New job', agentId, bots.length > 1 ? { ...offered, agents: bots } : offered),
         ),
       ),
@@ -416,20 +435,19 @@ export async function schedules(p: Page, agentId = p.profile) {
   const current = list.filter((j) => jobOwner(j, fallback) === agentId)
   const others = list.length - current.length
   p.group('Scheduled jobs', [
-    { ...row(
+    { ...worded(
       '@' + agentId,
-      parts(count(current.length, 'job'), 'Run history stays separate from ordinary chats.'),
+      [jobCount(current.length), ['Run history stays separate from ordinary chats.']],
       canAdd && create(p, 'New job', agentId, offered),
     ), bot: agentId },
-    others > 0 && ours(row('All Bots', list.length + ' jobs', p.link('All jobs', everyJob(agentId)))),
+    others > 0 && ours({ ...worded('All Bots', [jobCount(list.length)], p.link('All jobs', everyJob(agentId))) }),
     (!!status || p.can('cron.runs')) &&
-      ours(
-        row(
-          'Scheduler status and all runs',
-          status ? schedulerWords(status) : '',
-          p.can('cron.runs') && p.link('All runs', everyRun(agentId)),
-        ),
+      schedulerRow(
+        'Scheduler status and all runs',
+        status,
+        p.can('cron.runs') && p.link('All runs', everyRun(agentId)),
       ),
-  ])
+    !!p.host.hq && ours(row('Jobs run while HQ is open.')),
+  ], true)
   groups(p, current, (j) => jobOwner(j, fallback))
 }

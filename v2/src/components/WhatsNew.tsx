@@ -8,12 +8,13 @@ import { HQ2Guide } from './HQ2Guide'
 import { BuildNotes } from './BuildNotes'
 import { buildNotes } from '../buildNotes'
 import { themesFor } from '../shared/macTheme'
+import { clawLook } from '../shared/availability'
 
 export function WhatsNew({ close = () => modal() }: { close?: () => void }) {
   const [guide, showGuide] = useState(false)
   const [builds, showBuilds] = useState(false)
   const shortcut = useHQ((s) => (s.host?.platform === 'darwin' ? '⌘N' : 'Ctrl+N'))
-  const claw = useHQ((s) => s.host?.engine === 'openclaw')
+  const claw = useHQ((s) => clawLook(s.host))
   useEffect(() => {
     try {
       localStorage.setItem('hq.whatsNew', JSON.stringify(highlightsRelease))

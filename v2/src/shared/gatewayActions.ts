@@ -1,4 +1,4 @@
-import { canOpenAgent, canOpenWork, isOpenClaw } from './availability'
+import { canOpenAgent, canOpenWork, isHQ, isOpenClaw } from './availability'
 import type { ClawSection } from './clawSections'
 import type { HostInfo } from './types'
 import type { Destination } from '../workspace'
@@ -6,12 +6,12 @@ import type { Destination } from '../workspace'
 type Route = { page: Destination } | { section: ClawSection }
 type BotActions = {
   defaultModel: 'profile' | 'agent' | 'readOnly'
-  instructions: 'profile' | 'files' | 'preview' | 'unavailable'
+  instructions: 'profile' | 'files' | 'preview' | 'unavailable' | 'hq'
   advanced: boolean
   skills?: Route
   memory?: Route
   permissions?: 'settings' | 'approvals'
-  connections: 'apps' | 'gateway'
+  connections: 'apps' | 'gateway' | 'hq'
   channels?: boolean
   mcp?: boolean
   providers?: boolean
@@ -55,6 +55,18 @@ function openClawActions(host?: HostInfo): BotActions {
   }
 }
 
+function hqActions(host?: HostInfo): BotActions {
+  return {
+    defaultModel: host?.readOnly ? 'readOnly' : 'agent',
+    instructions: 'hq',
+    advanced: false,
+    skills: workRoute(host, 'skills'),
+    memory: workRoute(host, 'memory'),
+    connections: 'hq',
+  }
+}
+
 export function botActions(host?: HostInfo) {
+  if (isHQ(host)) return hqActions(host)
   return isOpenClaw(host) ? openClawActions(host) : hermesActions(host)
 }

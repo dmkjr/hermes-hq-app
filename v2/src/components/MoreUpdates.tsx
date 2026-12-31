@@ -1,7 +1,7 @@
 import { uiText } from '../shared/localization'
 import { type usePluginNotices } from '../pluginUpdates'
 import { openRail } from '../rail'
-import { isOpenClaw } from '../shared/availability'
+import { isHQ, isOpenClaw } from '../shared/availability'
 import { openAgent, toast, useHQ, workProfile } from '../store'
 import { navigationIcons } from './NavigationIcon'
 import { useResource } from './ui'
@@ -72,7 +72,7 @@ export function MoreUpdates({ open, close, groups, addOns }: Props) {
           action('app', 'about', 'Restart to update HQ…', () => {
             void window.hq.call('reviewAppUpdate', undefined).catch(toast)
           })}
-        {pending?.gateway &&
+        {pending?.gateway && !isHQ(host) &&
           (claw
             ? action('gateway', 'status', 'Update OpenClaw', () => openRail('openclaw:about'))
             : action('gateway', 'status', 'Update Hermes', () => openAgent('system', 'maintenance')))}

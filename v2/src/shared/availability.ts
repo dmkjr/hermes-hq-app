@@ -17,8 +17,25 @@ export function isOpenClaw(host?: HostInfo) {
   return host?.engine === 'openclaw'
 }
 
+/** HQ runs these Bots itself. It speaks the same language as OpenClaw, so `isOpenClaw` is true as well. */
+export function isHQ(host?: HostInfo) {
+  return host?.harness === 'hq'
+}
+
+/** The product behind this window, for sentences that name it. */
+export function engineName(host?: HostInfo): 'HQ' | 'OpenClaw' | 'Hermes' {
+  return isHQ(host) ? 'HQ' : isOpenClaw(host) ? 'OpenClaw' : 'Hermes'
+}
+
+/** OpenClaw brings its own themes and desktop look. HQ's own Bots wear HQ's. */
+export function clawLook(host?: HostInfo) {
+  return isOpenClaw(host) && !isHQ(host)
+}
+
 export function canOpenPreference(host: HostInfo | undefined, tab: string) {
   if (tab === 'Device Access') return host?.platform === 'darwin' && !isOpenClaw(host)
+  // An iPhone or iPad uses the Bots that HQ runs on a Mac.
+  if (tab === 'Phones') return host?.platform === 'darwin' && isHQ(host)
   return (
     !isOpenClaw(host) ||
     [
@@ -60,6 +77,11 @@ export function canRecord(host: HostInfo | undefined, gatewayTranscription?: boo
 }
 
 export function canOpenAgent(host: HostInfo | undefined, page: AgentPage, query?: string) {
+  // Listed by name, so a page stays closed until HQ's own Bots have it, also before the first catalog arrives.
+  if (isHQ(host)) {
+    if (page === 'model') return !query
+    return page === 'system' && query === 'schedules' && host?.clawCatalogs?.jobs === true
+  }
   if (isOpenClaw(host)) {
     if (page !== 'system') return false
     const catalogs = host?.clawCatalogs
@@ -118,6 +140,7 @@ export function canOpenAgent(host: HostInfo | undefined, page: AgentPage, query?
 
 export function canOpenWork(host: HostInfo | undefined, page: Destination | 'sessions') {
   if (page === 'sessions') return true
+  if (isHQ(host)) return page === 'memory' || page === 'skills'
   if (isOpenClaw(host)) return false
   if (page === 'tasks' && isRemote(host)) return host?.remoteTasks !== false
   return !isRemote(host) || page !== 'memory'

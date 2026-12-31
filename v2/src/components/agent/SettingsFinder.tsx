@@ -4,10 +4,10 @@ import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'rea
 import { ChevronRight, Search, X, type LucideIcon } from 'lucide-react'
 import { configurationResults, fieldRoute, gatewayResults, preferenceResults } from '../../settingsSearch'
 import { matchWords, words } from '../../shared/agent'
-import { isOpenClaw, isRemote } from '../../shared/availability'
+import { engineName, isOpenClaw, isRemote } from '../../shared/availability'
 import { openGateways } from '../../native'
 import { useFieldIndex } from './useFieldIndex'
-import { useHQ, type SettingsRoute } from '../../store'
+import { modal, navigate, useHQ, type SettingsRoute } from '../../store'
 import { navigationIcons } from '../NavigationIcon'
 import { configurationIcon } from '../SettingsIcons'
 import { Button } from '../ui'
@@ -47,7 +47,7 @@ export function SettingsFinder({
   const term = text.trim()
   const fields = useFieldIndex(profile, term.length > 1 && !isOpenClaw(host))
   const gateway =
-    host?.gatewayName || (isOpenClaw(host) ? 'OpenClaw' : isRemote(host) ? 'Remote gateway' : 'Local Hermes')
+    host?.gatewayName || (isOpenClaw(host) ? engineName(host) : isRemote(host) ? 'Remote gateway' : 'Local Hermes')
   const state = window.hq.utility
     ? 'Open in chat window'
     : status === 'online'
@@ -108,10 +108,10 @@ export function SettingsFinder({
           open: () => open ? openList(open) : show({ page: 'preferences', tab, focus }),
         })
     }
-    for (const { name, detail, section, route, fieldKey } of configurationResults(term, host, fields)) {
+    for (const { name, detail, section, route, fieldKey, edit, work } of configurationResults(term, host, fields)) {
       if (section === 'Chat' && (!chat || (route.query === 'approvals' && !chat.approvalMode))) continue
       if (!fieldKey && section !== 'Chat' && results.some(item => item.name === name)) continue
-      add({ name, detail: (fieldKey ? detail : uiText(section)) + ' · ' + bot, icon: configurationIcon(route), open: () => show(route) })
+      add({ name, detail: (fieldKey ? detail : uiText(section)) + ' · ' + bot, icon: configurationIcon(route), open: () => (edit ? modal('edit', profile) : work ? navigate(work, profile) : show(route)) })
     }
     const rank = (item: Result) => words(item.name) === query || words(uiText(item.name)) === query || words(item.detail.split(' · ')[0]) === query ? 0 :
       words(item.name).startsWith(query) ? 1 : 2
@@ -124,7 +124,7 @@ export function SettingsFinder({
         open: () => show(fieldRoute(term)),
       })
     return results
-  }, [term, text, prefs, host, bot, groups, directory, visit, chat, openList, fields])
+  }, [term, text, prefs, host, bot, profile, groups, directory, visit, chat, openList, fields])
   const selected = results.length ? Math.max(0, results.findIndex(item => resultKey(item) === selection)) : -1
   useEffect(() => {
     list.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' })

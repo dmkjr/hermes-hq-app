@@ -6,10 +6,11 @@ import guide from '../shared/hq2Guide.json'
 import { get, modal, toast, useHQ } from '../store'
 import { computerWords } from '../computerText'
 import { keysHere } from '../shared/computer'
+import { isHQ } from '../shared/availability'
 import { Button, Dialog, Row, Section } from './ui'
 import './hq2Guide.css'
 
-const topics: { id: string; title: string; steps: { label: string; mac?: string; text?: string }[] }[] =
+const topics: { id: string; title: string; steps: { label: string; mac?: string; ownBots?: string; text?: string }[] }[] =
   guide.filter((topic) => topic.steps.some((step) => 'mac' in step || 'text' in step))
 
 function bookmark(topic: string) {
@@ -17,8 +18,8 @@ function bookmark(topic: string) {
 }
 
 export function GuideInvitation() {
-  // There was no first HQ to move from on Windows. The guide stays under More.
-  const show = useHQ((s) => s.host && s.host.platform !== 'win32' && s.host.guideBookmark === undefined)
+  // There was no first HQ to move from on Windows, and HQ's own Bots are for people new to all this. The guide stays under More.
+  const show = useHQ((s) => s.host && !isHQ(s.host) && s.host.platform !== 'win32' && s.host.guideBookmark === undefined)
   if (!show) return null
   function focusMore() {
     // The invitation disappears on open. Leave a stable keyboard return target.
@@ -54,6 +55,7 @@ export function HQ2Guide({ close = () => modal() }: { close?: () => void }) {
   const resume = topics.findIndex((item) => item.id === saved)
   const [index, select] = useState(-1)
   const topic = topics[index]
+  const ownBots = useHQ((s) => !!s.host?.ownBots)
   const last = index === topics.length - 1
   const title = useRef<HTMLHeadingElement>(null)
   useEffect(() => {
@@ -113,14 +115,15 @@ export function HQ2Guide({ close = () => modal() }: { close?: () => void }) {
           {topic?.title ?? uiText("Moving from HQ 1 to HQ 2")}
         </h2>
         {topic ? (
-          topic.steps.map(({ label, mac, text }) =>
-            mac || text ? (
+          topic.steps.map(({ label, mac: usual, ownBots: withOwn, text }) => {
+            const mac = (ownBots && withOwn) || usual
+            return mac || text ? (
               <section key={label}>
                 <h3>{label}</h3>
                 <p>{keysHere(computerWords(mac ?? text ?? ''), get().host?.platform)}</p>
               </section>
-            ) : null,
-          )
+            ) : null
+          })
         ) : (
           <>
             <p>

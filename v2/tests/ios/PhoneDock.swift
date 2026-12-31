@@ -17,6 +17,7 @@ final class PhoneDock: XCTestCase {
         let app = XCUIApplication(bundleIdentifier: "com.hqbot.mobile.preview")
         let setup = Bundle(for: PhoneDock.self).url(forResource: "setup", withExtension: "txt")
         let clawGateway = Bundle(for: PhoneDock.self).url(forResource: "claw-gateway", withExtension: "txt")
+        let hqMac = Bundle(for: PhoneDock.self).url(forResource: "hq-mac", withExtension: "txt")
         let parity = Bundle(for: PhoneDock.self).url(forResource: "parity", withExtension: "txt")
         let sessionsOnly = Bundle(for: PhoneDock.self).url(forResource: "sessions", withExtension: "txt")
         let thinking = Bundle(for: PhoneDock.self).url(forResource: "thinking", withExtension: "txt")
@@ -41,7 +42,7 @@ final class PhoneDock: XCTestCase {
         let appearanceControls = Bundle(for: PhoneDock.self).url(forResource: "controls", withExtension: "txt")
         let openClaw = Bundle(for: PhoneDock.self).url(forResource: "openclaw", withExtension: "txt") != nil
         let modes = [linkedBots, parity, menus, memo, thinking, faces, clawGateway, setup, cards, questions, connectCard, nameChat, gbrain,
-                     themes, sessionsOnly, connections, tiles, icons, moreOnly, inputs, helpers, background]
+                     themes, sessionsOnly, connections, tiles, icons, moreOnly, inputs, helpers, background, hqMac]
         let appearance = try modes.compactMap { $0 }.first.map {
             try String(contentsOf: $0, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
         }
@@ -64,6 +65,8 @@ final class PhoneDock: XCTestCase {
         if Bundle(for: PhoneDock.self).url(forResource: "reduce-transparency", withExtension: "txt") != nil {
             app.launchArguments += ["-HQA11yReduceTransparency", "YES"]
         }
+        // Its Mac runs beside the simulator, where real codes never point.
+        if hqMac != nil { app.launchArguments += ["-HQDebugMacBeside", "YES"] }
         if connections != nil {
             let file = try XCTUnwrap(Bundle(for: PhoneDock.self).url(forResource: "composio", withExtension: "txt"))
             let url = try String(contentsOf: file, encoding: .utf8)
@@ -102,6 +105,10 @@ final class PhoneDock: XCTestCase {
         XCTAssertTrue(address.waitForExistence(timeout: 20), "Missing first-run gateway choice")
         shot("Native first run")
         if guide != nil { checkWelcomeGuide(app, shot: shot) }
+        if hqMac != nil {
+            try checkHQMacBots(app, shot: shot)
+            return
+        }
         if clawGateway != nil {
             try checkOpenClawGateway(app, shot: shot)
             return

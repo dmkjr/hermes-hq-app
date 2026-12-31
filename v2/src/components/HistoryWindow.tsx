@@ -292,14 +292,14 @@ export function HistoryWindow({
     if (gap) rows.push(<div aria-hidden="true" key={'gap:' + index} style={{ height: gap }} />)
     gap = 0
   }
-  groups.forEach(({ id }, i) => {
+  groups.forEach(({ id, shown }, i) => {
     if (!full && (i < start || i > end) && i !== tail && !keep.has(id)) {
       gap += height(id)
       return
     }
     spacer(i)
     rows.push(
-      <div key={'row:' + id} className="history-row" data-history={id}>
+      <div key={'row:' + (shown ?? id)} className="history-row" data-history={id}>
         {children(i)}
       </div>,
     )

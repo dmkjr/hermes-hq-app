@@ -119,11 +119,11 @@ test('a new Mac can get installation help and detect a new standard install with
     )
     expect(probe.installation).toBe('missing')
     await page.reload()
-    await expect(button(page, 'I’m starting from scratch')).toBeVisible()
+    await expect(button(page, 'Set up Hermes')).toBeVisible()
     await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'reduce' })
     await resize(1200, 800)
     await capture(page, info, 'fresh')
-    await button(page, 'I’m starting from scratch').click()
+    await button(page, 'Set up Hermes').click()
     await capture(page, info, 'install')
     await expect(page.getByText('Install Hermes Agent')).toBeVisible()
     await button(page, 'Open installation guide').click()
@@ -173,21 +173,26 @@ test.describe('an address supplied at launch', () => {
   })
 })
 
-test('a missing custom CLI is detected and the same window rechecks the repaired installation', async ({
-  hq: { dir, page, server },
-}) => {
-  const bin = join(dir, hermesFile)
-  await rename(bin, bin + '.disabled')
-  await button(page, 'Try again').click()
-  await button(page, 'I’m starting from scratch').click()
-  await expect(page.getByText(/Correct the absolute path/)).toBeVisible()
-  await expect(button(page, 'Start Hermes')).toHaveCount(0)
-  await rename(bin + '.disabled', bin)
-  await button(page, 'Check installation').click()
-  await expect(page.getByText('Hermes Agent found')).toBeVisible()
-  server.offline = false
-  await button(page, 'Start Hermes').click()
-  await expect(page.locator('#composer')).toBeVisible()
+// The way to Hermes has another name where HQ can also run Bots itself.
+for (const [ownBots, setup] of [[true, 'Set up Hermes'], [false, 'I’m starting from scratch']] as const) test.describe(ownBots ? 'with HQ’s own Bots' : 'without HQ’s own Bots', () => {
+  test.use({ ownBots })
+  test('a missing custom CLI is detected and the same window rechecks the repaired installation', async ({
+    hq: { dir, page, server },
+  }) => {
+    const bin = join(dir, hermesFile)
+    await rename(bin, bin + '.disabled')
+    await button(page, 'Try again').click()
+    await button(page, setup).click()
+    await expect(button(page, setup === 'Set up Hermes' ? 'I’m starting from scratch' : 'Set up Hermes')).toHaveCount(0)
+    await expect(page.getByText(/Correct the absolute path/)).toBeVisible()
+    await expect(button(page, 'Start Hermes')).toHaveCount(0)
+    await rename(bin + '.disabled', bin)
+    await button(page, 'Check installation').click()
+    await expect(page.getByText('Hermes Agent found')).toBeVisible()
+    server.offline = false
+    await button(page, 'Start Hermes').click()
+    await expect(page.locator('#composer')).toBeVisible()
+  })
 })
 
 test('an empty first chat checks the selected model and only drafts the starter question', async ({

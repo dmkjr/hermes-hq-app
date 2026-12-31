@@ -311,6 +311,8 @@ export type LinkedRow = {
   steps?: import('./types').Message[]
   /** Opaque display identity, not a gateway message ID or action ticket. */
   key?: string
+  /** HQ's own Bots: the id a window gave this message, so its bubble stays the same one. */
+  sent?: string
   activity?: { title: string; rows: LinkedRow[] }
   notice?: { title: string; question?: boolean }
   role: 'user' | 'assistant' | 'error'
@@ -371,6 +373,8 @@ export type LinkedView = {
   attachments?: LinkedFile[]
   writable?: boolean
   canQueue?: boolean
+  /** HQ runs this Bot itself, so a message can go to it at any time. */
+  hq?: true
   queue?: LinkedQueue[]
   held?: boolean
   prompt?: LinkedPrompt
@@ -414,6 +418,9 @@ export type LinkedRequest =
           text?: string
         }
       | { action: 'side'; request: import('./clawSide').SideAction }
-      | { action: 'send'; queued?: boolean; text: string; memoId?: string; command?: boolean; commandToken?: string }
+      /** HQ's own Bots: a message that did not go out. Editing gives its files back to the message box. */
+      | { action: 'unsent'; id: string; edit: boolean }
+      /** `again`: written earlier, so it takes only the files it was kept with. */
+      | { action: 'send'; id?: string; again?: boolean; queued?: boolean; text: string; memoId?: string; command?: boolean; commandToken?: string }
     ))
   | { action: 'close'; token: string }

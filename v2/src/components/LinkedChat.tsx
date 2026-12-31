@@ -31,6 +31,7 @@ import { commandInput } from '../shared/hermesCommands'
 import { bareChoice, questionParts } from '../shared/questions'
 import { sideLimit } from '../shared/clawSide'
 import { errorText } from '../shared/identity'
+import { plainSending } from '../shared/hqSending'
 import { maxChatFiles } from '../shared/attachmentLimit'
 import { memoFallback } from '../shared/voiceMemo'
 import type { MemoClip } from '../voice'
@@ -45,7 +46,7 @@ import {
   type LinkedView,
 } from '../shared/linkedBots'
 import { modal, toast, useHQ } from '../store'
-import { readLinkedDraft as readDraft, saveLinkedDraft, type LinkedDraft as Draft } from '../linkedDrafts'
+import { readLinkedDraft as readDraft, saveLinkedDraft, type LinkedDraft as Draft, type LinkedUnsent as Written } from '../linkedDrafts'
 import { firstPress } from '../shared/onePress'
 import { follow, newTransfer } from '../transfers'
 import { speak, stopSpeaking } from '../voice'
@@ -70,6 +71,7 @@ import { TypingContent } from './TypingRow'
 import { MemoPlayer, VoiceMemo } from './VoiceMemo'
 import { MicHold, offerHold, startsHold } from '../shared/micHold'
 import { QueueRows } from './QueueRows'
+import { NotSentActions } from './NotSent'
 import { DismissQuestion } from './QuestionDismissal'
 import { anchor, Button, Dialog, Feedback, Menu, menuGroups, Spinner, type MenuPoint } from './ui'
 import './linkedChat.css'
@@ -123,6 +125,13 @@ function MainChat({
   const [view, show] = useState<LinkedView>()
   const [error, fail] = useState('')
   const [sending, pending] = useState<LinkedRow>()
+  // HQ's own Bots: written while the last message was still going out. They follow it in order.
+  const [later, addLater] = useState<Written[]>([])
+  const backlog = useRef<Written[]>([])
+  /** The one on its way, and the ones that did not go out. Those stay in the chat, where the person can try again. */
+  const outgoing = useRef<Written | undefined>(undefined)
+  const [unsent, showUnsent] = useState<Unsent[]>([])
+  const failed = useRef<Unsent[]>([])
   const [recorder, record] = useState<{ token: string; scope?: string }>()
   // Preview only the original take for a grant returned by this open link.
   // Neither audio nor attachment IDs belong in the persisted text draft.
@@ -146,6 +155,7 @@ function MainChat({
   const pictures = useRef(new Map<string, string>())
   const current = useRef('')
   const inFlight = useRef<string | null>(null)
+  const own = useRef(false)
   const input = useRef<HTMLTextAreaElement>(null)
   const size = useDraftSize(input, keyFor(view?.session), draft.text, choosing || !!view?.blocked)
   useEffect(() => {
@@ -171,6 +181,12 @@ function MainChat({
         return { ...event.view, sessions: previous.sessions, more: previous.more }
       })
     })
+    backlog.current = []
+    addLater([])
+    outgoing.current = undefined
+    keepFailed([])
+    inFlight.current = null
+    pending(undefined)
     openSide(false)
     use(undefined)
     answer(undefined)
@@ -195,11 +211,7 @@ function MainChat({
       .call('linkedChat', { action: 'open', ...target, token, reading: { thoughts: !!readableThoughts } })
       .then((value) => {
         if (current.current === token) {
-          activeKey.current = keyFor(value?.session, value?.owner)
-          const saved = readDraft(activeKey.current)
-          latest.current = saved.text
-          kept.current = saved.links
-          edit(saved)
+          restore(value)
           show(value)
         }
       })
@@ -253,10 +265,32 @@ function MainChat({
     // for review, never silently replay the first one.
     saveDraft(
       activeKey.current,
-      inFlight.current !== null
+      own.current ? { text, ...(links?.length && { links }), unsent: written() }
+        : inFlight.current !== null
         ? { text: [inFlight.current, text].filter(Boolean).join('\n'), unconfirmed: true, ...(links?.length && { links }) }
         : next,
     )
+  }
+  /** Everything written to HQ's own Bot that has not arrived for sure. HQ knows each by its id, so none goes twice. */
+  function written(): Written[] {
+    return [...failed.current.map(({ reason: _, missing: _files, ...row }) => row), ...(outgoing.current ? [outgoing.current] : []), ...backlog.current]
+  }
+  function keepFailed(rows: Unsent[]) {
+    failed.current = rows
+    showUnsent(rows)
+  }
+  /** The words kept for the chat that opens now. */
+  function restore(next?: LinkedView) {
+    activeKey.current = keyFor(next?.session, next?.owner)
+    own.current = !!next?.hq
+    const saved = readDraft(activeKey.current)
+    latest.current = saved.text
+    kept.current = saved.links
+    edit(saved)
+    backlog.current = []
+    addLater([])
+    // Its files were only kept while the chat was open.
+    keepFailed((saved.unsent ?? []).map((row) => ({ ...row, ...(row.files?.length && { missing: true }) })))
   }
   function keyFor(session?: LinkedView['session'], owner = view?.owner) {
     return owner ? linkedDraftKey(owner)
@@ -271,7 +305,8 @@ function MainChat({
     activeKey.current = moved
   }
   async function act(request: LinkedAction, transfer?: string) {
-    if (operating.current || inFlight.current !== null) return
+    // Stop reaches one of HQ's own Bots also while a message is on its way.
+    if (operating.current || (inFlight.current !== null && !(view?.hq && request.action === 'stop'))) return
     const token = current.current
     operating.current = request.action
     wait(true)
@@ -281,11 +316,7 @@ function MainChat({
       if (current.current !== token || !next) return
       if (request.action === 'select') {
         openSide(false)
-        activeKey.current = keyFor(next.session, next.owner)
-        const saved = readDraft(activeKey.current)
-        latest.current = saved.text
-        kept.current = saved.links
-        edit(saved)
+        restore(next)
         choose(false)
       }
       if (request.action === 'setting') carry(next)
@@ -347,12 +378,11 @@ function MainChat({
   const canSend =
     ready &&
     !recorder &&
-    !busy &&
+    (view.hq || (!busy && !sending)) &&
     (!view?.running || view.canQueue) &&
-    !sending &&
     (!!draft.text.trim() || !!files.length || !!draft.links?.length)
   // Typed words, links and attachments go out with the memo, in one message. A command never does.
-  const canSendMemo = ready && !view?.running && !draft.text.trimStart().startsWith('/') && !draft.unconfirmed && !memo && files.length < maxChatFiles
+  const canSendMemo = ready && (!view?.running || !!view.hq) && !draft.text.trimStart().startsWith('/') && !draft.unconfirmed && !memo && files.length < maxChatFiles
   async function keepMemo(take: MemoClip, sendNow: boolean, stillHere: () => boolean, transcript?: string, transcribe?: boolean) {
     if (!recordingHere || !stillHere()) return
     const next = await act({ action: 'memo', data: take.data, wave: take.wave, typedTranscript: transcript, transcribe })
@@ -365,10 +395,19 @@ function MainChat({
   }
   // `ready` words passed the slash check already. A `token` or an empty one marks a command for Hermes to expand.
   async function send(source = view, ready?: { token?: string }) {
+    const underway = inFlight.current !== null || !!operating.current
+    if (view?.hq && source === view && canSend && underway && !commandInput(latest.current)) {
+      const text = underQuote(replying, withLinks(latest.current, kept.current)).trim()
+      if (!text) return
+      sendNext({ id: crypto.randomUUID(), text, time: Date.now() })
+      write('', false, [])
+      if (replying) replyTo(undefined)
+      input.current?.focus()
+      return
+    }
     if (
       (source === view && !canSend) ||
-      inFlight.current !== null ||
-      operating.current ||
+      underway ||
       !source?.writable ||
       source.blocked ||
       (source.running && !source.canQueue)
@@ -377,24 +416,37 @@ function MainChat({
     const typed = commandInput(latest.current)
     if (!ready && typed && (source.canCommand || typed.word === '/find') && source === view) return void run(latest.current.trim())
     const quote = ready ? undefined : replying
-    const text = underQuote(quote, withLinks(latest.current, kept.current))
-    const attachments = source.attachments ?? []
-    if (!text.trim() && !attachments.length) return
-    const memoId = attachments.find((file) => file.memo)?.id
+    await deliver(source, underQuote(quote, withLinks(latest.current, kept.current)), quote, ready)
+  }
+  /** Goes out after what is on its way now. */
+  function sendNext(row: Written) {
+    backlog.current.push(row)
+    addLater([...backlog.current])
+  }
+  async function deliver(source: LinkedView, text: string, quote?: typeof replying, ready?: { token?: string }, follows?: Unsent) {
+    const attachments = follows ? [] : source.attachments ?? []
+    if (!text.trim() && !attachments.length && !follows?.files?.length) return
+    const memoId = follows ? follows.memoId : attachments.find((file) => file.memo)?.id
+    const id = follows?.id ?? crypto.randomUUID()
+    const message: Unsent = follows ?? { id, text, time: Date.now(), ...(attachments.length && { files: attachments.map((f) => f.name) }), ...(memoId && { memo: true, memoId }) }
+    if (source.hq) {
+      const { memoId: _, reason: _reason, missing: _missing, ...row } = message
+      outgoing.current = row
+    }
     inFlight.current = text
-    input.current?.focus()
-    write('', false, [])
-    if (quote) replyTo(undefined)
-    pending({
-      role: 'user',
-      text: text.trim() || (memoId ? memoFallback : attachments.map((f) => f.name).join(', ')),
-      isVoiceMemo: !!memoId,
-    })
+    if (!follows) {
+      input.current?.focus()
+      write('', false, [])
+      if (quote) replyTo(undefined)
+    }
+    pending(writtenRow(message))
+    if (follows) write(latest.current, undefined)
     fail('')
     const token = current.current
     try {
       const next = await window.hq.call('linkedChat', {
         action: 'send',
+        ...(source.hq && { id, ...(follows && { again: true }) }),
         token,
         scope: source.scope,
         owner: source.owner,
@@ -406,6 +458,7 @@ function MainChat({
       if (current.current !== token) return
       if (memoId) takes.current.delete(memoId)
       inFlight.current = null
+      outgoing.current = undefined
       const key = keyFor(next?.session, next?.owner)
       if (key !== activeKey.current) {
         saveDraft(activeKey.current, { text: '' })
@@ -416,15 +469,52 @@ function MainChat({
     } catch (err) {
       if (current.current !== token) return
       inFlight.current = null
-      const message = errorText(err)
-      const uncertain = message.includes(unconfirmedDelivery)
+      if (source.hq) {
+        // It stays where it was written. The next ones don't wait for it.
+        outgoing.current = undefined
+        const reason = plainSending(errorText(err)).replace(unconfirmedDelivery, 'HQ couldn’t send this message.')
+        keepFailed([...failed.current, { ...message, reason }])
+        write(latest.current)
+        return toast(reason)
+      }
+      const reason = errorText(err)
+      const uncertain = reason.includes(unconfirmedDelivery)
       const back = splitLinks(quote ? text.slice(quote.markdown.length).trimStart() : text)
       if (quote) replyTo((now) => now ?? quote)
       write([back.text, latest.current].filter(Boolean).join('\n'), uncertain || draft.unconfirmed, uniqueLinks([...back.links, ...(kept.current ?? [])]))
-      if (!uncertain || !text) fail(message)
+      if (!uncertain || !text) fail(reason)
     } finally {
       pending(undefined)
     }
+  }
+  useEffect(() => {
+    if (!later.length || sending || busy || inFlight.current !== null || operating.current || !ready || !view?.hq) return
+    const next = backlog.current.shift()
+    addLater([...backlog.current])
+    if (next) void deliver(view, next.text, undefined, undefined, next)
+  }, [later, sending, busy, view, ready])
+  useEffect(() => {
+    // Nothing goes out of a chat that lost its connection or became read-only.
+    if (!view?.hq || !view.blocked || sending || !later.length) return
+    keepFailed([...failed.current, ...backlog.current.splice(0)])
+    addLater([])
+  }, [view?.hq, view?.blocked, sending, later])
+  const forget = (row: Unsent) => {
+    keepFailed(failed.current.filter((other) => other.id !== row.id))
+    write(latest.current)
+  }
+  function sendAgain(row: Unsent) {
+    if (!ready || row.missing) return
+    sendNext({ ...row, reason: undefined } as Written)
+    forget(row)
+  }
+  async function editUnsent(row: Unsent, back = true) {
+    if (row.files?.length && !row.missing && !(await act({ action: 'unsent', id: row.id, edit: back }))) return
+    forget(row)
+    if (!back) return
+    const { text, links } = splitLinks(row.text)
+    write([text, latest.current].filter(Boolean).join('\n'), false, uniqueLinks([...links, ...(kept.current ?? [])]))
+    input.current?.focus()
   }
   // Commands run in this linked chat. The ones that open something here use this window's own controls.
   async function run(text: string, reviewed = false) {
@@ -514,7 +604,9 @@ function MainChat({
   const label = name + ' · ' + (view?.session?.title || 'Main chat')
   const source = gateway + ' · @' + target.profile
   const working = !!view?.running && !view.blocked
-  const stopping = working && !(view.canQueue && canSend)
+  // One of HQ's own Bots takes a written reply also while it asks something.
+  const asks = !!view?.prompt || !!view?.approval
+  const stopping = working && !view.hq && !(view.canQueue && canSend)
   const face = (size: number) =>
     view?.face ? <Face bot={view.face} size={size} working={working} /> : <LinkedFace bot={bot} size={size} />
   const direct = !!target.directory && !view?.scope
@@ -563,8 +655,8 @@ function MainChat({
     pictures: pictures.current,
     busy: busy || !!sending || !!recorder,
     writable: ready,
-    waiting: !!view?.running || !!view?.queue?.length,
-    canQueue: !!view?.canQueue,
+    waiting: view?.hq ? asks : !!view?.running || !!view?.queue?.length,
+    canQueue: !!view?.canQueue && !(view.hq && asks),
   }
   const notices = (
     <>
@@ -721,6 +813,20 @@ function MainChat({
               name={name}
               view={view}
               sending={sending}
+              later={later}
+              unsent={unsent.map((row) => ({
+                row: writtenRow(row),
+                actions: (
+                  <NotSentActions
+                    title={row.reason}
+                    missing={!!row.missing}
+                    readOnly={!ready}
+                    retry={() => sendAgain(row)}
+                    edit={() => void editUnsent(row).catch(toast)}
+                    dismiss={() => void editUnsent(row, false).catch(toast)}
+                  />
+                ),
+              }))}
               busy={busy || !!sending}
               find={find}
               closeFind={() => {
@@ -838,7 +944,7 @@ function MainChat({
                     spellCheck={spellcheck}
                     value={draft.text}
                     aria-label={'Message ' + name}
-                    placeholder={'Message ' + name}
+                    placeholder={view?.hq && asks ? uiText('Write a reply') : 'Message ' + name}
                     disabled={!ready}
                     {...slash.aria}
                     onPaste={(e) => {
@@ -903,12 +1009,15 @@ function MainChat({
                       record({ token: current.current, scope: view?.scope })
                     }}
                   />
+                  {working && view.hq && (
+                    <Button icon={Square} size={13} className="stop" label={uiText("Stop reply")} onClick={() => void act({ action: 'stop' })} />
+                  )}
                   <Button
                     icon={stopping ? Square : ArrowUp}
                     size={20}
                     className="send"
                     disabled={stopping ? busy || !!sending || !view?.writable : !canSend}
-                    label={stopping ? uiText("Stop reply") : working ? uiText("Queue message") : uiText("Send message")}
+                    label={stopping ? uiText("Stop reply") : working && !view?.hq ? uiText("Queue message") : uiText("Send message")}
                     onClick={() => stopping ? void act({action:'stop'}) : void send()}
                   />
                 </div>
@@ -960,6 +1069,20 @@ function MainChat({
   )
 }
 
+type Unsent = Written & { reason?: string; missing?: boolean; memoId?: string }
+/** A written message as the chat shows it. */
+const writtenRow = ({ id, text, time, files, memo }: Written): LinkedRow => ({
+  role: 'user',
+  text: text.trim() || (memo ? memoFallback : ''),
+  time,
+  isVoiceMemo: !!memo,
+  sent: id,
+  ...(files?.length && !memo && { files: files.map((name, i) => ({ id: id + ':' + i, name })) }),
+})
+const follows = (row: LinkedRow, last: LinkedRow, failed: boolean) =>
+  !failed && last.role === 'user' && !last.reactions?.length && !!row.time && !!last.time &&
+  row.time >= last.time && row.time - last.time < 5 * 60 * 1000
+
 // Only the presentation is shared with ChatPane. Never mount the ordinary
 // Composer, Bubble or FileChip with a linked profile in the active window. Every
 // action in a message goes through LinkedReading, to the Bot's own gateway.
@@ -968,6 +1091,8 @@ function Conversation({
   name,
   view,
   sending,
+  later,
+  unsent,
   busy,
   find,
   closeFind,
@@ -980,6 +1105,8 @@ function Conversation({
   name: string
   view?: LinkedView
   sending?: LinkedRow
+  later: Written[]
+  unsent: { row: LinkedRow; actions: ReactNode }[]
   busy: boolean
   find?: { selection: string }
   closeFind: () => void
@@ -991,12 +1118,25 @@ function Conversation({
   const log = useRef<HTMLDivElement>(null)
   const { scroll, jump } = useTranscriptScroll(draftKey, view?.session?.id)
   const rows = view?.rows ?? []
-  const groups = rows.map((row, index) => ({ id: row.id ?? row.key ?? String(index), join: !!row.joined, row }))
+  const groups: { id: string; shown?: string; join: boolean; row: LinkedRow; actions?: ReactNode }[] =
+    rows.map((row, index) => ({ id: row.id ?? row.key ?? String(index), shown: row.sent, join: !!row.joined, row }))
   const history = useMemo(() => (view?.rows ?? []).flatMap((row) => row.cards?.flatMap(({ card }) => card ?? []) ?? []), [view?.rows])
-  if (sending) groups.push({ id: 'sending', join: false, row: sending })
+  // The saved message can arrive just before its receipt. It is still one bubble.
+  for (const { row, actions } of unsent)
+    if (!rows.some((saved) => saved.sent === row.sent)) {
+      const next = groups.findIndex((other) => !!other.row.time && other.row.time > row.time!)
+      groups.splice(next < 0 ? groups.length : next, 0, { id: row.sent!, shown: row.sent, join: false, row, actions })
+    }
+  for (const row of [...(sending ? [sending] : []), ...later.map(writtenRow)])
+    if (!row.sent || !rows.some((saved) => saved.sent === row.sent)) {
+      // It stands as close to the one before it as it will once it is saved.
+      const last = groups.at(-1)
+      const join = !!view?.hq && !!last && follows(row, last.row, !!last.actions)
+      groups.push({ id: row.sent ?? 'sending', shown: row.sent, join, row: join ? { ...row, joined: true } : row })
+    }
   useLayoutEffect(() => {
     if (sending && log.current) scroll.bottom(log.current)
-  }, [sending, scroll])
+  }, [sending, later.length, scroll])
   return (
     <>
       {find && <ChatFind request={find} scroll={scroll} earlier={earlier} paging={busy} onClose={closeFind} />}
@@ -1016,11 +1156,14 @@ function Conversation({
           )}
           {!groups.length && empty}
           <HistoryWindow groups={groups} scroll={scroll} find={!!find} onEarlier={earlier && !busy ? () => void earlier() : undefined}>
-            {(index) => <LinkedBubble row={groups[index].row} history={history} disabled={busy || !!sending} retry={retry} />}
+            {(index) => <>
+              <LinkedBubble row={groups[index].row} history={history} disabled={busy || !!sending} retry={retry} />
+              {groups[index].actions}
+            </>}
           </HistoryWindow>
           {(sending || view?.running) && !view?.blocked && !rows.some((r) => r.streaming) && (
             <div className="working-indicator" role="status">
-              <TypingContent name={name} label={sending ? uiText("Sending…") : undefined} />
+              <TypingContent name={name} label={sending && !view?.hq ? uiText("Sending…") : undefined} />
             </div>
           )}
         </div>

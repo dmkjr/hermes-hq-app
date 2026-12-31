@@ -16,7 +16,9 @@ export function answeredBy(chat:Pick<Thread,'rows'|'model'|'modelOverride'>):Mod
   }
 }
 
-export function sessionFacts(chat:Thread,stats?:SessionStats,gateway?:string,now=Date.now(),clock=(ms:number)=>new Date(ms).toLocaleTimeString(undefined,{hour:'numeric',minute:'2-digit'})){
+export function sessionFacts(chat:Thread,stats?:SessionStats,gateway?:string,now=Date.now(),clock=(ms:number)=>new Date(ms).toLocaleTimeString(undefined,{hour:'numeric',minute:'2-digit'}),
+  /** Names for HQ's own Bots, whose ids say nothing to a person. */
+  names?:Record<string,string|undefined>){
   const stood=answeredBy(chat)
   const u=chat.usage
   const number=(v?:number|null)=>v!=null&&Number.isFinite(v)&&v>=0?v.toLocaleString():undefined
@@ -36,6 +38,8 @@ export function sessionFacts(chat:Thread,stats?:SessionStats,gateway?:string,now
     ['Compressions',number(stats?.compression_count??u?.compressions)],
     ['Reported cost',spend!=null&&Number.isFinite(spend)&&spend>=0?Intl.NumberFormat('en-US',{style:'currency',currency:'USD',maximumFractionDigits:6}).format(spend):undefined]
   ]
-  return entries.flatMap(([label,value])=>typeof value==='string'&&value.trim()?
+  const shown=names?entries.filter(([label])=>!['Gateway','Chat','Stored chat','Source'].includes(label))
+    .map(([label,value]):[string,string|undefined]=>[label,label in names?names[label]:value]):entries
+  return shown.flatMap(([label,value])=>typeof value==='string'&&value.trim()?
     [[label,scrubCredentials(value).replace(/[\u0000-\u001f]/g,' ').slice(0,2048)] as const]:[])
 }

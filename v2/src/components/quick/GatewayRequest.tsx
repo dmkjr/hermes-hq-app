@@ -116,6 +116,7 @@ export function GatewayPrompt({ r, question }: { r: Request; question: Question 
     // Two gateways can have a Bot of the same name. A standing rule must say which one it is for.
     name: r.name + ' · ' + r.bot,
     claw: r.openClaw,
+    hq: r.hq,
     blocked: blockedText(r),
     online: true,
     current: () =>

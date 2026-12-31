@@ -2,7 +2,7 @@ import { macOrWindows } from './shared/computer'
 import { uiText } from './shared/localization'
 import {categories as notificationCategories} from './shared/notifications'
 import { agentResults, categories, knownFields, fieldLabel, matchWords, pages, settingsPageLabels, words } from './shared/agent'
-import { canOpenAgent, canOpenPreference, canUseMicrophone, isOpenClaw, isRemote } from './shared/availability'
+import { canOpenAgent, canOpenPreference, canUseMicrophone, clawLook, isHQ, isOpenClaw, isRemote } from './shared/availability'
 import { paymentsAvailable } from './shared/payments'
 import { clawSearchText, clawSections, type ClawSection } from './shared/clawSections'
 import type { HostInfo } from './shared/types'
@@ -154,6 +154,10 @@ const sections: Record<SettingsTab, Section> = {
       ['Alarms & timers','alarm clock timer ring wake reminder sound'],
       ['Email & text drafts','mail email drafts attachments text message SMS iMessage Messages'],
     ],
+  },
+  Phones: {
+    aliases: 'iPhone iPad mobile phone pair connect scan QR code remote',
+    controls: [['Add a Phone', 'iPhone iPad pair connect scan QR code']],
   },
   'Voice & microphone': {
     aliases: 'voice chat speaking speed read aloud',
@@ -326,8 +330,10 @@ const clawVoiceControls = new Set([
 // The palette and the Settings sidebar resolve to the same control and prerequisite.
 export function preferenceResults(query: string, prefs: Preferences, host?: HostInfo) {
   const recording = canUseMicrophone(host, prefs)
-  const matches = settingsMatches(query, prefs, isRemote(host), isOpenClaw(host))
+  const matches = settingsMatches(query, prefs, isRemote(host), clawLook(host))
   return matches.filter(({ tab, name }) => {
+    // HQ's own Bots take a message at any time, so there is nothing to choose.
+    if (name === 'Send while replying' && isHQ(host)) return false
     if (name === 'Follow gateway theme' && !host?.clawCatalogs?.themes) return false
     if (tab === 'Voice & microphone') {
       if (
@@ -422,6 +428,13 @@ export function gatewayResults(query: string, host?: HostInfo) {
       entry: 'ssh',
     })
   if (
+    host?.ownBots &&
+    (translated('Run Bots on this Mac') ||
+    (/\b(?:run|local|own|without|codex|claude|ollama|studio|api|harness|key)\b/.test(term) &&
+      matchWords('Run Bots on this Mac computer locally local own HQ without Hermes OpenClaw gateway harness API key Claude Code Codex Ollama LM Studio', term)))
+  )
+    matches.push({ name: 'Run Bots on this Mac', detail: 'No gateway to install', entry: 'hq' })
+  if (
     translated('Connect to OpenClaw') || (/open ?claw/.test(term) &&
     matchWords('Connect to OpenClaw Open Claw gateway setup code token password sign in chat add', term))
   )
@@ -434,16 +447,37 @@ type ConfigurationResult = {
   name: string
   detail: string
   route: Exclude<SettingsRoute, { page: 'preferences' }>
-  section: 'OpenClaw' | 'Interactive setup' | 'Hermes' | 'Advanced settings' | 'Settings' | 'Chat'
+  /** Opens Edit Bot instead of a page. */
+  edit?: true
+  /** Opens a page of More. */
+  work?: 'memory' | 'skills'
+  section: 'HQ' | 'OpenClaw' | 'Interactive setup' | 'Hermes' | 'Advanced settings' | 'Settings' | 'Chat'
 }
 
 export function fieldRoute(query: string): ConfigurationResult['route'] {
   return { page: 'settings', query: query || undefined }
 }
 
+/** What Memory and Skills hold when HQ runs the Bots. */
+export const hqWork: Record<'memory' | 'skills', { detail: string; aliases: string }> = {
+  memory: { detail: 'What your Bots remember, and what they know about you', aliases: 'notes remember forget about you facts' },
+  skills: { detail: 'Steps your Bots follow when a task calls for them', aliases: 'instructions abilities add install new SKILL.md Claude Code Codex' },
+}
 export function configurationResults(query: string, host?: HostInfo, fields?: FieldInfo[]) {
   const matches: ConfigurationResult[] = []
   const remote = isRemote(host)
+  if (isHQ(host)) {
+    if (matchWords(uiText('Models & keys') + ' Models & keys providers API key Claude Code Codex Ollama LM Studio OpenAI Anthropic OpenRouter local custom address', query))
+      matches.push({ section: 'HQ', name: 'Models & keys', detail: 'What runs your Bots', route: { page: 'model' } })
+    if (matchWords(uiText('What it may do') + ' ' + uiText('Bot instructions') + ' What it may do permissions access approvals ask first full access folder instructions personality', query))
+      matches.push({ section: 'HQ', name: 'Edit Bot', detail: 'Instructions, folder and what it may do', route: { page: 'profile' }, edit: true })
+    for (const work of ['memory', 'skills'] as const) {
+      const name = destinations[work].label
+      if (matchWords([uiText(name), name, hqWork[work].aliases].join(' '), query))
+        matches.push({ section: 'HQ', name, detail: hqWork[work].detail, route: { page: work === 'memory' ? 'memory' : 'extensions' }, work })
+    }
+    return matches
+  }
   if (isOpenClaw(host)) {
     for (const [key, name] of Object.entries(clawSections))
       if (canOpenAgent(host, 'system', key) && matchWords(uiText(name) + ' ' + clawSearchText(key as ClawSection, host?.clawCatalogs?.skillSearch), query))

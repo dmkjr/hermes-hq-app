@@ -1,6 +1,6 @@
 import type {GatewayClient} from '../vendor/hermes/node/gateway-client'
 import type {InboxListResult} from '../vendor/hermes/gateway-contract.generated'
-import type { Bot } from '../src/shared/types'
+import type { Bot, WaitingChats } from '../src/shared/types'
 import { quietPreview } from '../src/shared/chatPreview'
 import { closedPreview, closedRooms, extraTime, mainActivity, roomCache, savedOrder, type RoomPlace } from './closedRoster'
 import {Profiles} from './profiles'
@@ -13,7 +13,9 @@ import {needsReauth,safePresence,type GatewayPresence,type GatewayMarker} from '
  * times and a chat identifier.
  * No account tokens, prompt contents or file grants travel with it. Last messages, roles and
  * group chats join it only while All Gateways Together is on, and are never saved or logged. */
-type AgentDirectory = { roster(input: {}, words?: boolean): Promise<Bot[]>; photo?(profile: string): Promise<unknown>; close(): void }
+type AgentDirectory = { roster(input: {}, words?: boolean): Promise<Bot[]>; photo?(profile: string): Promise<unknown>
+  /** Chats that wait for the person, where the Bots' own list does not say. */
+  waiting?(): Promise<WaitingChats>; close(): void }
 export type Together = { on(): boolean; places(): ReadonlyMap<string, RoomPlace> | undefined
   /** What this device last read there, from the gateway's own window. */
   marks?(): ReadonlyMap<string, GatewayMarker> | undefined }
@@ -94,6 +96,7 @@ export class DirectoryReader{
           ...rooms.map(b => ({...b, hidden: !!places?.get(b.id)?.hidden, pinned: !!places?.get(b.id)?.pinned})),
         ]
       } else this.rooms = roomCache()
+      if (claw?.waiting) live = new Map((await claw.waiting().catch(() => undefined))?.chats.map(({ profile, sid }) => [profile, { attention: sid }]))
       pictures = await photos
     } finally {
       claw?.close()

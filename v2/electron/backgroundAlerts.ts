@@ -36,7 +36,7 @@ export type AlertHandlers = {
   settled(id: string): void
 }
 export type AlertPreferences = NonNullable<GatewaySnapshot['alerts']>
-/** What a window leaves behind when it closes. Nothing here is saved. */
+/** What a window leaves behind when it closes. Only HQ's own Bots keep a part of it, to alert before their window opens. */
 export type AlertContext = {
   markers: GatewayMarker[]
   preferences?: AlertPreferences

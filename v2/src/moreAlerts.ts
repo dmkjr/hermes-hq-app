@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useHQ } from './store'
-import { isOpenClaw } from './shared/availability'
+import { isHQ, isOpenClaw } from './shared/availability'
 import type { ClawNeed } from './shared/clawTools'
 import { offVisibilityChange, onVisibilityChange, windowHidden } from './windowVisibility'
 
@@ -110,7 +110,7 @@ export function useConnectorIssues(open: boolean) {
 /** What an OpenClaw gateway is waiting on, read when it connects and when it reports a change. */
 export function useClawNeeds(open: boolean): ClawNeed[] {
   const key = useHQ((s) =>
-    s.status === 'online' && isOpenClaw(s.host)
+    s.status === 'online' && isOpenClaw(s.host) && !isHQ(s.host)
       ? JSON.stringify([
           s.host?.gatewayId,
           s.bots.find((b) => b.primary && !b.members)?.id ?? s.bots.find((b) => !b.members)?.id ?? 'main',

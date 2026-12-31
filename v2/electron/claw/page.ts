@@ -45,6 +45,8 @@ export type Surface = {
   handle: (event: import('../../src/shared/clawLive').LiveAction, shell?: string) => Promise<void> | void
 }
 export type HostOps = {
+  /** HQ runs these Bots itself, so its own words apply and only choices that work there show. */
+  hq?: boolean
   terminalFiles?: () => Promise<{ name: string; data: Buffer }[]>
   fingerprint?: () => string | undefined
   /** What a proxy in front of the gateway asks for. */
@@ -367,7 +369,8 @@ export class Page {
         grant,
         reason: safe(reason),
         complete,
-        sensitive:
+        // Nothing leaves this computer, and chatting with the Bot can do as much. The review is enough.
+        sensitive: this.host.hq ? false :
           options.danger ||
           fields.some((f) => f.kind === 'secret' || f.private) ||
           options.sensitive === true

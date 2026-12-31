@@ -17,6 +17,7 @@ export type OtherRequest = {
   profile: string
   sid: string
   openClaw: boolean
+  hq?: boolean
 }
 
 /** Requests whose words are already in this window: approvals first, oldest chat first. */
@@ -95,7 +96,8 @@ export function otherRequests(sections: GatewaySection[] | undefined, names: { i
               bot: b.name,
               profile: b.profile,
               sid: b.attention,
-              openClaw: s.engine === 'openclaw',
+              openClaw: s.engine === 'openclaw' && s.harness !== 'hq',
+              ...(s.harness === 'hq' && { hq: true }),
             },
           ]
         : [],

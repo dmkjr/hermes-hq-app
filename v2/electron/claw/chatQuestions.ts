@@ -116,7 +116,8 @@ export class ChatQuestions {
     private request: (method: string, params: Data) => Promise<Data>,
     private can: (method: string) => boolean,
     private show: (question: Question) => void,
-    private remove: (id: string) => void,
+    /** `replied` when the person wrote a message instead of using the card. */
+    private remove: (id: string, replied: boolean) => void,
     private listCached?: () => Promise<Data>,
     private onResolved?: () => void,
   ) {}
@@ -132,8 +133,8 @@ export class ChatQuestions {
       .filter((q) => !q.expiresAt || q.expiresAt > Date.now())
   }
 
-  private drop(id: string) {
-    if (this.entries.delete(id)) this.remove('ocq:' + id)
+  private drop(id: string, replied = false) {
+    if (this.entries.delete(id)) this.remove('ocq:' + id, replied)
   }
 
   event(name: string, payload: Data) {
@@ -153,7 +154,7 @@ export class ChatQuestions {
     if (name === 'question.requested' && source.sessionKey !== this.chat.sid) return
     // A resolution can have only an ID. It still supersedes an in-flight list.
     this.restoring?.add(id)
-    if (name !== 'question.requested' || !this.can('question.resolve')) return this.drop(id)
+    if (name !== 'question.requested' || !this.can('question.resolve')) return this.drop(id, payload.replied === true)
     const question = display(source, this.chat)
     if (!question) return this.drop(id)
     const old = this.entries.get(id)

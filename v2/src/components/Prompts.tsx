@@ -1,3 +1,4 @@
+import { skillAsks, skillRequest } from '../shared/hqSkills'
 import { uiText } from '../shared/localization'
 import { FieldDictation } from './FieldDictation'
 import { OnePassword } from './agent/OnePassword'
@@ -19,6 +20,7 @@ import {
 } from 'lucide-react'
 import type { Ops, Question, Thread } from '../shared/types'
 import { get, loadChat, toast, toggle, update, useHQ } from '../store'
+import { isHQ } from '../shared/availability'
 import {
   explainFirst,
   hasQuestionContext,
@@ -80,6 +82,33 @@ function Expiry({ at }: { at: number }) {
   ) : null
 }
 
+/** What a request covers. `whole` says so when part of it is out of sight, because scroll bars hide themselves. */
+function RequestText({ text, whole, words }: { text: string; whole: boolean; /** Text to read, not code. */ words?: boolean }) {
+  const box = useRef<HTMLPreElement>(null)
+  const [more, setMore] = useState(false)
+  const [open, setOpen] = useState(false)
+  useEffect(() => {
+    const element = box.current
+    if (!whole || !element) return
+    const measure = () => setMore(element.scrollHeight > element.clientHeight + 2)
+    const watch = new ResizeObserver(measure)
+    watch.observe(element)
+    measure()
+    return () => watch.disconnect()
+  }, [whole, text])
+  return (
+    <>
+      <pre ref={box} tabIndex={0} className={[words && 'words', open ? 'open' : more && 'part'].filter(Boolean).join(' ') || undefined} aria-label={uiText('Request details')}>
+        {text}
+      </pre>
+      {(more || open) && (
+        <button type="button" className="secondary prompt-more" aria-expanded={open} onClick={() => setOpen(!open)}>
+          {open ? uiText('Show less') : uiText('Show all %@ lines').replace('%@', String(text.split('\n').length))}
+        </button>
+      )}
+    </>
+  )
+}
 function QuestionHeading({ text, formatContext = false }: { text: string; formatContext?: boolean }) {
   const { context, title } = questionParts(text)
   return (
@@ -105,6 +134,8 @@ type PromptProps = {
 export type PromptHost = {
   name: string
   claw: boolean
+  /** HQ runs this Bot itself, so every request is answered here. */
+  hq?: boolean
   /** Why it cannot be answered here. */
   blocked?: string
   online: boolean
@@ -195,8 +226,10 @@ function Request({ q, t, chatKey, dictating, onCall, listed, host }: PromptProps
     identify('')
   }, [q.frame, review, expired, t.promptDisconnected, t.profile, t.sid])
   const ownClaw = useHQ((s) => s.host?.engine === 'openclaw')
+  const ownHQ = useHQ((s) => isHQ(s.host))
   const ownLock = useHQ((s) => s.host?.readOnly)
   const claw = host ? host.claw : ownClaw
+  const hq = host ? host.hq : ownHQ
   const readOnly = host ? !!host.blocked : ownLock
   // Offer to move a login only after this gateway says 1Password can do it.
   const [movable, allowMove] = useState('')
@@ -397,10 +430,11 @@ function Request({ q, t, chatKey, dictating, onCall, listed, host }: PromptProps
       }
     : {
         once: 'Allow once',
-        session: 'Allow this session',
+        session: hq ? uiText('Allow in this chat') : 'Allow this session',
         always: 'Always allow',
         deny: 'Deny',
       }
+  const skill = !!hq && approval && skillAsks.includes(q.title)
   const secure = q.type === 'secret' || q.type === 'sudo'
   const rotate = () => {
     protect('')
@@ -438,7 +472,7 @@ function Request({ q, t, chatKey, dictating, onCall, listed, host }: PromptProps
   return (
     <div
       ref={container}
-      className={clarify ? 'prompt question-prompt' : 'prompt'}
+      className={clarify ? 'prompt question-prompt' : hq && approval ? 'prompt hq-request' : 'prompt'}
       role="group"
       onContextMenu={
         copied &&
@@ -463,7 +497,7 @@ function Request({ q, t, chatKey, dictating, onCall, listed, host }: PromptProps
           toggleSize()
         }
       }}
-      aria-label={claw ? uiText('OpenClaw request') : uiText('Hermes request')}
+      aria-label={uiText(hq ? 'Bot request' : claw ? 'OpenClaw request' : 'Hermes request')}
     >
       {menu && copied && (
         <Menu
@@ -554,17 +588,20 @@ function Request({ q, t, chatKey, dictating, onCall, listed, host }: PromptProps
       ) : (
         <h3>
           {approval ? <ShieldCheck size={18} /> : <AlertCircle size={18} />}
-          {schedule ? uiText(q.title) : q.title}
+          {schedule || (hq && approval) ? uiText(q.title) : q.title}
           {sending && <Spinner />}
         </h3>
       )}
       {approval && <ApprovalFacts card={q.approval} />}
       {schedule && q.detail && <JobText key={reviewKey} text={q.detail} />}
       {!clarify && !schedule && !repeatsHost && q.detail && q.detail !== q.title && q.detail !== q.site && (
-        <pre tabIndex={0} aria-label={uiText('Request details')}>
-          {q.detail}
-        </pre>
+        <RequestText key={reviewKey} text={skill ? skillRequest(q.detail) : q.detail} whole={!!hq && approval} words={skill} />
       )}
+      {q.notes?.map(([words, ...names]) => (
+        <small className="prompt-note" key={words}>
+          {uiText(words).replace(/%@/g, () => names.shift() ?? '')}
+        </small>
+      ))}
       {approval && <ApprovalWhy card={q.approval} />}
       {expired || t.promptDisconnected || t.error ? (
         <div className="prompt-options" role="status">
@@ -593,7 +630,7 @@ function Request({ q, t, chatKey, dictating, onCall, listed, host }: PromptProps
         </>
       ) : (
         <>
-          {q.restored && <small>{uiText('Restored after Hermes restarted')}</small>}
+          {q.restored && <small>{uiText(hq ? 'Restored after HQ restarted' : 'Restored after Hermes restarted')}</small>}
           {q.expiresAt ? (
             <Expiry at={q.expiresAt} />
           ) : (
@@ -753,12 +790,12 @@ function Request({ q, t, chatKey, dictating, onCall, listed, host }: PromptProps
               <small role="status">
                 {q.approvalSent
                   ? 'Response sent. Waiting for confirmation.'
-                  : claw
+                  : claw && !hq
                     ? 'Respond in OpenClaw.'
                     : 'No decisions are available for this request.'}
               </small>
             )}
-            {approval && claw && !host && !choices.length && !q.approvalSent && (
+            {approval && claw && !hq && !host && !choices.length && !q.approvalSent && (
               <button
                 className="secondary"
                 type="button"

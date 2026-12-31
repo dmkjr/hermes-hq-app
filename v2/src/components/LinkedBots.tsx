@@ -193,7 +193,7 @@ export function LinkedBotsDialog({
     const prior = saved?.find((s) => s.id === source.id)
     const bots = linkChoices(source, prior)
     const claw = source.engine === 'openclaw'
-    const label = source.name + (claw ? ' · OpenClaw' : ' · Hermes')
+    const label = source.name + ' · ' + (source.harness === 'hq' ? 'HQ' : claw ? 'OpenClaw' : 'Hermes')
     const matches = bots.filter((b) => matchWords([label, b.name, '@' + b.profile].join(' '), q))
     if (!matches.length && !matchWords(label, q)) return null
     let all = prior?.all === true

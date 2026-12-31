@@ -24,7 +24,7 @@ import {
   toolArguments, toolProgress, toolResult,
 } from './openClawText'
 import { millis, record, safeName, string, toBot } from '../src/shared/identity'
-import { shortResult, toolTitle } from '../src/shared/messages'
+import { refusedTitle, shortResult, toolTitle } from '../src/shared/messages'
 import { catalog, effort, modelPair, modelSelection } from './claw/models'
 import { promptReview } from '../src/shared/questions'
 import { allowedWhileWorking, checkListed } from '../src/shared/sessionReview'
@@ -47,16 +47,19 @@ import type {
 import type { Files } from './files'
 import type { Upload } from './uploads'
 import type { Recovery } from './recovery'
+import { recoveryKind } from '../src/shared/timeline'
+
+type Decision = ReturnType<typeof decisionInfo>
 
 // What HQ lists under Needs you. The same names as the iPhone app watches.
 const needsAttention = /^(question\.(requested|resolved)|(exec|plugin|openclaw)\.approval\.(requested|resolved)|device\.pair\.(requested|resolved|changed)|node\.pair\.(requested|resolved)|channels\.changed)$/
 type Fields = Record<string, unknown>
-type Hooks = {
+export type Hooks = {
   onClose: () => void
   onEvent: (name: string, payload: unknown,seq?:number) => void
   onGap: () => void
 }
-type Wire = {
+export type Wire = {
   readonly ready: boolean
   connect(): Promise<Fields>
   close(): void
@@ -67,6 +70,7 @@ type Run = {
   raw: string
   shown: string
   beforeTool?: string
+  segment?: number
   seq: number
   terminalVisible?: string
   cleaner?: StreamingReply
@@ -74,7 +78,7 @@ type Run = {
   lastEmitAt?: number
   dirty?: boolean
 }
-type Session = {
+export type Session = {
   profile: string
   sid: string
   generation: number
@@ -138,7 +142,7 @@ function usage(value: unknown): Usage | undefined {
 }
 // Pagination counts gateway records, not the number of bubbles they produce.
 // OpenClaw row IDs stay in the entry: namespace to avoid exposing Hermes rewind.
-function transcript(data: Fields, offset: number, byMessage?: Map<string, unknown[]>): Page {
+function transcript(data: Fields, offset: number, byMessage: Map<string, unknown[]>, failed: (row: Fields) => string): Page {
   if (!Array.isArray(data.messages)) throw Error('OpenClaw couldn’t load this conversation.')
   const rows: Message[] = []
   const calls = new Map<string, Message>()
@@ -150,6 +154,7 @@ function transcript(data: Fields, offset: number, byMessage?: Map<string, unknow
     const role = string(raw.role).toLowerCase()
     const time = instant(raw.timestamp ?? raw.ts ?? raw.createdAt)
     const meta = record(raw.__openclaw)
+    const sent = record(meta.sent)
     const serial = count(meta.seq) || (total || 2_000_000_000) - offset - messages.length + index + 1
     const messageId = label(meta.id) || label(raw.id)
     const id = 'entry:claw:' + (messageId || serial)
@@ -174,6 +179,7 @@ function transcript(data: Fields, offset: number, byMessage?: Map<string, unknow
         const output = toolResult(r)
         item.toolFailed = output.is_error
         item.result = output.result_text
+        item.text = refusedTitle(output.is_error, output.result_text) || item.text
         item.outcomeUnavailable = false
         calls.delete(callId)
       }
@@ -240,10 +246,12 @@ function transcript(data: Fields, offset: number, byMessage?: Map<string, unknow
       const decision = user ? messageDecision(raw) : undefined
       rows.push({ id, role: user ? 'user' : 'assistant', text, time, ...reactions,
         ...(decision ? { decision, protectedTurn: true } : {}),
-        ...(count(raw.row_id) ? {reactionRow:count(raw.row_id)} : {}), ...(files.length ? { files } : {}) })
+        ...(count(raw.row_id) ? {reactionRow:count(raw.row_id)} : {}), ...(files.length ? { files } : {}),
+        // Only HQ's own Bots name the send a row came from, and whether the Bot has yet to take it up.
+        ...(user && label(sent.id) ? { run: label(sent.id), ...(sent.waiting === true ? { waiting: true } : {}) } : {}) })
     }
     if (!user && raw.stopReason === 'error' && !text.trim())
-      rows.push({ id: id + ':error', role: 'error', time, text: 'OpenClaw couldn’t finish this reply.' })
+      rows.push({ id: id + ':error', role: 'error', time, text: failed(raw) })
   }
   const next = count(data.nextOffset) || offset + messages.length
   const more = data.hasMore === true || (data.hasMore == null && next < total)
@@ -348,21 +356,21 @@ export class OpenClawChat {
   private eventCount = 0
   private toolEvents=new Set<(name:string,payload:Fields)=>void>()
   private sideChats=new ClawSideChats()
-  private bots = new Map<string, Bot>()
+  protected bots = new Map<string, Bot>()
   private photos = new Map<string, string>()
   private resolvedAvatars = new Map<string, { descriptor: string; image?: string }>()
   private avatarRevisions = new Map<string, string>()
   private activeUsageProfiles = new Set<string>()
-  private opened = new Map<string, Session>()
+  protected opened = new Map<string, Session>()
   private entries = new Map<string, Fields>()
   private rosterRows = new Map<string, Fields>()
   private approvalVersion=0
   private questionVersion=0
   private gatewayListCache = new Map<string, GatewayListCacheEntry>()
-  private approvals = new Map<string, { chat: Session; kind:ApprovalFamily; question: Question }>()
+  protected approvals = new Map<string, { chat: Session; kind:ApprovalFamily; question: Question; revision?: string }>()
   private finished = new Set<string>()
   private summaries?: { until: number; request: Promise<Fields> }
-  private rosterFlight?: { directory: boolean | 'words'; promise: Promise<Bot[]> }
+  private rosterFlight?: { directory: boolean | 'words'; promise: Promise<Bot[]>; stale?: true; next?: Promise<Bot[]> }
   private forksCache?: { store: OpenClawChat['forks']; data: Record<string, string>; hasFile: boolean }
   private refreshTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; pending?: DesktopEvent }>()
   private usageTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; accounts: boolean; pending: boolean }>()
@@ -603,14 +611,14 @@ export class OpenClawChat {
   private owned(profile: string, sid: string) {
     return matches(sid, profile) || (sid === 'global' && this.bots.get(profile)?.primary === true)
   }
-  private chat(profile: string, sid: string, write = false) {
+  protected chat(profile: string, sid: string, write = false) {
     this.bot(profile)
     const chat = this.opened.get(sid)
     if (!chat || !this.hasChat(profile, sid)) throw Error(changed)
     if (write && chat.readonly) throw Error(chat.readonly)
     return chat
   }
-  private async request(method: string, params: Fields = {}, timeout?:number,progress?:(detail:string)=>void): Promise<Fields> {
+  protected async request(method: string, params: Fields = {}, timeout?:number,progress?:(detail:string)=>void): Promise<Fields> {
     const data = await this.exact(method, params, timeout, progress)
     return Array.isArray(data)?{items:data}:record(data)
   }
@@ -666,18 +674,20 @@ export class OpenClawChat {
       },
       methods:()=>valid() ? [...this.methods].sort() : [],session:this.bots.get(profile)?.session,progress,
       sideChats:this.sideChats,
-      changedAgent:()=>{if(valid()){this.summaries=undefined;this.resolvedAvatars.clear();this.emit({kind:'refresh',profile})}},
+      changedAgent:()=>{if(valid()){this.summaries=undefined;if(this.rosterFlight)this.rosterFlight.stale=true;this.resolvedAvatars.clear();this.emit({kind:'refresh',profile})}},
       busyAgent:id=>[...this.opened.values()].some(c=>c.profile===id&&!!c.run),
       sessionBusy:key=>!!this.opened.get(key)?.run,
       changedSession:(key,action,from)=>{
         if(!valid())return
         this.summaries=undefined
+        if(this.rosterFlight)this.rosterFlight.stale=true
         const profileId = applySessionChange(key, action, from)
         this.emit({kind:'refresh',profile:profileId})
       },
       changedSessions:(keys,action)=>{
         if(!valid()||!keys.length)return
         this.summaries=undefined
+        if(this.rosterFlight)this.rosterFlight.stale=true
         const profiles = new Set<string>()
         for (const key of keys) profiles.add(applySessionChange(key, action))
         for (const p of profiles) this.emit({ kind: 'refresh', profile: p })
@@ -862,10 +872,17 @@ export class OpenClawChat {
   }
 
   async roster(q: Ops['roster'][0] = {}, directory: boolean | 'words' = false): Promise<Bot[]> {
-    if (!q.restart && !q.start && this.rosterFlight && this.rosterFlight.directory === directory) {
-      return this.rosterFlight.promise
+    const under = this.rosterFlight
+    if (!q.restart && !q.start && under && under.directory === directory) {
+      if (!under.stale) return under.promise
+      // Something changed after that read began, so its answer may miss it. Read once more, after it.
+      const { epoch } = this
+      return (under.next ??= under.promise.catch(() => {}).then(() => {
+        if (this.epoch !== epoch) throw Error(changed)
+        return this.roster({}, directory)
+      }))
     }
-    const flight = {
+    const flight: NonNullable<OpenClawChat['rosterFlight']> = {
       directory,
       promise: this.loadRoster(q, directory),
     }
@@ -1137,7 +1154,7 @@ export class OpenClawChat {
     ])
     const dataSessionId = label(data.sessionId) || undefined
     if (cached && (!cached.sessionId || !dataSessionId || cached.sessionId === dataSessionId)) {
-      return { data, page: transcript(data, offset, cached.badges) }
+      return { data, page: transcript(data, offset, cached.badges, row => this.rowFailure(row)) }
     }
     let resolved = result
     if (canRead && cached && dataSessionId && cached.sessionId && cached.sessionId !== dataSessionId) {
@@ -1162,7 +1179,11 @@ export class OpenClawChat {
     } else if (chat && offset === 0) {
       chat.reactions = undefined
     }
-    return { data, page: transcript(data, offset, badges) }
+    const page = transcript(data, offset, badges, row => this.rowFailure(row))
+    // A failed reply of HQ's own Bot that nobody wrote after can still be tried again once the chat is reopened.
+    const last = this.anytime && !offset ? page.rows.findLast(row => row.role !== 'note') : undefined
+    if (last?.role === 'error') last.recovery = recoveryKind(last.text)
+    return { data, page }
   }
   private canReact(profile:string) {
     return this.writable && this.methods.has('message.react') && this.tools(profile).allows('write','message.react')
@@ -1298,6 +1319,8 @@ export class OpenClawChat {
           if (chat.run && chat.run.id !== run) this.finish(chat)
           const active = this.start(chat, run)
           const text = textOf(pending)
+          // The page has what it said above a message it took up, and nothing of what it said since.
+          if (active && this.anytime) active.beforeTool = reply(string(pending.above), true).trimEnd() || undefined
           if (active && text && text.startsWith(active.raw)) this.stream(chat, active, text, true)
         } else if (info.hasActiveRun === false && chat.run) this.finish(chat)
       }
@@ -1309,7 +1332,7 @@ export class OpenClawChat {
         (method) => this.opened.get(sid) === chat && !chat.readonly && this.writable &&
           this.methods.has(method) && this.tools(profile).allows('questions', method),
         (request) => this.emit({ kind: 'request', profile, sid, request }),
-        (id) => this.publish(chat, 'request.cancel', { prompt_id: id }),
+        (id, replied) => this.publish(chat, 'request.cancel', { prompt_id: id, ...(replied ? { replied } : {}) }),
         () => this.cachedGatewayList('question.list', () => this.questionVersion, 10000),
         () => {
           this.questionVersion++
@@ -1706,6 +1729,8 @@ export class OpenClawChat {
     this.summaries = undefined
     return { sid, revision: chat.revision, generation: chat.generation, modelSession: true }
   }
+  /** Whether these Bots take a message at any time, and decide themselves how a working reply gets it. */
+  protected readonly anytime: boolean = false
   async send(input: Outgoing, assigned?: (sid: string, submitted?: string) => void, upload?: Upload): Promise<Receipt> {
     const { profile, id } = input
     const bot = this.bot(profile)
@@ -1720,13 +1745,14 @@ export class OpenClawChat {
     const prior = fresh ? undefined : this.chat(profile, sid, true)
     const revision = prior?.revision
     const active = prior?.run
-    const steering = input.steerGeneration != null
-    if (active && !input.queued) throw Error('Wait for this OpenClaw reply to finish before sending.')
-    if (prior?.submitting || prior?.preparing) {
+    const session = prior?.sessionId
+    const steering = !this.anytime && input.steerGeneration != null
+    if (active && !input.queued && !this.anytime) throw Error('Wait for this OpenClaw reply to finish before sending.')
+    if (!this.anytime && (prior?.submitting || prior?.preparing)) {
       if (input.queued || steering) throw Error(changed)
       throw Error('Wait for this OpenClaw message to finish sending.')
     }
-    if (input.queued || steering) {
+    if (!this.anytime && (input.queued || steering)) {
       if (!active || !prior || !input.sid || !input.queued ||
           (steering && input.steerGeneration !== prior.generation)) throw Error(changed)
       if (input.files.length || input.command || input.voice || input.model || !conversationText(text))
@@ -1759,7 +1785,10 @@ export class OpenClawChat {
         await this.create(profile, sid, id, choice)
       }
       chat = this.chat(profile, sid, true)
-      if (chat.run !== active || chat.submitting || (chat.preparing && chat.preparing !== attempt) || (prior && (prior !== chat || revision !== chat.revision))) throw Error(changed)
+      if (this.anytime) {
+        // Replies come and go while a file is read. Only a chat that was reset meanwhile is another conversation.
+        if (session && chat.sessionId !== session) throw Error(changed)
+      } else if (chat.run !== active || chat.submitting || (chat.preparing && chat.preparing !== attempt) || (prior && (prior !== chat || revision !== chat.revision))) throw Error(changed)
       upload?.commit()
       upload?.signal.removeEventListener('abort', releasePrep)
       assigned?.(sid, text)
@@ -1769,7 +1798,7 @@ export class OpenClawChat {
         message: text,
         idempotencyKey: id,
         deliver: false,
-        ...(active ? { queueMode: steering ? 'steer' : 'followup' } : {}),
+        ...(active && !this.anytime ? { queueMode: steering ? 'steer' : 'followup' } : {}),
         ...(chat.sessionId ? { sessionId: chat.sessionId } : {}),
         ...(attachments.length ? { attachments } : {}),
       }
@@ -1787,9 +1816,10 @@ export class OpenClawChat {
       const run = label(result.runId)
       if (!run || (result.sessionKey && result.sessionKey !== sid)) return uncertain
       this.summaries = undefined
+      if (this.anytime && string(result.status) === 'queued') return { sid, run, status: 'scheduled' }
       // A follow-up's admission is not the active run. Only a live event can
       // start its reply, and a late acknowledgement must not reopen the old one.
-      if (active) {
+      if (active && !this.anytime) {
         const status = string(result.status)
         if (result.queued === true || status === 'queued') return { sid, run, status: 'scheduled' }
         if (result.steered === true || status === 'steered') return { sid, run, status: 'steered' }
@@ -1876,7 +1906,7 @@ export class OpenClawChat {
       : 'unconfirmed'
   }
 
-  private publish(chat: Session, type: string, payload: Fields, run?: string) {
+  protected publish(chat: Session, type: string, payload: Fields, run?: string) {
     this.emit({
       kind: 'chat',
       profile: chat.profile,
@@ -1889,7 +1919,7 @@ export class OpenClawChat {
       seq: ++chat.seq,
     })
   }
-  private start(chat: Session, id: string) {
+  protected start(chat: Session, id: string) {
     if (this.finished.has(id) || !id || id.length > 256) return
     if (chat.run) return chat.run.id === id ? chat.run : undefined
     if ([...this.opened.values()].some((other) => other.run?.id === id)) return
@@ -1932,7 +1962,7 @@ export class OpenClawChat {
     const text = replace ? shown : shown.slice(run.shown.length)
     run.shown = shown
     run.lastEmitAt = restore ? 0 : Date.now()
-    this.publish(chat, 'message.delta', { text, ...(replace ? { replace: true } : {}) }, run.id)
+    this.publish(chat, 'message.delta', { text, ...(replace ? { replace: true } : {}), ...(run.segment && { segment: run.segment }) }, run.id)
   }
   private stream(chat: Session, run: Run, raw: string, restore = false, immediate = false) {
     const monotonic = !restore && !immediate && raw.startsWith(run.raw)
@@ -2046,6 +2076,7 @@ export class OpenClawChat {
     if (name === 'sessions.changed' || name === 'agents.changed' || name === 'config.changed') {
       // Always invalidate caches immediately; coalesce only the outgoing UI refresh notice.
       this.summaries = undefined
+      if (this.rosterFlight) this.rosterFlight.stale = true
       if (name === 'agents.changed') this.resolvedAvatars.clear()
       const profile = [...this.bots.values()].find((bot) => bot.primary)?.id ?? this.bots.keys().next().value
       if (profile) this.emitCoalescedRefresh(name, { kind: 'refresh', profile })
@@ -2081,6 +2112,27 @@ export class OpenClawChat {
         if (!visible) return
         const run = chat.run?.id === id ? chat.run : chat.submitting === id ? this.start(chat, id) : undefined
         if (run) run.terminalVisible = visible
+        return
+      }
+      // Only HQ's own Bots tell every open window what a person sent, as the row that history has.
+      if (payload.stream === 'user') {
+        const [message] = this.anytime ? transcript({ messages: [data.message] }, 0, new Map(), () => '').rows : []
+        if (message?.run) this.publish(chat, 'message.sent', { message }, id)
+        return
+      }
+      // Only HQ's own Bots say when a message sent meanwhile is taken. Its answer gets a bubble of its own below it.
+      if (payload.stream === 'steer' && this.anytime) {
+        const { run } = chat
+        const runs = list(data.runs).map(label).filter(Boolean)
+        if (run?.id === id && data.start !== true) {
+          // What it said before still belongs above the message.
+          this.flushStream(chat, run)
+          run.beforeTool = reply(run.raw, true).trimEnd()
+          run.shown = ''
+          run.cleaner?.reset()
+          run.segment = (run.segment ?? 0) + 1
+        }
+        if (runs.length) this.publish(chat, 'message.taken', { runs }, id)
         return
       }
       if (payload.stream !== 'tool' || hidden(payload) || hidden(data)) return
@@ -2152,13 +2204,7 @@ export class OpenClawChat {
       ? ''
       : this.segment(run, reply(retiredFinal ? run.terminalVisible! : (snapshot ?? run.raw)))
     if (state === 'error') {
-      const message =
-        payload.errorKind === 'rate_limit'
-          ? 'OpenClaw reached a rate limit. Wait a moment before trying again.'
-          : payload.errorKind === 'context_length'
-            ? 'This chat reached the model’s context limit. Start a new chat.'
-            : 'OpenClaw couldn’t finish this reply.'
-      this.publish(chat, 'error', { text, message, openclaw: true }, id)
+      this.publish(chat, 'error', { text, message: this.failure(payload), openclaw: true }, id)
     } else {
       this.publish(
         chat,
@@ -2174,6 +2220,27 @@ export class OpenClawChat {
     }
   }
 
+  /** Why a live reply failed. A gateway's own error text is never shown. */
+  protected failure(payload: Fields): string {
+    return payload.errorKind === 'rate_limit'
+      ? 'OpenClaw reached a rate limit. Wait a moment before trying again.'
+      : payload.errorKind === 'context_length'
+        ? 'This chat reached the model’s context limit. Start a new chat.'
+        : 'OpenClaw couldn’t finish this reply.'
+  }
+  /** Why a saved reply failed. */
+  protected rowFailure(_row: Fields): string {
+    return 'OpenClaw couldn’t finish this reply.'
+  }
+  /** What the card shows. A real gateway's request offers no choices, because nothing binds a decision to it. */
+  protected approvalCard(kind: ApprovalFamily, { detail }: Decision, _item: Fields): { title: string; detail: string; choices: string[]; revision?: string; notes?: string[][] } {
+    return {
+      title:kind==='exec'?'Allow OpenClaw to run this command?':kind==='plugin'?'Allow this plugin action?':'Allow this OpenClaw system change?',
+      detail,choices:[],
+    }
+  }
+  /** Called before a request's run is compared with the chat's own. */
+  protected requested(_chat: Session, _run: unknown) {}
   private clearRequests(chat: Session) {
     chat.questions?.clear()
     for (const [id, entry] of this.approvals) if (entry.chat === chat) this.approvals.delete(id)
@@ -2219,11 +2286,12 @@ export class OpenClawChat {
     if(event.endsWith('.resolved')||event.endsWith('.removed')||payload.phase==='terminal'){
       if(current&&(!sid||current.chat.sid===sid)){
         this.approvals.delete(id)
-        this.publish(current.chat,'approval.settled',{prompt_id:id})
+        this.publish(current.chat,'approval.settled',{prompt_id:id,...(payload.replied===true?{replied:true}:{})})
       }
       return
     }
     const chat=this.opened.get(sid)
+    if(chat?.revision&&!chat.readonly)this.requested(chat,request.runId)
     if(!chat||!chat.revision||chat.readonly||
       (payload.sourceSessionKey&&payload.sourceSessionKey!==sid)||
       (request.sessionId&&chat.sessionId&&request.sessionId!==chat.sessionId)||
@@ -2239,18 +2307,19 @@ export class OpenClawChat {
       }
       return
     }
+    const view=this.approvalCard(kind,info,item)
     const question:Question={
       id,type:'approval',rpc:true,frame:randomUUID(),generation:chat.generation,
-      title:kind==='exec'?'Allow OpenClaw to run this command?':kind==='plugin'?'Allow this plugin action?':'Allow this OpenClaw system change?',
-      detail,choices:[],expiresAt,
+      title:view.title,detail:view.detail,choices:view.choices,expiresAt,...(view.notes?{notes:view.notes}:{}),
     }
     if (
       current &&
+      current.revision === view.revision &&
       promptReview(current.question) === promptReview(question) &&
       current.question.expiresAt === expiresAt
     )
       return
-    this.approvals.set(id, { chat,kind, question })
+    this.approvals.set(id, { chat,kind, question, ...(view.revision ? { revision: view.revision } : {}) })
     this.emit({ kind: 'request', profile: chat.profile, sid, request: question })
   }
   async answer(input: Ops['answer'][0]): Promise<{ question: Question; remaining?: string[] }> {

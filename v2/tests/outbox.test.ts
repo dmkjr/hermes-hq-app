@@ -122,6 +122,10 @@ test('a queue read back after a restart waits for the person', (t) => {
   assert.equal(next.list()[0].paused, true)
   assert.equal(next.perform({ action: 'resume', profile: 'otto', key: 'otto::' })[0].paused, false)
   assert.equal(next.perform({ action: 'pause', profile: 'otto', key: 'otto::' })[0].paused, true)
+  next.perform({ action: 'add', ...entry('two') })
+  const one = next.perform({ action: 'resume', profile: 'otto', key: 'otto::', id: 'one' })
+  assert.deepEqual(one.map((i) => i.paused), [false, false])
+  assert.deepEqual(next.perform({ action: 'pause', profile: 'otto', key: 'otto::', id: 'two' }).map((i) => i.paused), [false, true])
 })
 
 test('a lost response leaves the message with the recovery journal, never the queue', async (t) => {

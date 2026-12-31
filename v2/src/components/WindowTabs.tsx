@@ -261,7 +261,7 @@ export const WindowTabs = memo(function WindowTabs() {
         {items.map(({ tab, id, side, name, owner, status }, index) => {
           const active = selected === index
           const Icon = tab.pinned ? Pin : side ? MessageCircle : navigationIcons.bots
-          const description = [side ? owner : 'Bot Chat', !side && owner, status, tab.pinned && 'Pinned']
+          const description = [side ? owner : uiText('Bot Chat'), !side && owner, status && uiText(status), tab.pinned && uiText('Pinned')]
             .filter(Boolean)
             .join(' · ')
           return (
@@ -344,7 +344,7 @@ export const WindowTabs = memo(function WindowTabs() {
                     detail: side ? owner : undefined,
                     checked: index === selected,
                     icon: tab.pinned ? Pin : side ? MessageCircle : navigationIcons.bots,
-                    hint: status || undefined,
+                    hint: status ? uiText(status) : undefined,
                     divider: index > 0 && items[index - 1].group !== group,
                     action: () => activate(tab),
                   })),

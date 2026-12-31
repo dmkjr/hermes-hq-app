@@ -8,6 +8,11 @@
 .gateways-dialog .section:first-child {
   margin-top: 0;
 }
+/* A step of its own, not the end of the sentence above it. */
+.gateways-dialog .setup-link {
+  display: block;
+  margin: var(--gap-compact) 0;
+}
 .gateways-dialog .box > .link {
   margin: 0 12px 12px 39px;
   color: var(--blue);
@@ -612,4 +617,32 @@
   flex-wrap: wrap;
   gap: var(--gap-compact);
   padding: 0 12px 12px 39px;
+}
+.hq-access {
+  min-width: 0;
+  margin: 16px 0 0;
+  padding: 0;
+  border: none;
+}
+/* Every heading of a Bot's form starts where its fields do. */
+.hq-bot-fields .section-title {
+  margin-inline: 0;
+  margin-bottom: 6px;
+}
+.hq-bot-fields legend {
+  padding: 0;
+}
+.hq-access label:hover {
+  background: var(--hover);
+}
+.hq-access label:has(:focus-visible) {
+  outline: 2px solid var(--blue);
+  outline-offset: -2px;
+}
+.hq-access label:has(:checked) .lucide {
+  color: var(--blue);
+}
+.gateways-dialog .hq-access .row-body small {
+  overflow: visible;
+  white-space: normal;
 }

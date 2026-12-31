@@ -95,6 +95,7 @@ const reads = new Set<keyof Ops>([
   'agentCardEvidence',
   'artifactList',
   'remotePreview',
+  'hqFile',
   'replyImage',
   'artifactPreview',
   'tilePreview',
@@ -264,6 +265,10 @@ const queries = new Set<RpcName>([
 export function allowsRead(key: keyof Ops, payload: unknown) {
   const q = record(payload)
   switch (key) {
+    case 'hqHost':
+      // A lost phone can always be shut out.
+      return ['status', 'models', 'bot', 'notes', 'about', 'skills', 'skill', 'findSkills', 'phones', 'phoneCode', 'cancelPhoneCode', 'removePhone']
+        .includes(String(q.action)) || (q.action === 'phonesOn' && q.on === false) || (q.action === 'phoneFull' && q.full === false)
     case 'gatewaySessions':
       return q.action === 'list' || q.action === 'open' || q.action === 'close'
     case 'gatewayRequests':

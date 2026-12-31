@@ -6,6 +6,8 @@ root="$PWD"
 # HQ_SIM_LINKED_A11Y=1 adds app-only accessibility overrides. Leave simulator settings alone.
 preview=ios-simulator
 if [[ "${HQ_SIM_LINKED_BOTS:-0}" == stress ]]; then preview=ios-profile; fi
+# HQ_SIM_HQ_MAC=1 pairs with HQ's own Bots on a stand-in Mac. Build its app with npm run build:ios -- --debug-simulator.
+if [[ "${HQ_SIM_HQ_MAC:-0}" == 1 ]]; then preview=ios-debug; fi
 app="${HQ_SIM_APP:-$PWD/release/$preview/HQ Bot.app}"
 test -f "$app/Info.plist"
 identity="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")"
@@ -14,7 +16,7 @@ for ext in HermesHQNotifications HermesHQShare HermesHQTalkActivity; do
   test -e "$app/PlugIns/$ext.appex/Info.plist"
 done
 codesign --verify --deep --strict "$app"
-if [[ "${HQ_SIM_LINKED_BOTS:-0}" == 1 || "$preview" == ios-profile || "${HQ_SIM_REDUCE_TRANSPARENCY:-0}" == 1 || "${HQ_SIM_CONNECTIONS:-0}" == 1 || "${HQ_SIM_THEMES:-0}" == openclaw ]]; then
+if [[ "${HQ_SIM_LINKED_BOTS:-0}" == 1 || "$preview" == ios-profile || "${HQ_SIM_REDUCE_TRANSPARENCY:-0}" == 1 || "${HQ_SIM_CONNECTIONS:-0}" == 1 || "${HQ_SIM_THEMES:-0}" == openclaw || "${HQ_SIM_HQ_MAC:-0}" == 1 ]]; then
   # These hooks are Debug-only. Reject Release before starting a simulator or entering a fixture key.
   python3 -B - "$app" <<'PYTHON'
 import mmap, os, plistlib, sys
@@ -27,6 +29,7 @@ with (binary if binary.is_file() else app / name).open("rb") as source:
         for flag, value, hook in (("HQ_SIM_REDUCE_TRANSPARENCY", "1", b"HQA11yReduceTransparency"),
                                   ("HQ_SIM_LINKED_BOTS", "1", b"HQDemoLinkedBots"),
                                   ("HQ_SIM_LINKED_BOTS", "stress", b"HQDemoLinkedStress"),
+                                  ("HQ_SIM_HQ_MAC", "1", b"HQDebugMacBeside"),
                                   ("HQ_SIM_CONNECTIONS", "1", b"HQN_COMPOSIO_BASE"),
                                   ("HQ_SIM_THEMES", "openclaw", b"HQDebugThemeSide")):
             if os.getenv(flag) == value and code.find(hook) < 0:
@@ -44,6 +47,7 @@ gateway=""
 cleanup() {
   if [[ -n "$gateway" ]]; then
     kill "$gateway" >/dev/null 2>&1 || true
+    kill -CONT "$gateway" >/dev/null 2>&1 || true # A test that failed while the Mac was silent left it stopped.
     wait "$gateway" >/dev/null 2>&1 || true
   fi
   xcrun simctl shutdown "$device" >/dev/null 2>&1 || true
@@ -183,6 +187,10 @@ fi
 if [[ "${HQ_SIM_BACKGROUND:-0}" == 1 ]]; then
   echo "${HQ_SIM_APPEARANCE:-light}" > UITests/background.txt
 fi
+if [[ "${HQ_SIM_HQ_MAC:-0}" == 1 ]]; then
+  echo "${HQ_SIM_APPEARANCE:-light}" > UITests/hq-mac.txt
+  echo "$work/hq-mac" > UITests/hq-mac-folder.txt
+fi
 port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
 if [[ "${HQ_SIM_OPENCLAW:-0}" == 1 || "${HQ_SIM_OPENCLAW:-0}" == installed ]]; then
   # Real signed login on an isolated loopback fixture, including on Release.
@@ -229,6 +237,9 @@ def install(state):
 PYTHON
   fi
   python3 -B scripts/fixtures/openclaw-gateway.py --port "$port" --pages --log requests.log > fixture.log 2>&1 &
+elif [[ -f UITests/hq-mac.txt ]]; then
+  # HQ's own Bots with a scripted model, behind the real door for phones. No key, model or network.
+  (cd "$root" && exec node --import tsx scripts/hq-phone-dev.ts --port "$port" --dir "$work/hq-mac") < /dev/null > fixture.log 2>&1 &
 else
   HQ_FIXTURE_SIGN_IN="http://127.0.0.1:$port/login" python3 "$root/tests/ios/gateway.py" --hermes-cookies --port "$port" \
     --credentials "$work/UITests/fixture.json" > fixture.log 2>&1 &
@@ -242,6 +253,10 @@ if [[ "${HQ_SIM_REDUCE_MOTION:-0}" = 1 ]]; then
   xcrun simctl boot "$device"
   xcrun simctl bootstatus "$device" >> boot.log
   xcrun simctl spawn "$device" defaults read com.apple.Accessibility ReduceMotionEnabled | grep -qx 1
+fi
+if [[ -f UITests/hq-mac.txt ]]; then
+  # A face for the simulator's Face ID. The test shows it when HQ asks.
+  xcrun simctl spawn "$device" notifyutil -s com.apple.BiometricKit.enrollmentChanged 1 -p com.apple.BiometricKit.enrollmentChanged
 fi
 xcrun simctl status_bar "$device" override --time "9:41" --batteryState charged --batteryLevel 100
 if [[ -f UITests/controls.txt ]]; then

@@ -1,0 +1,372 @@
+# HQ as its own host
+
+HQ connects to a Hermes gateway, an OpenClaw gateway, or its own host. The host runs Bots inside HQ, on this computer, with neither of the others installed. This page is the contract between its parts. Update it with the code.
+
+In the interface say **Run Bots on this Mac** (`this computer` off macOS) and **HQ**. Never show “harness”, “host”, “engine”, “loopback” or “protocol”.
+
+## Shape
+
+```
+window ── HQChat (extends OpenClawChat) ── hostWire ─┐
+phone  ── listener (off by default) ─────────────────┤
+                                                     ▼
+                         HQHost.request(method, params, principal)
+                                   │
+          store (SQLite) · runs · approvals · questions · jobs
+                                   │
+   drivers: model loop (keys, local, custom) · codex app-server · claude
+```
+
+The host answers a subset of the OpenClaw gateway protocol, because every HQ client already speaks it. `docs/upstream-compatibility.md` covers the real gateway. A window attaches through an in-process `Wire`, so there is no port, no pairing and no device key.
+
+- **One host per app**, created lazily in `electron/main.ts`. Many short-lived clients attach to it: windows, the shared Bot list, linked chats, alert readers. Closing one never stops a run.
+- **Data** lives in `<userData>/hq-host/`: `host.db` (SQLite, 0600, WAL, `user_version`), `keys.bin` (`PrivateRecord`). A newer database is refused without a write.
+- **Folders** default to `~/HQ/Bots/<bot id>`. `HQ_BOT_TEST_HOME` moves both.
+- **Saved gateway:** a normal OpenClaw device record with the extra key `harness: 'hq'` and the fixed address `ws://127.0.0.1:18931/`. An older HQ shows it as an offline gateway and keeps every other one. Never invent a new credential shape: one unknown row locks the list.
+- **Marker:** `engine` stays `'openclaw'` (the dialect) and `harness?: 'hq'` marks the product, in `HostInfo`, `RemoteGatewayState`, `GatewaySection`, `RemoteBot` and `GatewaySource`. Use `isHQ(host)` and `engineName(host)` from `src/shared/availability.ts`.
+
+## Files
+
+| File | Owns |
+|---|---|
+| `src/shared/hqHost.ts` | What windows may ask (`hqHost` op) |
+| `electron/hqHost/types.ts` | Drivers, tools, transcript rows, guard |
+| `electron/hqHost/store.ts` | SQLite: Bots, chats, rows, queue. `jobs.ts` keeps its own tables in the same file |
+| `electron/hqHost/jobs.ts` | Schedules (`cron.*`) |
+| `electron/hqHost/host.ts` | Methods, events, runs, queue, approvals, recovery |
+| `electron/hqHost/prompt.ts` | A Bot's complete instructions, and how long notes may be |
+| `electron/hqHost/recall.ts` | Searching and reading a Bot's own older chats |
+| `electron/hqHost/skills.ts`, `skillText.ts` | The skills folder, which Bot has what, and reading and writing `SKILL.md` |
+| `electron/hqHost/answers.ts` | What a model hears when a request was not allowed |
+| `electron/hqHost/wire.ts` | The in-process `Wire` |
+| `electron/hqHost/chat.ts` | `HQChat`: answers approvals, plain error text |
+| `electron/hqHost/providers.ts` | Saved keys and addresses, the driver registry |
+| `electron/hqHost/drivers/model.ts` | The model and tool loop, with `anthropic.ts` and `openai.ts` adapters |
+| `electron/hqHost/drivers/codex.ts`, `claude.ts` | Apps on this computer |
+| `electron/hqHost/cli.ts` | Finding and stopping those apps |
+| `electron/hqHost/tools.ts`, `policy.ts`, `shell.ts`, `web.ts` | HQ's own tools and what they may do |
+| `electron/hqHost/alerts.ts` | Notifications while no window tells them |
+| `electron/hqHost/files.ts` | Previewing and showing a file a Bot made |
+| `electron/hqHost/service.ts` | The `hqHost` op, tying the above to windows |
+| `electron/ownBots.ts` | Whether “Run Bots on this Mac” is offered |
+
+An installed app offers Run Bots on this Mac only when it was built with `HQ_OWN_BOTS=1` (baked in by `scripts/build-electron.mjs`) or when such Bots already exist. HQ run from its source always has it, unless `HQ_OWN_BOTS=0`. Windows read `host.ownBots`, and the main process refuses the `hqHost` op without it.
+
+Everything takes its cipher, `fetch`, `spawn`, clock, home folder and dialogs as arguments. Unit tests need no Electron.
+
+## Methods
+
+Advertise exactly what works. An empty `features.methods` means “everything”.
+
+- Bots: `agents.list`, `agents.create`, `agents.update`, `agents.delete`, `agent.identity.get`, `agents.files.list`, `agents.files.get`, `agents.files.set`
+- Chats: `sessions.list`, `sessions.create`, `sessions.patch`, `sessions.delete`, `sessions.reset`, `sessions.search`, `chat.history`, `chat.send`, `chat.abort`
+- Models: `models.list`
+- Asking: `question.list`, `question.get`, `question.resolve`, `exec.approval.list`, `approval.resolve`
+- Jobs: `cron.list`, `cron.get`, `cron.add`, `cron.update`, `cron.remove`, `cron.run`, `cron.runs`, `cron.status`. While one runs, its `state` and its run row carry `sessionKey`, and `waiting` (`approval` or `question`) when it needs the person. Jobs can do no more than the Bot itself, so changing one needs no device unlock
+
+Hello: `{type:'hello-ok', protocol:4, server:{version, connId, product:'hq'}, features:{methods, events}, policy:{tickIntervalMs:30000, maxPayload, maxBufferedBytes, attachments:{maxBytes, maxImageBytes}}, auth:{role:'operator', scopes}}`.
+
+Events: `chat`, `agent` (`stream:'tool'`), `sessions.changed`, `agents.changed`, `question.requested`, `question.resolved`, `exec.approval.requested`, `exec.approval.resolved`, `cron.changed`. Every client gets them. An `agent` event with `stream:'user'` and `data: {message}` carries a message as `chat.history` has it, as soon as it is saved, so every open window and linked chat shows it. An `agent` event with `stream:'steer'` and `data: {runs, start?}` says that these messages are in the chat now. What follows answers them, so it starts a bubble of its own. `start` marks the ones a reply begins with. `cron.changed` with `action:'waiting'` says a running schedule began or stopped waiting for the person. With `action:'finished'` it carries the run's `sessionKey`, its `summary` or `error`, and `stopped` when it was ended rather than done.
+
+Rules the clients depend on:
+
+- The main chat is `agent:<bot>:main`; the client names side chats `agent:<bot>:hq-<id>`. Echo keys and agent ids exactly.
+- `sessionId` stays the same until a reset.
+- `chat.send` saves the message, then answers at once with `{runId, status}`. `runId` is the idempotency key. The same key twice returns the first result and never runs again.
+- A message is accepted at any time and with any content, and answers `started` or `queued`. `queueMode` is ignored: HQ decides how the Bot gets it. It stays `waiting` in the store until the Bot really has it, so a stop, a failure, a full disk or a restart can neither lose nor double it.
+- During a reply waiting messages are offered to the driver one by one, oldest first (`DriverRun.steer`). `true` means only that it was accepted. It enters the chat when a `steered` event names it. A driver says so only once the model has begun to answer a request that held it, so a refused or stopped request leaves it waiting. It comes after any open tool call, and what the reply says next is a new assistant message below it. What a driver can't take is offered again when the reply moves on. A message is not offered to a reply on another model than the chat has now. A message taken up starts the count of steps anew, so the last step cannot take one without an answer.
+- When a reply ends, everything still waiting gets one reply: one run under the first message's id, a row and a receipt for each. Together they fill at most half of the model; the rest gets the reply after it, and so does everything but the first when the provider says it was too long. A schedule's message always gets a run of its own. A user row that joined another message's reply carries `joined`, that reply's run.
+- `chat.history` ends with the messages not taken yet. `__openclaw.sent` is `{id, waiting?}` on every user row, and the row's id stays the same when it is taken.
+- Each `chat` delta carries the full text so far in `message` as well as `deltaText`. Text before a tool call stays a prefix of what follows. `seq` rises within a run. Exactly one of `final`, `aborted` or `error` ends it.
+- `chat.history` counts `offset` back from the newest row, returns rows oldest first and includes `inFlightRun`, `inputReceipts` and stable `__openclaw.id`. The rows of a running reply are left out, but for what it said above a message it took up; `inFlightRun.above` is that part of its `text`.
+- There is always at least one Bot. The last one cannot be deleted. Deleting one that works stops it first.
+- An `error` event carries `errorMessage`, one plain sentence that `HQChat` shows as written. It is saved with the chat. While nobody has written after it, a chat that is opened again still offers to try once more.
+
+## Approvals
+
+A decision is bound to the exact request a person read.
+
+- `exec.approval.requested`: `{id, revision, kind:'exec', sessionKey, sessionId, agentId, runId, request:{command, cwd, description, title, notes, always?, sessionKey, sessionId, runId}, allowedDecisions, createdAtMs, expiresAtMs}`. `revision` is a digest of the request, the run and the chat.
+- `approval.resolve {id, revision, decision}` with `allow-once`, `allow-session` or `deny`. A wrong revision, a finished run, an expired or already answered request is refused. Whoever answers second hears what counted (`ALREADY_ANSWERED`, see [Allowing from a phone](#allowing-from-a-phone)).
+- `allow-session` lasts for this chat until HQ quits. It covers the exact same command in the same folder, the same file or the same site (`ApprovalAsk.remember`), never a program or “everything”. It is not offered for a command of a Bot that may change its folder unasked, for a private place or for a file other programs run. `request.notes` says what it would cover and what else is easy to miss.
+- Requests expire after 30 minutes. Stop, quit, reset, read-only and deleting the Bot end them too. Windows get `deny` for all of these, and nothing but a person's yes ever lets an action go ahead.
+- Inside HQ the answer says which it was: `deny` (the person said no), `expired` (nobody answered), `wrote` (the person wrote a message instead) or `stopped`. Check for `once` and `session` (`allowed` in `answers.ts`), never for `deny`.
+- `wrote` blocks the action whatever the message says. The message goes to the driver first, then the request closes with `replied: true`, and the model hears that it was not allowed and may ask again. Until it has read the message its other requests close the same way, also a request or question that opens just after the person wrote. A question that is open gets a text message as its answer, for all its parts at once, and the message is not sent to the model a second time. With a file attached the question closes as `wrote`.
+- Silence is not a no. After `expired` the model hears that nobody answered in time, that it must not try another way, and that it should finish what it can and say what is left. The chat keeps “Nobody answered within 30 minutes, so this was not done.” with the request. Questions work the same way.
+- Codex tells its model “rejected by user” for anything HQ declines and leaves no room for a reason, so HQ adds the reason to the running turn, marked as coming from HQ.
+
+## Alerts
+
+The Bots run whenever HQ is open, so their alerts do not depend on a window (`alerts.ts`).
+
+- From launch, a request and the end of a schedule are told with the settings that HQ's window last had. They are kept sealed as `alert-context` in the gateway's folder. A schedule that was stopped tells nothing.
+- While the window is open, it tells about the chats it follows and `alerts.ts` about the rest, so nothing is told twice.
+- An open window also lists requests of chats it never opened, such as a schedule's, with the chats that need an answer.
+
+## Files a Bot made
+
+`hqFile` opens a preview or shows the file in Finder. It never starts anything. The path must be named in that chat, and the file must be inside that Bot's folder once links are followed and not a private place. Attaching a folder adds only its path to the message, so the Access table still decides what is read.
+
+## Access
+
+| | Ask first (default) | Work in its folder | Full access |
+|---|---|---|---|
+| Read and list in its folder | yes | yes | yes |
+| Read elsewhere | asks | asks | yes |
+| Write in its folder | asks | yes | yes |
+| Write what other programs run by themselves (`laterNames` in `policy.ts`, `.git`) | asks | asks | yes |
+| Write elsewhere | asks | asks | yes |
+| Run a command | asks | in the macOS sandbox: folder writes only, no network, none of the files above. Otherwise asks | yes |
+| Open a public web page | asks per site | yes | yes |
+
+Private places (`~/.ssh`, keychains, HQ's own data, other apps' sign-ins) always ask, except with Full access; HQ’s own data is always refused, but for Codex with Full access. With Full access or an approved command that refusal only checks how the command is spelled. Only a person can widen access, and Full access also needs a yes in a system dialog that no window can answer (`confirm` in `service.ts`).
+
+With access to its folder, a Bot can send what it read there to a web page without asking. The setup text says that pages open unasked. The sandbox hides how the person's other programs were started, because that can hold keys; keep both rules in `sandboxProfile` that do it, as neither works alone.
+
+A Bot that looked at web pages in a chat asks before it saves a note there, except with Full access, because notes go into every later chat. Codex and Claude Code get the nearest level they enforce, and HQ answers what they ask by this same table.
+
+What differs with Codex:
+
+- On a Mac HQ sends it a permission profile (`profile` in `codex.ts`): the folder can be written, programs can be read, all else is refused until a person says yes. HQ's own data stays refused even then. An allow-list, because a refusal in a profile outlives a person's yes. A key kept inside the Bot's folder can be read without asking.
+- On Windows and Linux the profile is not used. Codex can read every file the person can, without asking.
+- With Full access Codex asks nothing and HQ checks nothing, so HQ's own data is not refused either.
+- The folder is always marked untrusted in HQ's requests. Otherwise a `.codex` folder in a project starts programs outside the sandbox, and Codex saves the trust in the person's own settings.
+- A Codex that does not confirm the profile is too old and gets no message.
+- Codex has no one switch for its own skills. HQ asks it for their names (`skills/list`) before each message and turns each one off for that thread, next to the list and the built-in ones. Without its name there, a skill still loads when a message says `$name`. Checked with 0.180 against a stand-in service (`HQ_REAL_CODEX=<path> npx tsx --test tests/hq-host-codex.test.ts`).
+- A person's own `AGENTS.md` in their Codex folder still reaches the Bot. Codex 0.180 has no setting for one process that leaves it out, and HQ does not change the person's files.
+
+## Memory
+
+HQ keeps what a Bot remembers, so it stays when the model or app behind the Bot changes. The apps' own memory is off.
+
+- **Notes** (`MEMORY.md`, one Markdown list per Bot): the Bot adds with `remember` and removes with `forget`. The person reads, edits and deletes them on the Bot's Memory page. The limit is the same 12,000 characters everywhere, so nothing saved is ever cut from what the Bot reads.
+- **About you**: one text of up to 4,000 characters that every Bot reads. Only the person writes it.
+- **Older chats**: `search_chats` finds messages in this Bot's own chats and `read_chat` reads around one. A Bot never sees another Bot's chats. What they return is marked as information. A chat that reads one with web pages in it asks before it saves a note, as if it had opened them. That is kept with the chat, so it holds after HQ was closed and through any number of chats.
+- A save names the text it was written over and is refused when that changed, also through `agents.files.set`. Notes from before the limit can only get shorter. Every change sends `agents.changed`.
+- No model ever rereads chats in the background to build memory. That would spend the person's plan or money unasked.
+
+## Skills
+
+A skill is a folder with a `SKILL.md` in the open [Agent Skills format](https://agentskills.io/specification). HQ keeps its own copies in `~/HQ/Skills/<name>`; `HQ_BOT_TEST_HOME` moves them. `electron/hqHost/skills.ts` owns the folder and which Bot may use what.
+
+- A Bot is told the name and description of each of its skills. `use_skill` gives it the instructions and the list of files, `read_skill_file` one of those files. This is the same for every model and app, so Codex and Claude Code do not load skills of their own in HQ's Bots.
+- A skill never widens access. `allowed-tools` is ignored. Its scripts are ordinary commands under the Access table. Reading inside a skill the Bot has needs no question.
+- `save_skill` lets a Bot write or change a skill. The person sees all of it and answers each time, with Full access too, and it is never remembered. The answer holds only while the skill and the Bots that have it are still as shown. A new one is for that Bot only.
+- The skills folder counts as a place other programs run from: a Bot's own write there always asks, and never offers “Allow in this chat”. A Bot's folder may not be inside it or hold it. A sandboxed command may read the Bot's skills and change none. With Full access, a command, and any edit by Codex, is not held back here either.
+- Adding copies files and leaves the original alone. Links, `.git` and dependency folders are skipped, and size and count are limited. A name that is taken is refused, never replaced. A `SKILL.md` that changed after HQ showed it must be looked for again.
+- Deleting moves the folder to the Trash.
+
+## Codex and Claude Code
+
+HQ runs the person's own copy of these apps, as published, and stays out of their accounts. Anthropic's [terms for running Claude Code in a product](https://code.claude.com/docs/en/legal-and-compliance) require most of this; the same rules cover Codex.
+
+- Use only a copy the person installed. Never bundle, download, patch or wrap it, and never use the Agent SDK package.
+- Every sign-in the app supports keeps working: a Claude account, an API key, Bedrock, Vertex, a gateway or a key helper, set in the person's shell or in the app's own user settings. Pass their environment through, and when HQ was not opened from Terminal, everything the person's zsh, bash or fish exports. A shell gets 10 seconds. “Check again” asks it anew. Remove only what HQ or Electron added and the marks of a session HQ itself was started from. Never add one of HQ's saved keys.
+- HQ shows no sign-in for them. When signed out it says to open the app in Terminal and sign in there. It never reads, copies, stores or forwards a sign-in or token.
+- Each person's use is billed to their own account. HQ shows which kind of sign-in the app reports, so an API key in the shell is no surprise.
+- A Bot works for the person at this computer, in ordinary individual use. Never lend one person's plan to anyone else.
+- Name it in plain text, as in “Claude Code, installed on this Mac”. No logo, no look-alike, no “powered by”, never part of a feature's name.
+
+## Runs and recovery
+
+- One run per chat, four at once for the whole app; the rest wait. A run that waits for an approval or an answer does not count towards the four, and goes on at once when it gets one.
+- The computer stays awake while any reply works, also a schedule's or one no window shows, and not while it only waits for the person. On battery one stretch of work holds it for at most ten minutes, because Electron does not say how much charge is left. The display may turn off.
+- A write that fails never blocks reading. A message that can't start stays queued and is tried again with the next request.
+- Read-only on this computer stops running replies, new runs, writes, notes and jobs in the host itself, not only in the window. Lifting it starts the messages that waited.
+- A command's process group ends with it. A sandboxed one is also followed into other sessions by its temporary folder's name in their environment. macOS hides that for its own programs, and a program can change it, so a process that wants to can stay. It keeps the sandbox. After an approved command or Full access, a program that left the group is not looked for: it may be an app the person wanted open.
+- On quit: stop runs, save what was written with `ended:'interrupted'`, stop process groups HQ started. Never signal anything else.
+- When HQ goes without that, Codex and Claude Code get a SIGTERM, not a kill: their commands run in groups of their own, which only they can end. Codex sees by itself that HQ is gone. Claude Code does not, so a small `sh` beside it waits for HQ's pipe to close.
+- A reply of Codex or Claude Code ends after 15 minutes without a word, unless something runs or a person is asked.
+- A server on this computer or network may take 30 minutes for its first word, also for a summary. Node's `fetch` gives up after five, so these use `drivers/patient.ts`.
+- Before each message HQ loads an Ollama model with an empty request, not a prompt, and then reads how much it holds. Until a model was loaded once, HQ shows no size for it. A model that its maker's service answers is never asked this way.
+- On start: a run left open becomes `interrupted`. It is never sent again by itself. Waiting messages stay and run after a person opens HQ.
+- An app session that cannot be resumed is replaced by a new one that starts with a shortened copy of HQ's transcript.
+- Long chats: when a turn would pass 80% of the model's context, older rows are summarised once with the same model, and the summary is saved. Keep the newest rows whole, and always the last exchange: when that alone is too big, its older tool results are shortened and then its oldest steps left out, for that request only.
+- Only a count by the same provider and model says how full a chat is. When a Bot's instructions fill the model by themselves, HQ says so once and does not summarise small chats.
+
+- Removing HQ's Bots from the list ends replies under way and schedules until they run here again. The question before it says so.
+- A packaged HQ never stands in for Node: that would open a second HQ. A Codex or Claude Code that is a script and finds no Node counts as not installed.
+
+## Sending
+
+The owner's rule: a person writes whenever they like and it just works. They never choose, see or hear about queues, steering or turns.
+
+- **Send always sends.** While a Bot works, Send stays Send, for text, pictures, files and voice memos alike, and Stop sits beside it. There is no mode to pick, no other meaning for a shortcut, no notice about where a message went, and no list of waiting messages.
+- **A message appears at once, in the order it was sent, and stays there.** It looks like any other. Only trouble is marked: “Not sent”, with **Try Again**, **Edit** and **Dismiss**. One that was not sent keeps its place and holds up none of the later ones. Sending brings it into view, however far up the person was reading, and nothing around the message box comes and goes between messages.
+- **The Bot gets it as soon as it can.** A working reply takes it up at its next safe point (`steer`), files included. What the reply no longer took is answered next, and everything waiting is answered together in one reply, not one reply each.
+- **An open question** is answered by what the person writes. **An open request for approval** closes without a yes: the Bot is told that the action was not allowed and what the person wrote instead. Words never count as approval, not even “yes”; the Bot can ask again and the card returns.
+- **Stop** stops the reply. A message the Bot had not taken up is answered next.
+- Nothing is lost or answered twice when HQ quits, sleeps, loses a write or changes model in between, or when two windows write at once.
+- **A linked chat works the same way**, whether HQ's own window is open, closed or reloaded meanwhile. What is written in one place shows in the other at once. A message that was not sent there stays in its place, and its words are kept with the draft.
+- These words stay out of sight: queue, queued, steer, follow-up, turn, busy, gateway.
+
+Between a window and `HQChat`:
+
+1. During a reply the window calls `send` with `queued: true`, never `mode` or `steerGeneration`, with files, pictures and voice memos too, and may call again before the last call answered. `HQChat` takes the calls in order and never says to wait or to use plain text.
+2. When messages enter the chat (a working reply took them up, or the next reply starts), `HQChat` publishes `message.taken` with `{runs: [<send ids>]}` before anything that follows them. The host's `stream: 'steer'` event carries those ids. Until then a window draws the rest of the reply above the waiting bubbles, and the saved chat has the same order.
+3. In `open()` and history a user row carries `run`, its send id. `open()` also returns messages not yet taken, last and in send order, as user rows with `run` and `waiting: true`.
+4. `HQChat` publishes `message.sent` with `{message}` for every message HQ saved. A window that has a bubble with that `run` marks it as sent; any other window gives the message its place.
+5. A card closed because the person wrote instead settles with `replied: true` in the payload (`approval.settled` or `request.cancel`).
+
+## Phones
+
+An iPhone or iPad can use these Bots over the home network or Tailscale. The Mac does the work. It is off until the person adds a phone. macOS only for now: the firewall and key storage have not been tried on Windows and Linux.
+
+A paired phone is a remote control for this Mac. It can ask a Bot to do something and also allow it. So the listener lets in only phones the person confirmed on the Mac, the host decides what a phone may do, and the app asks for Face ID before it allows anything.
+
+### Files
+
+| File | Owns |
+|---|---|
+| `electron/hqHost/listener.ts` | The TLS socket, sign-in, limits, forwarding |
+| `electron/hqHost/certificate.ts` | This Mac's own key and certificate |
+| `electron/hqHost/phones.ts` | Paired phones, codes, removal, addresses |
+| `electron/hqHost/phoneRules.ts` | `phoneMethods`: every method and event a phone may use, and which fields |
+| `electron/hqHost/pictures.ts`, `electron/phonePicture.ts` | Smaller copies of pictures for phones: what is kept, and how macOS makes one |
+| `src/components/HQPhones.tsx` | Settings › Phones |
+| `native/changes/2026-12-31-hq-mac-bots/` | The iPhone and iPad app |
+
+### The door
+
+- The Mac listens only while phones are on and there is a phone in the list, or a code still works. Cancelling Add a Phone, the end of its code or removing the last phone ends it, at once or within 20 seconds: a phone that was just talking to the Mac may call once more to hear why it was turned away. A last phone that was away when it was removed never hears it, and keeps its chats.
+- **Add a Phone while phones are off** does not turn them on. Until the new phone has signed in, only it gets in. A phone in the list hears `UNAVAILABLE`, keeps everything and tries again later. The new phone's first sign-in turns phones on for all of them. A code that ends without one leaves them off.
+- TCP 18931, IPv4 only, TLS 1.3 only, path `/`, no compression. Another app holding the number is a `problem`, never a silent move, and HQ tries again every 30 seconds. No Bonjour. An `Origin` header is refused.
+- Callers must come from the same network as the interface they reached or a private range (10/8, 172.16/12, 192.168/16, 169.254/16, 127/8). 100.64/10 only on the Mac's own Tailscale interface. The rest is closed before TLS.
+- The certificate is self-signed, P-256, ten years, never renewed silently. Its key is sealed like provider keys. The pin is the SHA-256 of the DER certificate as 64 lower-case hex digits.
+- Before sign-in: 64 KB in all, 10 seconds, 8 sockets, 3 per address. One too many pushes out the oldest caller of the busiest address, so nobody can fill the places and lock a phone out. After: messages up to 64 MB, 4 sockets per phone (a fifth closes the oldest), 240 calls and 20 sends a minute (over that, an error `RATE_LIMITED` with `retryable: true` and `retryAfterMs`, never a closed socket). 16 MB waiting to be read closes it. WebSocket ping every 20 seconds, closed after two misses. A `tick` event every 30 seconds. A removed phone's sockets close with 4001.
+- Failed sign-ins: ten a minute per address, then a pause. A phone that waits to be allowed does not count, and a phone with a good token is never held up by it.
+
+### The code
+
+Unpadded base64url of JSON, shown as a QR code and copied by Copy Code:
+
+```
+{ "url": "wss://<first address>:18931", "host": "<first address>", "port": 18931, "tls": true,
+  "product": "hq", "macId": "<uuid>", "macName": "Studio Mac",
+  "routes": ["studio.local:18931", "192.168.1.20:18931", "100.101.102.103:18931"],
+  "tlsFingerprint": "<64 hex>", "bootstrapToken": "<43 characters>", "expiresAtMs": 1767000000000 }
+```
+
+Every address ends in `.local` or `.ts.net`, or is a private or 100.64/10 number. The app refuses a code with `product: "hq"` that has no `wss`, no fingerprint, no `macId` or any other kind of address. A code is for one phone, for ten minutes, while its sheet is open. It also ends when the sheet has not asked about it for 90 seconds, as after a crash of the window.
+
+### Signing in
+
+The OpenClaw handshake the app already speaks: the Mac sends the event `connect.challenge {nonce, ts}`, the app answers with the request `connect` and a signature by its own Ed25519 key over the `v3` payload (`OpenClawDeviceIdentity.swift`). The Mac checks the signature, the nonce, the device id (SHA-256 of the public key), a `signedAt` that equals `ts`, and that `caps` has `hq-bots-1`.
+
+Errors are `{code, message, details: {code, ...}}`. What the app goes by is `details.code`:
+
+| `details.code` | When | The app |
+|---|---|---|
+| `PAIRING_REQUIRED`, with `requestId` and `number` (six digits, chosen by the Mac) | The code is good and the Mac is asking | Shows the number, tries again |
+| `HQ_PAIRING_REFUSED` | Don't Allow was chosen | Stops |
+| `AUTH_BOOTSTRAP_TOKEN_INVALID` | Unknown, used, expired or cancelled code | Asks for a new code |
+| `HQ_UPDATE_REQUIRED` | No `hq-bots-1` | An older app shows `message`: “Update HQ on this iPhone.” |
+| `HQ_PHONE_REMOVED` | The phone was removed, or not seen for 90 days | Signs out and deletes the chats it kept |
+| `AUTH_RATE_LIMITED`, with `retryAfterMs` | Too many failed tries | Waits that long, then goes on |
+| `AUTH_DEVICE_TOKEN_MISMATCH` | The phone is known, but its token was replaced | Asks for a new code |
+| `AUTH_REQUIRED`, `DEVICE_AUTH_*` | The sign-in itself is wrong | Shows an error, tries again |
+| `UNAVAILABLE` | The Keychain on the Mac is locked, or phones are off and a code for another one is open | Tries again later |
+
+The first good code is tied to that phone's key. The same key may try again until it expires. Another key cancels it (`used`). The Mac asks in a **system dialog that no window can answer**: “Allow this iPhone? It should show 482 913.” After Allow the next `connect` gets `auth: {role, scopes, deviceToken}` in its hello. The Mac keeps only the token's hash. A token works only with the key it was given to. The same phone added again keeps its name and loses “Use Bots with full access”.
+
+`client.deviceFamily` is signed, and `iPad` there makes it an iPad. The hello's scopes never hold `operator.admin`: the app goes by `features.methods`.
+
+The hello of a phone is the host's hello with `features.methods` and `features.events` cut to what phones may use, `server.product: "hq"`, no path of this Mac, and
+
+```
+"phone": { "macId", "macName", "routes": [...], "readOnly": false }
+```
+
+The event `hq.phone.info` carries the same object whenever it changes. The app replaces its saved addresses with `routes` from a connection it has verified, and never changes the pin that way.
+
+### What a phone may do
+
+The host checks `phoneMethods` in place of scopes. A method that is not listed is refused, also one added later. A test goes through every method. Only listed fields are passed on.
+
+| Method | For a phone |
+|---|---|
+| `agents.list`, `agent.identity.get`, `sessions.list`, `sessions.search`, `chat.history`, `models.list`, `question.list`, `question.get`, `exec.approval.list`, `cron.list`, `cron.get`, `cron.runs`, `cron.status` | Yes. A Bot carries `access`, and `phone: "read"` when this phone may only read and stop it. Folders are left out |
+| `sessions.create`, `sessions.patch` (name, archived, pinned, model, read or unread), `chat.abort`, `question.resolve` | Yes. Less for a Bot with Full access, see below |
+| `chat.send` | Yes, into a chat that is there. Files as bytes only, never a path |
+| `sessions.delete`, `sessions.reset` | Yes, but not for a Bot with Full access. The app asks first |
+| `cron.run`, `cron.update` with `enabled` only | Yes |
+| `approval.resolve` | Yes, see below |
+| `hq.phone.info`, `hq.approval.status` | Phones only |
+| Everything else | No |
+
+- **Full access.** Such a Bot never asks, so a phone may only read it, stop it, mark its chats as read or unread, and pin or archive them. `chat.send`, `sessions.create`, `sessions.patch` with `label` or `model`, `sessions.delete`, `sessions.reset`, `cron.run`, turning a schedule on and answering its questions are refused with `FULL_ACCESS`, also into a reply under way and when access was raised after the phone connected. A switch per phone on the Mac (`phoneFull`), confirmed in a system dialog, allows it.
+- A message that waited while access was raised fails once with a sentence, and the Bot never reads it: not with a later message, not in a summary and not when it searches its chats. A chat named after it gets its name from the next message, and its files leave the Bot's folder.
+- A name that a phone gave a chat is left out when such a Bot searches its chats, also when it was given before the Bot had Full access. The Mac and the phone still show it.
+- **Read-only** applies as it does to windows. Removing a phone, taking its full access away and turning phones off still work there; letting one in does not. When the Mac becomes read-only, a code on screen and a question that is still open end, and a yes that comes later lets nobody in.
+- **One name for a chat.** A request names its chat with `sessionKey` or `key`, as a string. Both are allowed only when they are the same. An empty text or another kind of value in a field that names a chat, a Bot, a schedule, a run or a version is refused with `INVALID_REQUEST`; only `null` counts as left out. `archived`, `pinned`, `unread` and `fork` are `true` or `false`, and `attachments` is a list. The rules turn the two names into one before the host sees the request, and the host checks the chat it really found.
+- **Read and unread.** `sessions.patch {key, unread: true | false, expectedMarkedUnreadAt?}`. Marking a chat as read sends the row's `markedUnreadAt` as `expectedMarkedUnreadAt` (`null` when it had none). When the chat was marked anew since, the answer is `CONFLICT` and the newer mark stays. A read-only Mac refuses it like any change, so the app sends nothing then (`readOnly` in `hq.phone.info`) and shows no error for a chat that was only opened.
+- **Pictures.** A phone gets smaller copies: the longest side is at most 1600 px, as JPEG, and never more bytes than the original. `mimeType` belongs to `data`, `fileName` and `sizeBytes` to the original. A picture under 200 KB comes as it is; a larger animation becomes a still. `chat.history` and the message event carry at most about 1.25 MB of picture bytes, the newest first, so that a chat opens in under 20 seconds at 100 KB a second. The rest are file rows without `data`, with name and size. A page of history that ends earlier (`offset`, `limit`) has its own 1.25 MB, and there is no other way to fetch one later. The Mac's own windows keep full pictures.
+- **Bots' pictures** in `agents.list` and `agent.identity.get` are at most 256 px for a phone, as JPEG or, with see-through parts, PNG. One that can't be made smaller is an empty `avatar`, and the app draws its usual face.
+- `sessions.patch` with nothing a phone may change is an error, so the app never shows a setting as saved that was left out.
+- **Removing a phone** closes its sockets, fails its unfinished requests and forgets every “Allow in This Chat” it gave. It also takes back what the phone asked for:
+  - Its waiting messages are not answered, also after a restart. They stay in the chat with “The phone that sent this was removed before the Bot read it, so it was not answered.” A Bot is never told about them later.
+  - A reply that began with one of its messages stops, as Stop does, also a schedule it started with Run Now. So does a reply that was already handed one of its messages and has not said that it read it, because that can't be taken back.
+  - What a Bot has read or done already stays. Messages of the Mac and of other phones that waited are answered next. So are those in a reply that stops here before it has said anything: it begins again without the removed phone's message, under the same run, and no `aborted` is sent for it.
+  - Schedules stay as they are and run at their next time.
+- **Turning phones off** closes the sockets and cancels nothing: what a phone sent is still answered.
+- Both count at once even when they can't be saved. The person sees the error, because after a restart the old list would be back. Messages taken back stay taken back.
+- When a phone gets or loses “Use Bots with full access”, every connected phone hears `agents.changed` and loads its Bots again.
+
+### Sending into a chat that is gone
+
+A phone can hold a message for a long time, and the chat may be deleted or started over on the Mac meanwhile. The message must not land in another conversation.
+
+- The app keeps the chat's `sessionId` with a waiting message and sends it as `expectedSessionId` in `chat.send`. It comes with `sessions.create`, `chat.history`, `sessions.list` and every `chat` event, and stays the same until the chat is started over.
+- When that is no longer the chat, `chat.send` fails with `CHAT_GONE`, nothing is saved and no chat is made. `details` is `{code: "CHAT_GONE", reason}`:
+
+| `reason` | `message`, shown as written |
+|---|---|
+| `deleted` | “This chat was deleted, so your message was not sent.” |
+| `startedOver` | “This chat was started over, so your message was not sent.” |
+
+- From a phone, `chat.send` never makes a side chat, with or without `expectedSessionId`: one that is not there answers `CHAT_GONE` with `deleted`. Only `sessions.create` makes one. The Bot's main chat always exists. When the Bot itself was deleted the answer is `CHAT_GONE` with `deleted` too.
+- The answer is final. The app keeps the message, marked as not sent, with this sentence. Sending it again needs a chat the person chose, so Try Again must not send the same `expectedSessionId`.
+- A message that did arrive is still known by its id: the same `idempotencyKey` answers with the first result before any of this is checked.
+- **The Bot had read it** before its chat was deleted or started over: the same id into the same chat still answers `CHAT_GONE` with the same `reason`, and `details` also has `read: true`. The `message` is then “Your Bot read this message before the chat was started over.” or “… before the chat was deleted.” The app must not call such a message “not sent” and must not offer to send it again. HQ knows these ids for 30 days.
+- `CONFLICT` means that the chat is being deleted or started over at this moment. Asking again a moment later gives the real answer.
+- `CHAT_ARCHIVED`, with `details: {code: "CHAT_ARCHIVED"}`, means that the chat is archived: “Restore this chat before sending a message.” Nothing is saved. It is final until the person restores the chat, so the app does not try again by itself. The same id may be sent then.
+- A window hears the same when it names a version of the chat.
+
+A message can also be accepted and never read, because the chat was started over or deleted while it waited. The Mac says so twice:
+
+- **At once.** `sessions.changed` for it is `{action: "reset", reason: "startedOver", sessionKey, agentId, sessionId, previousSessionId, notRead: [<ids>]}`. `sessionId` is the new one. The app replaces everything it shows of the old conversation. For a deleted chat it is `{action: "delete", reason: "deleted", sessionKey, agentId, notRead}`; without `sessionKey` the whole Bot was deleted. `notRead` holds the ids (`idempotencyKey`) of the messages that were accepted and never read, whoever sent them. The app shows its own of these as not sent, with the sentence for that `reason`. A `chat` event `aborted` may come for such an id before; it says nothing about the reason.
+- **Later**, to a phone that was away: `chat.history` with `inputRunIds` has a receipt `{runId, state: "cancelled", cancelled: true, queued: false, code: "CHAT_GONE", reason: "startedOver"}` for each of them. One that was read has `state: "consumed"` with the same `code` and `reason`. An id without a receipt is unknown to the Mac.
+
+Sending such a message again in a chat the person chose may use the same id.
+
+### Allowing from a phone
+
+- `approval.resolve {id, revision, decision}` with the values in [Approvals](#approvals). The app sends the `revision` it showed. It asks for Face ID or the passcode before any `allow-*`, which holds for five minutes. For a connected app (`request.always: true`) it asks every time, and only `allow-once` and `deny` are offered. Denying never asks for Face ID.
+- The host keeps the last 200 closed requests for an hour. Answering one of them fails with `ALREADY_ANSWERED` and `details: {code: "ALREADY_ANSWERED", decision, by?: {kind: "mac" | "phone", name}, reason: "answered" | "expired" | "wrote" | "stopped", at}`. `hq.approval.status {id}` returns `{state: "open" | "closed" | "unknown", ...}` with the same fields. `exec.approval.resolved` carries `by` and `reason` too.
+- **Show a text once.** `request.command` is always filled in, because every client expects it. A request without a command of its own repeats its `description` or its `title` there, letter for letter. So a screen that shows `title` and `description` leaves `command` out when the whole string equals one of them, and shows it in every other case. Never compare parts: a short command can be part of any sentence.
+- A sentence in `request.notes` names the button as the screen does. A phone gets “Allow in This Chat”, a window “Allow in this chat”. Everything else in a request, `revision` included, is the same on both.
+- After a dropped connection the app asks for the status. It never sends an answer again by itself.
+- Someone who pressed Don't Allow on a request that was already allowed must see that it was allowed, with Stop beside it.
+- Only the card in the open chat may allow. Alerts, voice, widgets, Shortcuts and the watch cannot.
+
+### Sleep
+
+- On `suspend` the host saves the partial replies. On `resume` it closes the phones' sockets, so they dial again at once, ends requests whose time has passed, and gives a reply whose connection died 30 seconds, or five minutes when its model runs nearby and may have to load again. What arrives in the first two seconds may be left over and proves no connection. A running command and a waiting request need none. It then ends as “This Mac went to sleep before the reply was finished.” with Try Again, and is never sent again by itself.
+- The app counts a ping unanswered for 10 seconds, or 75 seconds without `tick`, as disconnected.
+
+### Not yet
+
+Alerts while the app is closed, Bots' notes and skills on the phone, making or editing Bots there, the Share sheet, Ask Bot, Shortcuts and tiles for these Bots, IPv6, Android, Windows and Linux.
+
+## Decisions
+
+Made by the owner on 2026-12-29.
+
+- These Bots are first of all for people who are new to all this, with neither Hermes nor OpenClaw. Setup, words and defaults serve them before anyone else.
+- When Bots can use connected apps, sending, buying and deleting there always ask, with Full access too. That answer is never remembered.
+
+## Never
+
+- Read, copy or store another app's sign-in. Codex and Claude Code are signed in through their own programs.
+- Send a prompt to check a key, a model or a sign-in.
+- Put a key in a log, an error, a transcript, a child's environment or a reply to a window.

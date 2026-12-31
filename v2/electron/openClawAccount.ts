@@ -216,6 +216,7 @@ export const openClawOperations = new Set<keyof Ops>([
   'openClawFind',
   'openClawInspect',
   'openClawAdd',
+  'hqHost',
   'gatewayCancel',
   'clipboardText',
   'clipboardImage',
@@ -295,3 +296,10 @@ export const openClawOperations = new Set<keyof Ops>([
   'macShortcut',
   'cancelUpload',
 ])
+
+// Bots that run in HQ use the same chats and lists. What signs in to, manages or streams from
+// an OpenClaw gateway has nothing to answer it here.
+const openClawOnly: (keyof Ops)[] = [
+  'clawUpdates', 'clawTheme', 'clawSide', 'clawAsk', 'clawFrame', 'clawLive',
+]
+export const hqOperations = new Set<keyof Ops>([...[...openClawOperations].filter((key) => !openClawOnly.includes(key)), 'hqFile', 'waitingChats'])

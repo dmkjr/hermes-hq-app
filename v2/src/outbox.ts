@@ -1,18 +1,25 @@
+import { useMemo } from 'react'
 import { create } from 'zustand'
 import { persistFiles } from './continuity'
-import { keyFor } from './shared/identity'
+import { errorText, keyFor } from './shared/identity'
 import { emptyThread } from './shared/messages'
-import { isOpenClaw } from './shared/availability'
+import { isHQ, isOpenClaw } from './shared/availability'
 import { typedSend } from './shared/busyMode'
 import { chatQueue, type OutboxItem, type OutboxRequest } from './shared/outbox'
+import { plainSending, withKept } from './shared/hqSending'
 import { quoteMarkdown } from './shared/replyTo'
 import { uiText } from './shared/localization'
-import type { Outgoing, Thread } from './shared/types'
+import type { Attachment, Message, Outgoing, Thread } from './shared/types'
 import { returnNote, setLink } from './sideThreads'
-import { get, loadChat, read, sendQueued, set, setDraft, toast, update, useHQ } from './store'
+import { get, keepUnsent, loadChat, read, restoreSend, sendQueued, set, setDraft, toast, update, useHQ } from './store'
 
-export const useOutbox = create<{ items: OutboxItem[]; editing?: string }>(() => ({ items: [] }))
+/** `saving` has the messages for HQ's own Bots that this computer is still storing. */
+export const useOutbox = create<{ items: OutboxItem[]; saving: OutboxItem[]; editing?: string }>(() => ({
+  items: [],
+  saving: [],
+}))
 const queueFor = (key: string) => chatQueue(useOutbox.getState().items, key)
+const ownHQ = () => isHQ(get().host)
 
 /** What a chat must be before a message can leave it. A Bot Chat and a side chat wait; a group or a new thread cannot. */
 export function canQueue(thread: Thread) {
@@ -27,12 +34,16 @@ export function canQueue(thread: Thread) {
 const away = (thread: Thread) => !!thread.cachedAt || get().status !== 'online'
 const busy = (thread: Thread) => thread.loading || thread.submitting || (!!thread.requested && !thread.sid)
 /** OpenClaw takes plain words during a reply. Anything else waits here until the reply ends, as on iPhone. */
-const afterReply = (thread: Thread) => thread.running && isOpenClaw(get().host) && !typedSend(thread, 'queue')
+const afterReply = (thread: Thread) =>
+  thread.running && isOpenClaw(get().host) && !ownHQ() && !typedSend(thread, 'queue')
 /** True when the composer's message should wait here instead of going to the gateway now. */
 export function mustQueue(thread: Thread, key: string, items = useOutbox.getState().items) {
   if (!canQueue(thread) || thread.draft.trimStart().startsWith('/')) return false
   if (thread.error && !away(thread)) return false
-  return away(thread) || busy(thread) || afterReply(thread) || chatQueue(items, key).length > 0
+  if (ownHQ() && chatQueue(useOutbox.getState().saving, key).length) return true
+  // One that was not sent to HQ's own Bot waits for the person alone. The next one doesn't.
+  const ahead = chatQueue(items, key).filter((item) => !ownHQ() || !item.paused)
+  return away(thread) || busy(thread) || afterReply(thread) || ahead.length > 0
 }
 
 // A new chat's draft key becomes a session key after its first message. Later
@@ -45,6 +56,8 @@ async function call(request: OutboxRequest) {
   if (mine === version) accept(items)
   else void refresh()
 }
+/** Where a message waits is never said about HQ's own Bots, also not in an error. */
+export const sayError = (e: unknown) => toast(ownHQ() ? plainSending(errorText(e)) : e)
 let refreshing: Promise<void> | undefined
 function refresh() {
   return (refreshing ??= Promise.resolve()
@@ -56,13 +69,24 @@ function refresh() {
         ...(status === 'online' && { profiles: bots.filter((b) => !b.members).map((b) => b.id) }),
       })
     })
-    .catch(toast))
+    .then(goOn)
+    .catch(sayError))
+}
+let wentOn = false
+/** HQ's own Bots get what was still waiting when HQ quit, without another press. */
+async function goOn() {
+  if (wentOn || !ownHQ() || get().status !== 'online' || !get().bots.length) return
+  wentOn = true
+  const paused = useOutbox.getState().items.filter((item) => item.paused)
+  for (const item of paused) await resumeQueue(item)
 }
 function accept(items: OutboxItem[]) {
   const next = items.map((item) => {
     const target = moved.get(item.key)
-    if (!target || item.time > target.at) return item
-    void call({ action: 'move', profile: item.profile, key: item.key, to: target.to }).catch(toast)
+    // One that was being saved when its chat got its session belongs there, whenever the save finished.
+    const mine = useOutbox.getState().saving.some((row) => row.id === item.id && row.key === target?.to)
+    if (!target || (item.time > target.at && !mine)) return item
+    void call({ action: 'move', profile: item.profile, key: item.key, to: target.to }).catch(sayError)
     return { ...item, key: target.to, requested: target.to.slice(item.profile.length + 2) }
   })
   useOutbox.setState({ items: next })
@@ -70,12 +94,91 @@ function accept(items: OutboxItem[]) {
 }
 export function moveQueue(profile: string, key: string, to: string) {
   moved.set(key, { to, at: Date.now() })
-  const { items } = useOutbox.getState()
+  const { items, saving } = useOutbox.getState()
+  if (saving.some((item) => item.key === key && item.profile === profile))
+    useOutbox.setState({ saving: saving.map((item) => (item.key === key ? { ...item, key: to } : item)) })
   if (items.some((item) => item.key === key && item.profile === profile)) accept(items)
+}
+
+// HQ's own Bots take every message, however fast they follow each other. Each one leaves the message box and shows in
+// the chat before it is stored, and they are stored in the order they were written.
+let storing: Promise<unknown> = Promise.resolve()
+/** The files of a message that waits here, for its bubble. Only their names are stored outside the main process. */
+const keptFiles = new Map<string, Attachment[]>()
+function keepMessage(key: string, thread: Thread, payload: Outgoing) {
+  const { profile, id, text } = payload
+  const item: OutboxItem = {
+    id,
+    profile,
+    key,
+    requested: thread.requested,
+    text,
+    files: payload.files.map((file) => file.name),
+    time: Date.now(),
+    paused: false,
+  }
+  if (payload.files.length) keptFiles.set(id, payload.files)
+  useOutbox.setState((s) => ({ saving: [...s.saving, item] }))
+  update(key, { draft: '', files: [], links: undefined, quoted: undefined })
+  const work = storing.then(async () => {
+    const place = useOutbox.getState().saving.find((row) => row.id === id)?.key ?? key
+    try {
+      await call({ ...entryOf(payload), action: 'add', key: place, requested: thread.requested })
+      // The text that a restart would bring back is dropped once the message itself is stored.
+      if (!get().threads[place]?.draft) setDraft('', place)
+      if (thread.files.length || thread.links?.length) {
+        const now = get().threads[place]
+        void persistFiles(place, profile, now?.files ?? [], toast, now?.links)
+      }
+    } catch (e) {
+      keptFiles.delete(id)
+      keepUnsent(place, payload, e)
+    } finally {
+      useOutbox.setState((s) => ({ saving: s.saving.filter((row) => row.id !== id) }))
+      schedule()
+    }
+  })
+  storing = work
+  return work
+}
+const entryOf = ({ profile, id, text, roomThread, fresh, draftTitle, project, model, seedThread, replyTo, files }: Outgoing) => ({
+  profile,
+  id,
+  text,
+  roomThread,
+  fresh,
+  draftTitle,
+  project,
+  model,
+  seedThread,
+  replyTo,
+  files: files.map((file) => file.id),
+})
+/** The one message with this id that waits here for a chat with one of HQ's own Bots. */
+export const keptItem = (id: string) =>
+  ownHQ() ? useOutbox.getState().items.find((item) => item.id === id) : undefined
+/** Puts a message that could not go out back in the message box. */
+export async function editKept(item: OutboxItem) {
+  const payload = await window.hq.call('outboxDraft', { profile: item.profile, id: item.id })
+  if (!restoreSend(item.key, payload, payload.files)) return false
+  await cancelQueued(item)
+  return true
+}
+const noItems: OutboxItem[] = []
+/** The chat as the person sees it: a message that waits here for its chat is one more bubble at the end. */
+export function useSentRows(key: string, rows: Message[]) {
+  const hq = useHQ((s) => isHQ(s.host))
+  const items = useOutbox((s) => (hq ? s.items : noItems))
+  const saving = useOutbox((s) => (hq ? s.saving : noItems))
+  return useMemo(() => {
+    const waiting = [...items, ...saving.filter((row) => !items.some((item) => item.id === row.id))]
+    return withKept(rows, chatQueue(waiting, key), (id) => keptFiles.get(id))
+  }, [key, rows, items, saving])
 }
 
 const adding = new Set<string>()
 export async function queueMessage(key: string, thread: Thread, payload: Outgoing) {
+  if (ownHQ()) return keepMessage(key, thread, payload)
   // A second Return while the first is being saved must not queue the same words twice.
   if (adding.has(key)) return
   adding.add(key)
@@ -119,12 +222,15 @@ export const cancelQueued = (item: OutboxItem) =>
 export const editQueued = (item: OutboxItem, text: string) =>
   call({ action: 'edit', profile: item.profile, id: item.id, text })
 export const resumeQueue = (item: OutboxItem) =>
-  call({ action: 'resume', profile: item.profile, key: item.key })
+  call({ action: 'resume', profile: item.profile, key: item.key, ...(ownHQ() && { id: item.id }) })
+const pauseItem = (item: OutboxItem, key = item.key) =>
+  call({ action: 'pause', profile: item.profile, key, ...(ownHQ() && { id: item.id }) })
 /** Only OpenClaw's queue waits here during a reply. Hermes keeps its own, with its own Stop and Send. */
 export const canStopFor = (thread?: Thread) =>
   !!thread?.running &&
   !!thread.sid &&
   isOpenClaw(get().host) &&
+  !ownHQ() &&
   get().status === 'online' &&
   canQueue(thread) &&
   !away(thread) &&
@@ -169,6 +275,8 @@ export const hasQueued = (profile: string, sid: string) =>
     )
 /** Stop holds what waits behind the reply until the person resumes or sends again, as on iPhone. */
 export function pauseQueue(key: string) {
+  // What a person wrote to one of HQ's own Bots is answered after Stop, and after one message that could not be sent.
+  if (ownHQ()) return
   const item = queueFor(key)[0]
   if (item && !item.paused) void call({ action: 'pause', profile: item.profile, key }).catch(toast)
 }
@@ -189,7 +297,8 @@ function schedule() {
   })
 }
 const head = (key: string) => {
-  const first = queueFor(key)[0]
+  const queue = queueFor(key)
+  const first = ownHQ() ? queue.find((item) => !item.paused) : queue[0]
   return first && !first.paused && useOutbox.getState().editing !== first.id ? first : undefined
 }
 function open(key: string, item: OutboxItem) {
@@ -211,7 +320,7 @@ const free = (thread?: Thread) =>
   !busy(thread) &&
   !thread.error &&
   !thread.held &&
-  !(thread.running && isOpenClaw(get().host))
+  !(thread.running && isOpenClaw(get().host) && !ownHQ())
 // Words OpenClaw already holds for the next reply start it a moment after this one ends. They were written first,
 // so what waits here goes after them.
 const settleTime = 1500
@@ -220,6 +329,7 @@ const replying = new Set<string>()
 const urgent = new Set<string>()
 const settling = new Map<string, ReturnType<typeof setTimeout>>()
 function settled(key: string, thread?: Thread) {
+  if (ownHQ()) return true
   if (thread?.running && isOpenClaw(get().host)) {
     clearTimeout(settling.get(key))
     settling.delete(key)
@@ -264,9 +374,11 @@ async function drain(key: string) {
     thread = get().threads[key]
     if (!free(thread) || head(key)?.id !== item.id || payload.text !== item.text) return
     if (payload.files.some((file) => file.missing)) {
-      await call({ action: 'pause', profile: item.profile, key })
+      await pauseItem(item, key)
       return toast(
-        uiText('An attachment in a queued message is missing. Cancel the message and attach the file again.'),
+        ownHQ()
+          ? uiText('An attachment is missing. Edit the message and attach the file again.')
+          : uiText('An attachment in a queued message is missing. Cancel the message and attach the file again.'),
       )
     }
     const note = payload.text && !payload.seedThread ? returnNote(thread) : undefined
@@ -287,8 +399,8 @@ async function drain(key: string) {
     if (note && !stopped) for (const ref of note.refs) setLink(ref, { pendingNote: false })
     await refreshAfterSend(item, stopped)
   } catch (e) {
-    toast(e)
-    await call({ action: 'pause', profile: item.profile, key }).catch(toast)
+    sayError(e)
+    await pauseItem(item, key).catch(sayError)
   } finally {
     draining.delete(key)
     // A chat that is still busy wakes this up when it changes. Looking again at once would never end.
@@ -300,7 +412,10 @@ async function refreshAfterSend(item: OutboxItem, stopped: boolean) {
   const { items } = useOutbox.getState()
   const kept = items.find((row) => row.id === item.id)
   const key = kept?.key ?? moved.get(item.key)?.to ?? item.key
-  if (kept || stopped) await call({ action: 'pause', profile: item.profile, key })
+  if (!kept) keptFiles.delete(item.id)
+  // For HQ's own Bots each message stands alone. One that had to wait again goes out by itself later.
+  if (ownHQ() ? kept && free(get().threads[key]) : kept || stopped)
+    await pauseItem(item, key)
 }
 
 /** Load what an earlier session left behind and follow the connection. */

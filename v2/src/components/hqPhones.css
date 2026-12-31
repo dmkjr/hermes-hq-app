@@ -1,0 +1,24 @@
+.hq-phones .row + .row {
+  border-top: 1px solid var(--stroke);
+}
+.hq-phones .hq-phone-full small {
+  white-space: normal;
+}
+.hq-phones .hq-phone-places {
+  margin-top: var(--gap-compact);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.hq-phone-qr {
+  /* The page gives each code its own size. */
+  --code: 356px;
+  display: grid;
+  min-height: min(var(--code), 100dvh - 240px);
+  margin: var(--gap-compact) 0;
+  place-items: center;
+}
+.hq-phone-qr svg:not(.spin) {
+  /* A code that is cut off can't be scanned, so it fits the smallest window. */
+  width: min(var(--code), 100%, 100dvh - 240px);
+  height: auto;
+}

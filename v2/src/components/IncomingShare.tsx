@@ -13,6 +13,7 @@ import {
   toast,
   focusConversation,
 } from '../store'
+import { isHQ } from '../shared/availability'
 import { keyFor, errorText } from '../shared/identity'
 import { hasSessionDraft } from '../sessionActions'
 import { waitingForFiles } from '../continuity'
@@ -168,8 +169,8 @@ function Review({ items, covered }: { items: SharedItems; covered: boolean }) {
             waitingForFiles(state, key) || (!submit && hasSessionDraft(key, t)) ||
             (recent && (lockedSession(profile, recent.sid) || sessionMarks(profile)[recent.sid]?.archived ||
               (loaded && (!t || t.profile !== profile || t.sid !== recent.sid || t.requested !== recent.sid ||
-                !ordinaryChat(t) || outsideChat(t) || t.running || t.held || t.prompts.length || t.queued.length ||
-                t.branch || t.rows.some(m => m.delivery === 'unknown' || m.delivery === 'failed'))))) ||
+                !ordinaryChat(t) || outsideChat(t) || t.branch || (!isHQ(state.host) && (t.running || t.held || t.prompts.length > 0 ||
+                t.queued.length > 0 || t.rows.some(m => m.delivery === 'unknown' || m.delivery === 'failed'))))))) ||
             t?.submitting ||
             t?.readonly ||
             t?.archived ||

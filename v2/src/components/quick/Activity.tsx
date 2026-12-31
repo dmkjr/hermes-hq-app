@@ -7,6 +7,7 @@ import type { QuickAction } from '../../shared/quickActions'
 import { presenceOf, usePresence } from '../../botPresence'
 import { Prompt } from '../Prompts'
 import { useResource } from '../ui'
+import { isHQ } from '../../shared/availability'
 import { errorText } from '../../shared/identity'
 import { windowHidden } from '../../windowVisibility'
 import { activityRows, gatewayHealth, type ActivityRead } from './activityModel'
@@ -18,6 +19,8 @@ export const reportsActivity = (a: QuickAction) =>
   a.kind === 'gateway-status' || a.kind === 'active-runs' || a.kind === 'needs-you' || a.kind === 'approvals'
 
 async function readActivity(profiles: string[], profile: string) {
+  // HQ knows of every chat that waits, also a schedule's, which no list of chats shows.
+  const own = isHQ(get().host) ? await window.hq.call('waitingChats', undefined).catch(() => undefined) : undefined
   const status = window.hq.call('favoriteStatus', { profile }).catch(() => undefined)
   const reads: ActivityRead[] = []
   for (let i = 0; i < profiles.length; i += 3) {
@@ -34,7 +37,9 @@ async function readActivity(profiles: string[], profile: string) {
           return {
             profile: bot,
             sessions,
-            waiting: waitingChats(bot, active?.sessions, sessions),
+            waiting: own
+              ? own.chats.flatMap(({ profile, sid }) => (profile === bot ? [{ profile, sid, title: '' }] : []))
+              : waitingChats(bot, active?.sessions, sessions),
             more: !!live?.next_cursor || (live?.sessions?.length || 0) >= 200,
             helpers: Array.isArray(delegation?.active) ? delegation.active : undefined,
           }

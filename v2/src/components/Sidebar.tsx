@@ -94,7 +94,7 @@ import {
   useHQ,
 } from '../store'
 import type { Bot, Thread } from '../shared/types'
-import { canOpenAgent, isRemote, isOpenClaw } from '../shared/availability'
+import { canOpenAgent, isHQ, isRemote, isOpenClaw } from '../shared/availability'
 import { setRosterFilter } from '../windowTabSync'
 import { matchesBotView, botActivities, botKinds, botViewSort, orderBotRows, type BotActivity, type BotKind } from '../shared/botView'
 import { matchesBotSearch, searchWords } from '../shared/botSearch'
@@ -183,8 +183,12 @@ export function botStatusActions(bot: Bot, inChat = false): Action[] {
 /** Delete Bot…, for any Bot but the gateway's own first one. */
 export function deleteBotAction(bot: Bot): Action[] {
   const { host, status, bots } = get()
-  if (bot.members || bot.primary || !isOpenClaw(host) && bot.id === 'default') return []
+  if (bot.members) return []
   const base = { label: uiText("Delete Bot…"), icon: Trash2, danger: true, divider: true }
+  // HQ's own Bots are equal, but one always stays.
+  if (isHQ(host)) return bots.filter(b => !b.members).length > 1
+    ? [{ ...base, disabled: !!host?.readOnly || status !== 'online', action: () => modal('deleteBot', bot.id) }] : []
+  if (bot.primary || !isOpenClaw(host) && bot.id === 'default') return []
   if (!isOpenClaw(host)) return [{ ...base, disabled: !!host?.readOnly || status !== 'online', action: () => modal('deleteBot', bot.id) }]
   // OpenClaw removes an agent from its own page, opened as another agent: an agent can't delete itself.
   const other = bots.find(b => b.primary && !b.members)?.id
@@ -382,7 +386,9 @@ const BotRow = memo(function BotRow({
   const unread = ownUnread || sideUnread
   const swipe = useBotSwipe(() => modal('sessions', bot.id))
   const working = rowState.running || rowState.cardActive
-  const fallback = bot.description || bot.provider || 'No messages yet'
+  // HQ names its own Bots' providers with an id that means nothing to a person.
+  const hq = useHQ((s) => isHQ(s.host))
+  const fallback = bot.description || (hq ? '' : bot.provider) || 'No messages yet'
   const preview = previewLine(
     botPreview({ text: draft || bot.preview, draft: !!draft, role: fallback }),
   )
@@ -540,6 +546,8 @@ export const Sidebar = memo(function Sidebar({ narrow }: { narrow: boolean }) {
   const status = useHQ((s) => s.status)
   const host = useHQ((s) => s.host)
   const claw = isOpenClaw(host)
+  // OpenClaw makes a Bot on its own page. HQ and Hermes use New Bot here.
+  const makesBots = !claw || isHQ(host)
   const readOnly = !!host?.readOnly
   const prefs = useHQ(
     useShallow((s) => ({
@@ -749,7 +757,7 @@ export const Sidebar = memo(function Sidebar({ narrow }: { narrow: boolean }) {
     if (!e.defaultPrevented) drop(e, undefined, undefined, true)
   }
   const newMenu: Action[] = [
-    ...(!claw ? [{ label: uiText("New Bot"), icon: Shapes, hint: '⌥ ⇧ ⌘ N', disabled: readOnly, action: () => modal('new') }] :
+    ...(makesBots ? [{ label: uiText("New Bot"), icon: Shapes, hint: '⌥ ⇧ ⌘ N', disabled: readOnly, action: () => modal('new') }] :
       canOpenAgent(host, 'system', 'agentManager') ? [{label:uiText("Manage agents"),icon:Shapes,action:()=>openAgent('system','agentManager')}] : []),
     { label: uiText("Add Bots from gateways"), icon: Server, action: showLinkedBots },
     {
@@ -863,10 +871,10 @@ export const Sidebar = memo(function Sidebar({ narrow }: { narrow: boolean }) {
         <Button
           plain
           icon={Plus}
-          label={claw ? uiText("New chat") : uiText("New Bot")}
+          label={makesBots ? uiText("New Bot") : uiText("New chat")}
           size={21}
           disabled={readOnly}
-          onClick={claw ? newChat : () => modal('new')}
+          onClick={makesBots ? () => modal('new') : newChat}
           onKeyDown={e=>{
             if(e.key==='ContextMenu'||e.shiftKey&&e.key==='F10'){
               e.preventDefault()
@@ -940,7 +948,7 @@ export const Sidebar = memo(function Sidebar({ narrow }: { narrow: boolean }) {
           const members = isHidden ? hidden : prefs.flatBots ? rows : rows.filter((b) => b.section === section)
           if (isHidden && !members.length && !remote.hidden.length) return null
           const actions: Action[] = [
-            ...(!claw ? [{
+            ...(makesBots ? [{
               label: uiText("New Bot"),
               icon: Plus,
               action: () => {
@@ -1042,8 +1050,8 @@ export const Sidebar = memo(function Sidebar({ narrow }: { narrow: boolean }) {
         })}
         {linked.group}
         {showsRemote && <GatewayRoster other={other} groups={remote.groups} filtered={filtered} />}
-        {status === 'online' && !rows.length && !empty && (!claw || canOpenAgent(host, 'system', 'agentManager')) && (
-          <button className="side-create" onClick={() => claw ? openAgent('system', 'agentManager') : modal('new')}>
+        {status === 'online' && !rows.length && !empty && (makesBots || canOpenAgent(host, 'system', 'agentManager')) && (
+          <button className="side-create" onClick={() => makesBots ? modal('new') : openAgent('system', 'agentManager')}>
             <Plus size={16} />
             {uiText("New Bot")}
           </button>
@@ -1176,11 +1184,11 @@ function BotFooter() {
             ))}
           </span>
           {multiple ? (
-            requests.length + ' chats need you'
+            uiText('%@ chats need you').replace('%@', String(requests.length))
           ) : (
             <span className="waiting-label">
               <span className="ellipsis">{first.bot.name}</span>
-              {first.approval ? ' needs approval' : ' needs a reply'}
+              {uiText(first.approval ? '%@ needs approval' : '%@ needs a reply').replace('%@', '')}
             </span>
           )}
           <ChevronRight size={16} />
