@@ -89,6 +89,12 @@ nonisolated struct AppPreset: Sendable, Equatable {
         installed = entry.installed; needsSignIn = entry.needsSignIn; legacy = true
     }
 
+    /// A server the bot already has.
+    init(_ server: McpServer) {
+        name = server.name; about = server.description ?? ""; connectorSlug = nil
+        remote = server.transport != "stdio"; needsKeys = false; installed = true
+    }
+
     init?(_ row: JSONValue) {
         guard let name = ManagedWire.text(row["name"]) else { return nil }
         self.name = name
@@ -166,6 +172,12 @@ nonisolated enum AppDirectory {
         for preset in input.presets {
             guard let app = hermes(preset, server: servers[preset.name], index: index, slugs: slugs) else { continue }
             add(app)
+        }
+        // Newer Hermes lists no presets, so a bot's own servers are read directly. Plugins manage theirs, and
+        // "composio" is the project itself.
+        let listed = Set(input.presets.map(\.name))
+        for server in input.servers where server.source == "config" && server.name != "composio" && !listed.contains(server.name) {
+            if let app = hermes(AppPreset(server), server: server, index: index, slugs: slugs) { add(app) }
         }
         if input.composio {
             for toolkit in input.linked where toolkit.connected { add(composio(toolkit, ready: input.composioReady)) }

@@ -187,6 +187,12 @@ export function mergeApps(data: AppData): AppEntry[] {
   }
   const servers = new Map(data.servers?.map((row) => [row.name, row]))
   for (const row of data.presets ?? []) add(hermesEntry(row, servers.get(row.name)))
+  // Newer Hermes lists no presets, so a Bot's own servers are read directly. Plugins manage theirs, and
+  // "composio" is the project itself.
+  const listed = new Set(data.presets?.map((row) => row.name))
+  for (const row of data.servers ?? [])
+    if (!listed.has(row.name) && row.source === 'config' && row.name !== 'composio')
+      add(hermesEntry({ name: row.name, description: '', installed: true, enabled: !row.disabled, requires: [], transport: row.transport }, row))
   // A sign-in that was started and never finished is not a connection.
   const linked = new Map(
     data.linked?.filter((row) => row.status === 'ACTIVE' || issues[row.status.toLowerCase()]).map((row) => [row.slug, row]),

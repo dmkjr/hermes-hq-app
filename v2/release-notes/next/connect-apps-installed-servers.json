@@ -1,0 +1,7 @@
+{
+  "for": ["ios", "mac", "windows"],
+  "kind": "fixed",
+  "title": "Connected servers show in Connect Apps again",
+  "detail": "With newer versions of Hermes, servers a Bot already uses were missing from Connect Apps. They are listed again, with their sign-in state.",
+  "test": "Open Connect Apps for a Bot that has its own server and check that it is listed under Bot server."
+}

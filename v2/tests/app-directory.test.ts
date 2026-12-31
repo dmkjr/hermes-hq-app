@@ -56,6 +56,16 @@ test('servers that need keys or run commands are not offered as one-click apps',
   assert.equal(find({ presets: [preset('studio_notes_demo', { installed: true })], servers: [server] }, 'studionotesdemo')[0].issue,
     'Sign in to finish')
 })
+test('servers a Bot already has show when Hermes lists no presets', () => {
+  const server = (name: string, extra = {}) => ({ name, transport: 'http', tools: 3, connected: true, disabled: false,
+    status: 'connected' as const, source: 'config' as const, needs_auth: false, ...extra })
+  const servers = [server('linear'), server('studio_notes_demo', { transport: 'stdio' }), server('notion', { needs_auth: true }),
+    server('stripe', { disabled: true }), server('composio'), server('plugin_demo', { source: 'plugin' })]
+  const rows = mergeApps({ composioReady: false, nousReady: true, presets: [], servers }).filter((app) => app.source === 'hermes')
+  assert.deepEqual(rows.map((app) => [app.name, app.state]),
+    [['Linear', 'connected'], ['Studio Notes Demo', 'connected'], ['Notion', 'attention'], ['Stripe', 'off']])
+  assert.equal(find({ presets: [preset('linear')], servers }, 'linear').filter((app) => app.source === 'hermes').length, 1)
+})
 test('provider previews lead with connected apps and search puts names first', () => {
   const apps = mergeApps({ composioReady: true, nousReady: true, linked: [toolkit('gmail', 'ACTIVE')] })
   const [group] = providerGroups(apps)

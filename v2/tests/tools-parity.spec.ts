@@ -201,6 +201,27 @@ test('Connect Apps switches the Bot it connects for', async ({ hq: { page, serve
     .toBe(true)
 })
 
+test('Connect Apps lists and removes a server the Bot already has when Hermes has no presets', async ({
+  hq: { page, server },
+}, info) => {
+  const original = server.answer.bind(server)
+  server.servers = ['linear', 'local-notes']
+  server.answer = (profile, method, q) => (method === 'mcp.catalog' ? { servers: [] } : original(profile, method, q))
+  await jasper(page)
+  await page.getByRole('button', { name: 'More', exact: true }).first().click()
+  await page.getByRole('button', { name: 'Connect Apps', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: 'Connect Apps', exact: true })
+  const manage = dialog.getByRole('button', { name: 'Manage Linear · Via Bot server', exact: true })
+  await expect(manage).toBeVisible()
+  await expect(dialog.getByRole('button', { name: 'Manage Local Notes · Via Bot server', exact: true })).toBeVisible()
+  await dialog.screenshot({ path: info.outputPath('bot-servers.png'), scale: 'css' })
+  await manage.click()
+  await expect(dialog.locator('.connected-text')).toContainText('Connected')
+  await dialog.getByRole('button', { name: 'Disconnect', exact: true }).click()
+  await dialog.locator('.connect-confirm').getByRole('button', { name: 'Disconnect', exact: true }).click()
+  await expect.poll(() => server.servers).toEqual(['local-notes'])
+})
+
 const search = async (page: Page, name: string) => {
   await page.getByRole('button', { name: 'Search', exact: true }).first().click()
   const input = page.getByRole('dialog', { name: 'Search', exact: true }).getByRole('combobox')

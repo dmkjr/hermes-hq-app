@@ -30,6 +30,19 @@ struct AppDirectoryTests {
         #expect(find(.init(presets: [try preset("studio_notes")]), "studionotes").count == 1)
     }
 
+    @Test func serversABotAlreadyHasShowWithoutPresets() throws {
+        func server(_ name: String, transport: String = "http", enabled: Bool = true, source: String = "config", status: String = "connected") -> McpServer {
+            McpServer(name: name, transport: transport, enabled: enabled, source: source, plugin: nil, status: status, tools: 3)
+        }
+        let servers = [server("linear"), server("studio_notes", transport: "stdio"), server("notion", status: "needs_auth"),
+                       server("stripe", enabled: false), server("composio"), server("plugin_demo", source: "plugin")]
+        let rows = AppDirectory.merge(.init(servers: servers, composio: false), index: index, slugs: slugs)
+        let states = Dictionary(uniqueKeysWithValues: rows.map { ($0.slug, $0.state) })
+        #expect(states == ["linear": .connected, "studio_notes": .connected, "notion": .attention, "stripe": .off])
+        #expect(AppDirectory.merge(.init(presets: [try preset("linear")], servers: [server("linear")], composio: false),
+                                   index: index, slugs: slugs).count == 1)
+    }
+
     @Test func aGatewayWithoutComposioListsOnlyItsOwnApps() throws {
         #expect(AppDirectory.merge(.init(presets: [try preset("linear")], composio: false), index: index, slugs: slugs).map(\.id) == ["hermes-linear"])
     }
