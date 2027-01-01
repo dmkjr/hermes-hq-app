@@ -7,7 +7,7 @@ import { record, string } from '../../src/shared/identity'
 import type { HostTool } from './types'
 
 export type AppMode = 'off' | 'read' | 'ask'
-export type AppPermission = { agentId: string; all: boolean; accounts: { id: string; mode: AppMode }[] }
+export type AppPermission = { agentId: string; autoApprove?: boolean; all: boolean; accounts: { id: string; mode: AppMode }[] }
 export type MacApp = 'calendar' | 'reminders'
 export type MacAccess = { revision: string; grants: { agentId: string; name: string; calendar: boolean; reminders: boolean }[] }
 type Rule = { slug: string; account: string; mode: 'read' | 'ask' }

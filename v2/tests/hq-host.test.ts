@@ -1009,3 +1009,37 @@ test('a message sent during a reply survives failed saves and the chat never han
   await until(() => store.getRun('two')?.state === 'done')
   await until(() => !host.busy())
 })
+
+test('automatic approval is limited to tool requests on new replies, and revocation takes effect mid-reply', async (t) => {
+  const { host, script, ask, state } = setup(t)
+  host.start()
+  const { chat, asked, finished } = client(host, HQChat as never)
+  await chat.roster({})
+  await chat.open({ profile: 'otto' })
+  const set = (on: boolean) => host.bots.save('otto', host.bots.get('otto')!.revision, { access: 'full', autoApprove: on })
+  set(true)
+  const answers: unknown[] = []
+  script.run = async ({ guard }) => {
+    answers.push(await guard.approve(command))
+    answers.push(await guard.approve({ ...command, always: true }))
+    answers.push(await guard.approve({ ...command, detail: 'x'.repeat(61_000) }))
+    state.readOnly = true
+    answers.push(await guard.approve(command))
+    state.readOnly = false
+    answers.push(await guard.question([{ id: 'x', question: 'Which file?' }]))
+    set(false)
+    set(true)
+    answers.push(await guard.approve(command))
+  }
+  await chat.send(outgoing('auto-1', 'Check the project'))
+  await until(() => asked().length === 1)
+  assert.deepEqual(answers, ['once', 'once', 'deny', 'stopped'])
+  const q = asked()[0]
+  assert.equal(q.type, 'clarify')
+  await chat.answer({ profile: 'otto', sid: main, id: q.id, type: 'clarify', rpc: true, frame: q.frame, review: promptReview(q), generation: q.generation, value: '', dismiss: true } as never)
+  await until(() => asked().length === 2)
+  const [{ id, revision }] = (await ask('exec.approval.list')).approvals
+  await ask('approval.resolve', { id, revision, decision: 'deny' })
+  await until(() => finished('auto-1'))
+  assert.equal(answers.at(-1), 'deny')
+})

@@ -3226,15 +3226,17 @@ function desktop(id: string) {
           properties: ['openDirectory', 'createDirectory'],
         })
         return result.canceled ? undefined : result.filePaths[0]
-      }, async name => {
+      }, async (name, autoApprove) => {
         const owner = askingWindow()
         if (!owner || owner.isDestroyed()) return false
         const { response } = await dialog.showMessageBox(owner, {
-          type: 'warning', message: say('Give “%@” full access?', name),
-          detail: say('It will never ask first. It can read, change and delete anything you can on this Mac.'),
-          buttons: [say('Cancel'), say('Give Full Access')], defaultId: 0, cancelId: 0, noLink: true,
+          type: 'warning', message: autoApprove ? say('Auto-approve all requests for %@?', name) : say('Give “%@” full access?', name),
+          detail: autoApprove
+            ? say('With Full access and auto-approval, this Bot can run commands, delete files, change skills, send messages and make purchases in connected apps without asking, even during scheduled work.')
+            : say('A Bot with Full access can run commands and change or delete files on your Mac without asking.'),
+          buttons: [say('Cancel'), autoApprove ? say('Auto-approve all requests') : say('Give Full Access')], defaultId: 0, cancelId: 0, noLink: true,
         })
-        return response === 1
+        return response === 1 && !owner.isDestroyed()
       }, async ({ folders, skills }) => {
         const owner = eraseOwner
         const allowed = () => !!owner && !owner.isDestroyed() && owner.isVisible() && !readOnly && !deviceReadOnly &&

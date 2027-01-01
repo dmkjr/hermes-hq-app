@@ -53,7 +53,7 @@ test('a phone makes a Bot whole, and hears no folder', async (t) => {
   assert.deepEqual(made, { ok: true, agentId: 'juno', name: 'Juno', revision: 1 })
   assert.deepEqual(await ask('hq.bot.get', { agentId: 'juno' }), {
     agentId: 'juno', name: 'Juno', description: '', emoji: '🌿', avatar: face, model: 'codex/thinker', thinkingLevel: 'high',
-    instructions: 'Be brief.', instructionsLimit: 100_000, access: 'folder', revision: 1,
+    instructions: 'Be brief.', instructionsLimit: 100_000, access: 'folder', autoApprove: false, revision: 1,
   })
   assert.equal(host.bots.get('juno')!.folder, join(root, 'home', 'HQ', 'Bots', 'juno'))
   assert.deepEqual((await ask('agents.list')).agents.at(-1).revision, 1)
@@ -327,4 +327,36 @@ test('a chat’s look and thinking from a phone', async (t) => {
   access('full')
   await assert.rejects(patch({ thinkingLevel: 'low' }), code('FULL_ACCESS'))
   assert.equal((await patch({ icon: 'sun' })).icon, 'sun')
+})
+
+test('auto-approval is an additional confirmed choice for this phone and this Bot only', async (t) => {
+  const { ask, window, given, told, revision, host } = await setup(t)
+  assert.deepEqual(await ask('hq.bot.approvals'), { autoApprove: true })
+  const bot = () => ask('hq.bot.get', { agentId: 'otto' })
+  const change = (more: Fields, id = 'p1') =>
+    ask('agents.update', { agentId: 'otto', expectedRevision: revision(), ...more }, id)
+  const enable = { autoApprove: true, confirmFullAccess: true, confirmAutoApprove: true }
+  await assert.rejects(change(enable), code('INVALID_REQUEST'))
+  await assert.rejects(change({ ...enable, access: 'full' }), code('FULL_ACCESS'))
+  await ask('hq.phone.full', { on: true, confirm: true })
+  await change({ access: 'full', confirmFullAccess: true })
+  assert.equal((await bot()).autoApprove, false)
+  await assert.rejects(change({ ...enable, autoApprove: 'true' }), code('INVALID_REQUEST'))
+  await assert.rejects(change({ ...enable, confirmAutoApprove: false }), code('CONFIRM_REQUIRED'))
+  await assert.rejects(change({ ...enable, confirmFullAccess: false }), code('CONFIRM_REQUIRED'))
+  await assert.rejects(change(enable, 'p2'), code('FULL_ACCESS'))
+  await assert.rejects(window('agents.update', { agentId: 'otto', ...enable }), code('INVALID_REQUEST'))
+  await change(enable)
+  assert.equal((await bot()).autoApprove, true)
+  assert.equal(given().at(-1)?.autoApprove, true)
+  assert.match(told.at(-1)!, /auto-approval for Otto/)
+  const copy = await ask('agents.duplicate', { agentId: 'otto' })
+  assert.equal(host.bots.get(copy.agentId)?.access, 'ask')
+  assert.equal((await ask('hq.bot.get', { agentId: copy.agentId })).autoApprove, false)
+  await change({ access: 'ask' }, 'p2')
+  await change({ access: 'full', confirmFullAccess: true })
+  assert.equal((await bot()).autoApprove, false)
+  await assert.rejects(ask('agents.create', { name: 'Juno', ...enable, access: 'full', confirmAutoApprove: false }), code('CONFIRM_REQUIRED'))
+  await ask('agents.create', { name: 'Juno', ...enable, access: 'full' })
+  assert.equal((await ask('hq.bot.get', { agentId: 'juno' })).autoApprove, true)
 })

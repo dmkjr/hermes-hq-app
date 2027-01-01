@@ -160,12 +160,16 @@ One list for all Bots of this computer. A task, a list and the settings have the
 
 ## Approvals
 
-A decision is bound to the exact request a person read.
+By default the person reviews each request. **Auto-approve all requests** is an explicit choice for one HQ Bot in its editor. It requires Full access and a separate confirmation, even for a Bot that already has Full access. It covers allowed tool requests in new replies and scheduled runs, including connected app changes, skills and schedules. Questions that need an answer still reach the person. An already open request keeps waiting for a decision.
+
+The local grant is bound to the Bot’s creation order and revision. Saving in an older app invalidates the grant. Copies and backups exclude it. Turning it off keeps Full access selected. Choosing a lower access level clears the grant too. Revocation takes effect for subsequent requests in active runs. Stopped runs, read-only restrictions and denied app or account access still take precedence.
+
+A manual decision is bound to the exact request a person read.
 
 - `exec.approval.requested`: `{id, revision, kind:'exec', sessionKey, sessionId, agentId, runId, request:{command, cwd, description, title, notes, always?, sessionKey, sessionId, runId}, allowedDecisions, createdAtMs, expiresAtMs}`. `revision` is a digest of the request, the run and the chat.
 - `approval.resolve {id, revision, decision}` with `allow-once`, `allow-session` or `deny`. A wrong revision, a finished run, an expired or already answered request is refused. Whoever answers second hears what counted (`ALREADY_ANSWERED`, see [Allowing from a phone](#allowing-from-a-phone)).
 - `allow-session` lasts for this chat until HQ quits. It covers the exact same command in the same folder, the same file or the same site (`ApprovalAsk.remember`), never a program or “everything”. It is not offered for a command of a Bot that may change its folder unasked, for a private place or for a file other programs run. `request.notes` says what it would cover and what else is easy to miss.
-- Requests expire after 30 minutes. Stop, quit, reset, read-only and deleting the Bot end them too. Windows get `deny` for all of these, and nothing but a person's yes ever lets an action go ahead.
+- Requests expire after 30 minutes. Stop, quit, reset, read-only and deleting the Bot end them too. Windows get `deny` for all of these.
 - Inside HQ the answer says which it was: `deny` (the person said no), `expired` (nobody answered), `wrote` (the person wrote a message instead) or `stopped`. Check for `once` and `session` (`allowed` in `answers.ts`), never for `deny`.
 - `wrote` blocks the action whatever the message says. The message goes to the driver first, then the request closes with `replied: true`, and the model hears that it was not allowed and may ask again. Until it has read the message its other requests close the same way, also a request or question that opens just after the person wrote. A question that is open gets a text message as its answer, for all its parts at once, and the message is not sent to the model a second time. With a file attached the question closes as `wrote`.
 - Silence is not a no. After `expired` the model hears that nobody answered in time, that it must not try another way, and that it should finish what it can and say what is left. The chat keeps “Nobody answered within 30 minutes, so this was not done.” with the request. Questions work the same way.
@@ -228,7 +232,7 @@ Not there for these Bots: earlier versions of a tile, and pictures of tiles for 
 | Run a command | asks | in the macOS sandbox: folder writes only, no network, none of the files above. Otherwise asks | yes |
 | Open a public web page | asks per site | yes, but asks per site once the chat holds text from a connected app | yes |
 | Read in a connected app | yes | yes | yes |
-| Anything else in a connected app | asks every time | asks every time | asks every time |
+| Changes in a connected app with write permission | asks every time | asks every time | asks unless auto-approval is on |
 
 Private places (`~/.ssh`, keychains, HQ's own data, other apps' sign-ins) always ask, except with Full access; HQ’s own data is always refused, but for Codex with Full access. With Full access or an approved command that refusal only checks how the command is spelled. Only a person can widen access, and Full access also needs a yes in a system dialog that no window can answer (`confirm` in `service.ts`), and a trusted phone also checks Face ID or the passcode (see [Full access from a phone](#full-access-from-a-phone)).
 
@@ -255,7 +259,7 @@ HQ seals one Composio project in `composio-project.bin`. A new project starts wi
 
 A Bot that is turned on gets `find_app_tools`, `read_app_tool` and `use_app_tool` from its next message, with every driver. They run in HQ. The key is in no prompt, answer, log, error or child process, and HQ replaces it and Composio's ids in whatever an app sends back.
 
-- **Only reading runs without a question** (`onlyReads`). Its tags must have `readOnlyHint` and none that creates, updates or destroys, no word of its name may speak of doing something, and no argument may hold a web address. A read-only account refuses everything else. With “Ask before changes” or project-wide access, everything else asks with `always: true`, including with Full access.
+- **Read-only detection** (`onlyReads`). Its tags must have `readOnlyHint` and none that creates, updates or destroys, no word of its name may speak of doing something, and no argument may hold a web address. A read-only account refuses everything else. Other permitted actions use `always: true`, so no remembered chat approval applies. Only the Bot’s explicit auto-approval setting can approve them automatically.
 - **What was read is what runs.** The arguments become fixed text before the request. After the yes HQ looks again: read-only Mac, access, project, and that the account is there under the same name. It then runs once. Without a clear answer the Bot hears that nobody knows, and not to try again.
 - **Refused**: every `COMPOSIO_*` tool (they run code, connect accounts and reach any app), `instant_account`, a file to send, and a request too long to check. HQ's session also has the workbench and direct calls turned off.
 - **Several accounts** have to be named. Composio never chooses.
@@ -282,8 +286,8 @@ A skill is a folder with a `SKILL.md` in the open [Agent Skills format](https://
 
 - A Bot is told the name and description of each of its skills. `use_skill` gives it the instructions and the list of files, `read_skill_file` one of those files. This is the same for every model and app, so Codex and Claude Code do not load skills of their own in HQ's Bots.
 - A skill never widens access. `allowed-tools` is ignored. Its scripts are ordinary commands under the Access table. Reading inside a skill the Bot has needs no question.
-- `save_skill` lets a Bot write or change a skill. The person sees all of it and answers each time, with Full access too, and it is never remembered. The answer holds only while the skill and the Bots that have it are still as shown. A new one is for that Bot only.
-- The skills folder counts as a place other programs run from: a Bot's own write there always asks, and never offers “Allow in this chat”. A Bot's folder may not be inside it or hold it. A sandboxed command may read the Bot's skills and change none. With Full access, a command, and any edit by Codex, is not held back here either.
+- `save_skill` lets a Bot write or change a skill. Unless auto-approval is on, the person sees all of it and answers each time. No decision is remembered. The answer holds only while the skill and the Bots that have it are still as shown. A new one is for that Bot only.
+- The skills folder counts as a place other programs run from: a Bot's own write there asks unless auto-approval is on, and never offers “Allow in this chat”. A Bot's folder may not be inside it or hold it. A sandboxed command may read the Bot's skills and change none. With Full access, a command, and any edit by Codex, is not held back here either.
 - Adding copies files and leaves the original alone. Links, `.git` and dependency folders are skipped, and size and count are limited. A name that is taken is refused, never replaced. A `SKILL.md` that changed after HQ showed it must be looked for again.
 - Deleting moves the folder to the Trash.
 
@@ -481,7 +485,7 @@ The host checks `phoneMethods` in place of scopes. A method that is not listed i
 | `cron.run`, `cron.add`, `cron.update`, `cron.remove` | Yes. `cron.remove` and every `cron.update` but on or off must send `expectedConfigRevision` |
 | `agents.create`, `agents.update`, `agents.duplicate`, `agents.delete` | Yes, see [Bots from a phone](#bots-from-a-phone) |
 | `hq.usage.get` | Yes. A saved reply breakdown and the spending amounts and limits. Model rate settings stay on the computer |
-| `hq.bot.get`, `hq.notes.get`, `hq.notes.save`, `hq.about.get`, `hq.about.save`, `hq.skills.list`, `hq.skills.set`, `hq.phone.full`, `hq.providers.list`, `hq.providers.connect`, `hq.providers.rename`, `hq.providers.disconnect` | Phones only. Windows have the `hqHost` op |
+| `hq.bot.approvals`, `hq.bot.get`, `hq.notes.get`, `hq.notes.save`, `hq.about.get`, `hq.about.save`, `hq.skills.list`, `hq.skills.set`, `hq.phone.full`, `hq.providers.list`, `hq.providers.connect`, `hq.providers.rename`, `hq.providers.disconnect` | Phones only. Windows have the `hqHost` op |
 | `hq.apps.status`, `hq.apps.catalog`, `hq.apps.detail`, `hq.apps.check`, `hq.apps.cancel`, `hq.apps.identity` | Phones only. No key, address or id of the service in an answer |
 | `hq.apps.setup`, `hq.apps.forget`, `hq.apps.connect`, `hq.apps.rename`, `hq.apps.disconnect`, `hq.apps.access` | Phones only. They count for every Bot, so `FULL_ACCESS` while a Bot has Full access and this phone may not use it. `hq.apps.access` that leaves `all` as it is looks only at the Bots it names. The key travels in and never out |
 | `tasks.list`, `tasks.file.read`, `tasks.settings.get` | Yes. Never a path |
@@ -492,7 +496,7 @@ The host checks `phoneMethods` in place of scopes. A method that is not listed i
 | `hq.phone.push` | Register or stop sealed notifications for this phone only |
 | Everything else | No |
 
-- **Full access.** Such a Bot never asks, so a phone may only read it, stop it, mark its chats as read or unread, pin or archive them, and move them between projects. `chat.send`, `sessions.create`, `sessions.patch` with `label`, `model` or `thinkingLevel`, `sessions.delete`, `sessions.reset`, `chat.rewind`, `sessions.branch`, `cron.run`, any change to its schedules or to the Bot itself and answering its questions are refused with `FULL_ACCESS`, also into a reply under way and when access was raised after the phone connected. What stays possible: lowering its access, and turning one of its schedules off (a `patch` of exactly `{enabled: false}`). A switch per phone on the Mac (`phoneFull`), confirmed in a system dialog, or `hq.phone.full` allows the rest.
+- **Full access.** Such a Bot can run commands without asking, so a phone may only read it, stop it, mark its chats as read or unread, pin or archive them, and move them between projects. `chat.send`, `sessions.create`, `sessions.patch` with `label`, `model` or `thinkingLevel`, `sessions.delete`, `sessions.reset`, `chat.rewind`, `sessions.branch`, `cron.run`, any change to its schedules or to the Bot itself and answering its questions are refused with `FULL_ACCESS`, also into a reply under way and when access was raised after the phone connected. What stays possible: lowering its access, and turning one of its schedules off (a `patch` of exactly `{enabled: false}`). A switch per phone on the Mac (`phoneFull`), confirmed in a system dialog, or `hq.phone.full` allows the rest.
 - A message that waited while access was raised fails once with a sentence, and the Bot never reads it: not with a later message, not in a summary and not when it searches its chats. A chat named after it gets its name from the next message, and its files leave the Bot's folder.
 - A name that a phone gave a chat is left out when such a Bot searches its chats, also when it was given before the Bot had Full access. The Mac and the phone still show it.
 - **Read-only** applies as it does to windows. Removing a phone, taking its full access away and turning phones off still work there; letting one in does not. When the Mac becomes read-only, a code on screen and a question that is still open end, and a yes that comes later lets nobody in.
@@ -512,6 +516,7 @@ The host checks `phoneMethods` in place of scopes. A method that is not listed i
 
 ### Bots from a phone
 
+- The read-only `hq.bot.approvals` method advertises support. The editor reads `autoApprove` from `hq.bot.get`. Enabling it on creation or update requires a phone allowed to use Full access, fresh device authentication, and both `confirmFullAccess` and `confirmAutoApprove`. Older Macs omit the capability and the switch stays hidden.
 - `hq.bot.get {agentId}` answers with everything a phone may see or change, and its `revision`. `agents.update` must send it as `expectedRevision`. A stale one is a `CONFLICT`, and one request is one save. Neither these nor any other answer or error names a folder.
 - A new Bot asks first and gets a folder of its own, unless `access` says more. Everything is checked before anything is made. `avatar` is a picture as a `data:` address, or `null` to take it away. The app sends it only when the person changed it, because what it holds is a small copy.
 - `agents.delete` never deletes the folder: “The files it made stay on your Mac.”

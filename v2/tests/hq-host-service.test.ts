@@ -682,3 +682,28 @@ test('An encrypted move preserves real Bot data and requires an explicit reopen,
   assert.equal(to.model.runs.length, 0)
   assert.ok(!JSON.stringify([...from.logs, ...to.logs]).includes(password))
 })
+
+test('a window cannot silently opt even a Full access Bot into automatic approvals', async (t) => {
+  const s = setup(t)
+  const prompts: [string, boolean][] = []
+  let allow = false
+  const ask = (q: HQHostRequest) => s.service.request(q, async () => undefined, async (name, automatic) => {
+    prompts.push([name, automatic])
+    return allow
+  })
+  const draft = { ...otto, access: 'full', autoApprove: true } as const
+  await assert.rejects(ask({ action: 'start', bot: draft }), /Full access wasn’t given/)
+  assert.equal(s.accounts.hq, undefined)
+  allow = true
+  await ask({ action: 'start', bot: { ...otto, access: 'full' } })
+  const change: HQHostRequest = { action: 'saveBot', profile: 'otto', revision: 1, change: { autoApprove: true } }
+  allow = false
+  await assert.rejects(ask(change), /Full access wasn’t given/)
+  assert.ok(!(await ask({ action: 'bot', profile: 'otto' })).bot?.autoApprove)
+  allow = true
+  assert.equal((await ask(change)).bot?.autoApprove, true)
+  assert.deepEqual(prompts, [['Otto', true], ['Otto', false], ['Otto', true], ['Otto', true]])
+  assert.ok(!(await ask({ ...change, revision: 2, change: { autoApprove: false } })).bot?.autoApprove)
+  assert.equal(prompts.length, 4)
+  await assert.rejects(ask({ action: 'createBot', bot: { ...otto, autoApprove: true } }), /requires Full access/)
+})

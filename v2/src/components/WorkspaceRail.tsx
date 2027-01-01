@@ -35,7 +35,7 @@ import { appProviders, retiredTools, marketplaceGroup, railItem, openRail, place
 import { desktopGroups as nativeGroups } from '../shared/clawSections'
 import { destinations, workPages } from '../workspace'
 import { engineName, isHQ, isOpenClaw } from '../shared/availability'
-import { nativeShortcuts, nativeTools, openNative } from '../native'
+import { connectorAliases, nativeShortcuts, nativeTools, openNative } from '../native'
 import { keyboardContext, Button, Dialog, Menu, useResource, type Action, type MenuPoint } from './ui'
 import { usePluginNotices } from '../pluginUpdates'
 import { MoreUpdates } from './MoreUpdates'
@@ -289,7 +289,8 @@ export const WorkspaceRail = memo(function WorkspaceRail({ compact }: { compact:
   function toolRow(id: string, detail?: string, words = details[id]) {
     if (!railAvailable(id, host)) return null
     const { label, icon } = railItem(id)
-    if (!matches(label)) return null
+    const connectorMatch = id === 'connect-apps' && (matches('Add connector') || matches(connectorAliases))
+    if (!matches(label) && !connectorMatch) return null
     const Icon = pinIcon(id, icon)
     const pinned = pins.includes(id)
     return (
@@ -474,7 +475,7 @@ export const WorkspaceRail = memo(function WorkspaceRail({ compact }: { compact:
         {markets.length > 0 && (
           <section className="more-marketplace" aria-labelledby="more-marketplace-title">
             <h3 id="more-marketplace-title">{uiText(heading)}</h3>
-            <div className="inset-group">{markets.map(({ id, detail }) => toolRow(id, detail))}</div>
+            <div className="inset-group">{markets.map(({ id, detail }) => toolRow(id, detail, isHQ(host) ? uiText(detail) : undefined))}</div>
           </section>
         )}
         {!claw&&expanded&&<ConnectorAlert count={connectorIssues.length} close={close}/>}

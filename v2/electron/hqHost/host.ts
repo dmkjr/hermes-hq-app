@@ -704,6 +704,7 @@ export class HQHost {
       'question.get': (p) => ({ question: this.asked(p).view }),
       'exec.approval.list': (_, by) => ({ approvals: this.openApprovals().map((a) => (by ? phoneRequest(a.view) : a.view)) }),
       'hq.approval.status': (p) => this.approvalStatus(p),
+      'hq.bot.approvals': () => ({ autoApprove: true }),
       'hq.bot.get': (p, by) => this.phoneBots.get(p, by!),
       'hq.notes.get': (p) => this.phoneBots.notes(p),
       'hq.about.get': (_, by) => this.phoneBots.about(by!),
@@ -747,7 +748,7 @@ export class HQHost {
     save: (
       id: string,
       revision: number,
-      change: Partial<Pick<HQBot, 'name' | 'instructions' | 'access' | 'folder' | 'model'>>,
+      change: Partial<Pick<HQBot, 'name' | 'instructions' | 'access' | 'autoApprove' | 'folder' | 'model'>>,
     ): HQBot => publicBot(this.saveBot(id, revision, change)),
     remove: (id: string, files = false): Promise<void> => this.removeBot(id, files),
   }
@@ -822,12 +823,13 @@ export class HQHost {
     const instructions = checkInstructions(draft.instructions ?? '')
     const access: HQAccess = draft.access ?? 'ask'
     if (!hqAccess.includes(access)) throw invalid('Choose what this Bot may do.')
+    checkAutoApproval(draft.autoApprove, access)
     const id = this.newID(name)
     const folder = draft.folder ? this.checkFolder(draft.folder) : join(this.deps.folders, id)
     if (!draft.folder) this.makeFolder(folder)
     const at = this.now()
     const bot = this.store.tx(() => {
-      const made = this.store.addBot({ id, name, instructions, access, folder, model, ...more }, at)
+      const made = this.store.addBot({ id, name, instructions, access, autoApprove: draft.autoApprove, folder, model, ...more }, at)
       this.store.addChat({ sid: mainOf(id), bot: id, kind: 'main' }, at)
       if (more.copyOf) this.deps.copied?.(more.copyOf, id)
       return made
@@ -846,7 +848,7 @@ export class HQHost {
   private saveBot(
     id: string,
     revision: number,
-    change: Partial<Pick<StoredBot, 'name' | 'instructions' | 'access' | 'folder' | 'model' | 'avatar' | 'emoji' | 'description'>>,
+    change: Partial<Pick<StoredBot, 'name' | 'instructions' | 'access' | 'autoApprove' | 'folder' | 'model' | 'avatar' | 'emoji' | 'description'>>,
   ) {
     this.checkWritable()
     const before = this.bot(id)
@@ -858,6 +860,10 @@ export class HQHost {
       if (!hqAccess.includes(change.access)) throw invalid('Choose what this Bot may do.')
       next.access = change.access
     }
+    if (change.autoApprove !== undefined) {
+      checkAutoApproval(change.autoApprove, next.access ?? before.access)
+      next.autoApprove = change.autoApprove
+    }
     if (change.folder !== undefined && change.folder !== before.folder) {
       const own = join(this.deps.folders, id)
       if (change.folder === own) this.makeFolder(own)
@@ -867,7 +873,11 @@ export class HQHost {
     if (!this.store.saveBot(id, revision, next, this.now()))
       throw new HostError('CONFLICT', 'This Bot was changed elsewhere. Reopen it and try again.')
     // “Allow in this chat” was said about the old arrangement.
-    if (next.access !== undefined || next.folder !== undefined)
+    if (next.autoApprove === false || (next.access !== undefined && next.access !== 'full')) {
+      // Re-enabling during a reply must not revive its old grant.
+      for (const active of this.active.values()) if (active.bot.id === id) active.bot.autoApprove = false
+    }
+    if (next.access !== undefined || next.folder !== undefined || next.autoApprove !== undefined)
       for (const chat of this.store.chats({ bot: id })) this.remembered.delete(chat.sid)
     this.emit('agents.changed', { action: 'updated', agentId: id })
     return this.bot(id)
@@ -2252,7 +2262,7 @@ export class HQHost {
     const told = (summary: string) =>
       botInstructions({
         name: bot.name, instructions: bot.instructions, memory: this.store.getBot(bot.id)?.memory ?? bot.memory, about: this.store.about(),
-        skills: skills?.text, folder: bot.folder, access: bot.access, app: isApp(choice.provider), now: this.now(), summary,
+        skills: skills?.text, folder: bot.folder, access: bot.access, autoApprove: bot.autoApprove, app: isApp(choice.provider), now: this.now(), summary,
         tasks: tools.some((tool) => tool.name === 'tasks_list') ? taskWords(this.tasks) : '',
       })
 
@@ -2860,6 +2870,9 @@ export class HQHost {
       get access() {
         return access()
       },
+      get autoApprove() {
+        return bot.autoApprove === true && access() === 'full'
+      },
       apps: () => this.sawApps(chat.sid),
       saw: (tool) => this.saw(active, tool),
       approve: (ask, signal) => this.approve(chat, run.run, ask, signals(signal)),
@@ -2889,6 +2902,9 @@ export class HQHost {
       active.notices.push('A request was too long to show, so HQ refused it.')
       return Promise.resolve('deny')
     }
+    // A grant applies only to a reply that started with it. Never answer a question, revive
+    // a stopped run, or turn a one-off decision into remembered permission for the chat.
+    if (active.bot.autoApprove && this.store.getBot(chat.bot)?.autoApprove) return Promise.resolve('once')
     const id = randomUUID()
     const createdAtMs = this.now()
     const expires = createdAtMs + askFor
@@ -3125,6 +3141,11 @@ const wireUsage = (usage: HostUsage): Fields => ({
   ...(usage.reasoning !== undefined ? { reasoningTokens: usage.reasoning } : {}),
   ...(usage.cost !== undefined ? { cost: { total: usage.cost } } : {}),
 })
-const publicBot = ({ id, name, instructions, access, folder, model, revision }: StoredBot): HQBot => ({
-  id, name, instructions, access, folder, ...(model ? { model } : {}), revision,
+function checkAutoApproval(value: unknown, access: HQAccess) {
+  if (value !== undefined && (typeof value !== 'boolean' || (value && access !== 'full')))
+    throw invalid('Auto-approval requires Full access.')
+}
+
+const publicBot = ({ id, name, instructions, access, autoApprove, folder, model, revision }: StoredBot): HQBot => ({
+  id, name, instructions, access, ...(autoApprove && { autoApprove }), folder, ...(model ? { model } : {}), revision,
 })

@@ -638,7 +638,8 @@ export class HostSkills {
         const end = from + part.length
         return (part || 'This file is empty.') + (end < text.length ? `\n\nCharacters ${from + 1} to ${end} of ${text.length}. Read on with start ${end + 1}.` : '')
       }),
-      tool('save_skill', 'Write a new skill, or change one of yours, so you can do this kind of work the same way next time. The person reads all of it and decides.', {
+      tool('save_skill', 'Write a new skill, or change one of yours, so you can do this kind of work the same way next time. ' +
+        (guard.autoApprove ? 'HQ automatically approves this Bot’s requests.' : 'The person reads all of it and decides.'), {
         name: words('Small letters, numbers and single hyphens, up to 64 characters. The name of a skill you have changes that one.'),
         description: words('What it does and when to use it, up to 1,024 characters.'),
         instructions: words('All of the instructions, in Markdown. For a change, the whole new text and not only the new part.'),

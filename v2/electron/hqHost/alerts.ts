@@ -78,6 +78,7 @@ export class HostAlerts {
     const named = notificationPreview(string(p.renamed))
     const words = uiText(
       p.kind !== 'bot' ? '{phone} can now use Bots with Full access.'
+        : p.autoApprove === true ? '{phone} turned on Full access and auto-approval for {Bot}.'
         : named ? '{phone} gave {Bot} Full access and renamed it “{name}”.' : '{phone} gave {Bot} Full access.')
     const said: Record<string, string> = { phone, Bot: bot, name: named }
     this.deps.tell(uiText('Full access'), words.replace(/\{(phone|Bot|name)\}/g, (_, name) => said[name]))

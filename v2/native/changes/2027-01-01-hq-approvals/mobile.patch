@@ -1,0 +1,167 @@
+--- a/HermesKit/HQMac/HQMacBots.swift
++++ b/HermesKit/HQMac/HQMacBots.swift
+@@ -21,7 +21,7 @@
+         switch self {
+         case .ask: hqText("Reads its own folder. Asks before it changes a file, runs a command or uses anything else.")
+         case .folder: hqText("Changes files in its own folder and opens web pages without asking. Asks before it goes outside it.")
+-        case .full: hqText("Never asks. It can read, change and delete anything you can on your Mac.")
++        case .full: hqText("A Bot with Full access can run commands and change or delete files on your Mac without asking.")
+         }
+     }
+ }
+@@ -41,6 +41,7 @@
+     var instructions: String
+     var limit: Int
+     var access: HQMacAccess
++    var autoApprove: Bool
+     var revision: Int
+     /// The Bot has Full access and this device may not use such Bots.
+     var barred: Bool
+@@ -52,6 +53,7 @@
+         self.name = name
+         self.instructions = instructions
+         self.access = access
++        autoApprove = access == .full && json["autoApprove"]?.bool == true
+         self.revision = revision
+         about = json["description"]?.string ?? ""
+         emoji = json["emoji"]?.string ?? ""
+@@ -73,6 +75,7 @@
+     var thinking: Set<String>?
+     var instructions: String?
+     var access: HQMacAccess?
++    var autoApprove: Bool?
+ 
+     var isEmpty: Bool { self == HQMacBotChange() }
+ 
+@@ -200,7 +203,7 @@
+ 
+     /// Makes a Bot and says its id. `proof`: needed for Full access.
+     func create(_ new: HQMacBotChange, proof: HQMacFullProof?) async throws -> String {
+-        var params = new.params
++        var params = try approvalParams(new, bot: nil, proof: proof)
+         // Left out when there is nothing to say: a new Bot starts without them anyway.
+         for (key, value) in params where value.isNull { params[key] = nil }
+         if new.access == .full {
+@@ -216,10 +219,10 @@
+     /// One save for everything that changed, over the version the person read.
+     func update(_ bot: HQMacBot, _ change: HQMacBotChange, proof: HQMacFullProof?) async throws {
+         guard !change.isEmpty else { return }
+-        var params = change.params
++        var params = try approvalParams(change, bot: bot, proof: proof)
+         params["agentId"] = .string(bot.id)
+         params["expectedRevision"] = .number(Double(bot.revision))
+-        if change.access == .full, bot.access != .full {
++        if (change.access == .full && bot.access != .full) || change.autoApprove == true {
+             try await allow(.bot(bot.id), proof)
+             params["confirmFullAccess"] = true
+         }
+--- a/HermesKit/HQMac/HQMacUnlock.swift
++++ b/HermesKit/HQMac/HQMacUnlock.swift
+@@ -28,6 +28,8 @@
+         /// This Bot gets it.
+         case bot(String)
+         case newBot
++        /// Only this Bot and the revision the person saw. Both values are nil for a new Bot.
++        case autoApprove(String?, Int?)
+         /// Where the Bots' models come from: a saved key or address changes or goes, or a server someone names is added.
+         case provider(String)
+         /// One change to the apps the Bots can use, named by its call.
+--- a/HermesKit/HQMac/HQMacWords.swift
++++ b/HermesKit/HQMac/HQMacWords.swift
+@@ -77,7 +77,7 @@
+         fill("%@’s notes, schedules and chats are deleted from your Mac. The files it made stay on your Mac. This can’t be undone.", name)
+     }
+     /// On the switch and before a Bot gets it.
+-    static var fullMeans: String { hqText("A Bot with full access never asks. It can change or delete anything on your Mac.") + " " + hqText("Allow Full access in Settings → Phones on your Mac.") }
++    static var fullMeans: String { hqText("A Bot with Full access can run commands and change or delete files on your Mac without asking.") + " " + hqText("Allow Full access in Settings → Phones on your Mac.") }
+     static func removedTitle(_ name: String) -> String { fill("%@ is no longer connected", name) }
+     static var removedText: String { hqText("Its chats are gone from here. They are still on your Mac. To use its Bots again, scan a new code.") }
+     static func signOut(_ lost: String) -> String {
+--- a/App/HQMac/HQMacBotEditor.swift
++++ b/App/HQMac/HQMacBotEditor.swift
+@@ -21,7 +21,27 @@
+     var model = ""
+     /// nil: the model's own.
+     var thinking: String?
+-    var access: HQMacAccess = .ask
++    private(set) var autoApprove = false
++    private var beforeAutoApproval: HQMacAccess?
++    var access: HQMacAccess = .ask {
++        didSet {
++            if access != .full { autoApprove = false; beforeAutoApproval = nil }
++            else if barred { autoApprove = loaded?.autoApprove == true }
++        }
++    }
++
++    /// Enabling follows explicit confirmation. Reversing an unsaved choice also undoes the upgrade it required.
++    func setAutoApproval(_ on: Bool) {
++        guard canChangeAutoApproval, autoApprove != on else { return }
++        if on {
++            beforeAutoApproval = access
++            access = .full
++        } else if let previous = beforeAutoApproval {
++            access = previous
++            beforeAutoApproval = nil
++        }
++        autoApprove = on
++    }
+     var instructions = ""
+ 
+     var saving = false
+@@ -91,7 +111,10 @@
+         avatar = switch mine.avatar { case .clear: ""; case .to(let picture): picture; case nil: bot.avatar }
+         model = mine.model ?? bot.model
+         thinking = switch mine.thinking { case .clear: nil; case .to(let level): level; case nil: bot.thinking }
+-        access = mine.access ?? bot.access
++        // A confirmation on a superseded revision never carries forward an approval or its Full upgrade.
++        beforeAutoApproval = nil
++        access = mine.autoApprove == true ? bot.access : (mine.access ?? bot.access)
++        autoApprove = bot.autoApprove && access == .full && (bot.barred || mine.autoApprove != false)
+         // Full access was taken from this device meanwhile: such a Bot can only do less from here.
+         if bot.barred { (name, avatar, model, thinking, access) = (bot.name, bot.avatar, bot.model, bot.thinking, min(access, bot.access)) }
+     }
+@@ -104,6 +127,8 @@
+ 
+     var change: HQMacBotChange {
+         var out = HQMacBotChange()
++        // The Mac clears automatic approvals itself when access is lowered, even on a barred phone.
++        if access == .full, !barred, autoApprove != (loaded?.autoApprove ?? false) { out.autoApprove = autoApprove }
+         guard let loaded else {
+             out.name = cleanName
+             if !avatar.isEmpty { out.avatar = .to(avatar) }
+@@ -150,8 +175,11 @@
+         let change = change
+         do {
+             var proof: HQMacFullProof?
+-            if raises {
+-                switch await unlock.proveFull([.phone, botId.map { .bot($0) } ?? .newBot]) {
++            let approving = change.autoApprove == true
++            if raises || approving {
++                var actions: Set<HQMacFullProof.Action> = [.phone, botId.map { .bot($0) } ?? .newBot]
++                if approving { actions.insert(.autoApprove(botId, loaded?.revision)) }
++                switch await unlock.proveFull(actions, reason: approving ? hqText("Auto-approve all requests") : nil) {
+                 case .allowed(let passed): proof = passed
+                 case .refused: return nil
+                 case .cannot(let words): problem = words; return nil
+@@ -425,6 +453,7 @@
+                     .accessibilityAddTraits(model.access == choice ? .isSelected : [])
+                     .accessibilityIdentifier("hq-bot.access.\(choice.rawValue)")
+                 }
++                if model.offersAutoApproval { HQMacBotApprovalRow(model: model) }
+             } header: { HQSectionLabel { Text(hqText("What it may do")) } } footer: { HQSectionFooter {
+                 if model.choices.last != .full, !model.barred { Text(hqText("Full access is given on your Mac.")) }
+             } }
+--- a/Tests/HQMac/HQMacBotsTests.swift
++++ b/Tests/HQMac/HQMacBotsTests.swift
+@@ -461,7 +461,10 @@
+             let path = try #require(Bundle.main.path(forResource: "Localizable", ofType: "strings", inDirectory: nil, forLocalization: language))
+             let table = try #require(NSDictionary(contentsOfFile: path) as? [String: String])
+             for key in ["Ask first", "Work in its folder", "Full access", "This %@ may use Bots with full access", "Works in", "A new chat each time",
+-                        "A Bot with full access never asks. It can change or delete anything on your Mac."] {
++                        "A Bot with Full access can run commands and change or delete files on your Mac without asking.",
++                        "Auto-approve all requests", "Auto-approve all requests for %@?",
++                        "Requires Full access. Applies to all chats and scheduled work for this Bot.",
++                        "With Full access and auto-approval, this Bot can run commands, delete files, change skills, send messages and make purchases in connected apps without asking, even during scheduled work."] {
+                 #expect(table[key]?.isEmpty == false, "\(language): \(key)")
+             }
+         }

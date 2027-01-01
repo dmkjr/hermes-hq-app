@@ -7,6 +7,7 @@ import { Feedback, Row, Section, Select, Toggle, useResource } from './ui'
 
 type Detail = NonNullable<Ops['composio'][1]['details']>
 const fill = (text: string, value: string) => uiText(text).replace('%@', () => value)
+export const appApprovalDetail = 'Unless you turn on auto-approval for a Bot, HQ always asks you first before it changes data, sends a message or makes a purchase. Read-only access still prevents changes.'
 
 export function HQAppAccess({ details, bots, disabled, change, revoke, name }: {
   details: Detail
@@ -34,7 +35,7 @@ export function HQAppAccess({ details, bots, disabled, change, revoke, name }: {
         if (!grant || !mode) return null
         if (grant.all) return (
           <Row key={bot.id} leading={<Face bot={bot} size={28} still />}
-            detail={uiText('All Composio apps. Turn this off before choosing accounts.')}
+            detail={uiText('All Composio apps. Turn this off before choosing accounts.') + (grant.autoApprove ? ' ' + uiText('Changes are auto-approved.') : '')}
             right={<Toggle label={fill('Composio apps for %@', bot.name)} on disabled={disabled} change={() => revoke(bot.id)} />}>
             {bot.name}
           </Row>
@@ -42,7 +43,9 @@ export function HQAppAccess({ details, bots, disabled, change, revoke, name }: {
         return (
           <div key={bot.id}>
             <Row leading={<Face bot={bot} size={28} still />}
-              detail={mode === 'read' ? uiText('Read only') : mode === 'ask' ? uiText('Ask before changes') : undefined}
+              detail={mode === 'read' ? uiText('Read only') : mode === 'ask'
+                ? uiText(grant.autoApprove ? 'Changes are auto-approved.' : 'Ask before changes')
+                : grant.autoApprove ? uiText('This Bot auto-approves requests.') : undefined}
               right={<Toggle label={fill('Composio apps for %@', bot.name)} on={mode !== 'off'} disabled={disabled}
                 change={(on) => change(bot.id, account.id, on ? 'ask' : 'off')} />}>{bot.name}</Row>
             <Row right={<Toggle label={fill('Read only for %@', bot.name)} on={mode === 'read'} disabled={disabled}

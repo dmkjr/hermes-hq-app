@@ -13,6 +13,7 @@ import { AgentSearch } from './agent/Config'
 import { ToolActions } from './ToolActions'
 import { filterApps, pageSize, suggestions, useComposioPages } from './composioCatalog'
 import { CatalogEntry } from './CatalogEntry'
+import { appApprovalDetail } from './HQAppAccess'
 type Query = Ops['composio'][0]
 type Answer = Ops['composio'][1]
 type State = NonNullable<Answer['state']>
@@ -338,10 +339,12 @@ function Access({
               : g.state === 'disabled'
                 ? 'Server is disabled. Revoke to remove it.'
                 : ''
+        const detail = review ? (value ? 'Grant access' : 'Revoke access') : g.selected ? uiText('Selected accounts only') : reason
+        const warning = own && g.autoApprove && (!review || value) ? uiText('This Bot auto-approves requests.') : ''
         return (
           <Row
             key={g.profile}
-            detail={review ? (value ? 'Grant access' : 'Revoke access') : g.selected ? uiText('Selected accounts only') : reason}
+            detail={[detail, warning].filter(Boolean).join(' ')}
             right={
               !review ? (
                 <Toggle
@@ -362,7 +365,7 @@ function Access({
       })}
       <p>
         {own
-          ? uiText('Turning a Bot on here allows all Composio apps. To allow just one account, open the app in Connect Apps.') + ' ' + uiText('Bots can look things up in these apps. Sending, changing, buying and deleting there always asks you first, also with Full access.')
+          ? uiText('Turning a Bot on here allows all Composio apps. To allow just one account, open the app in Connect Apps.') + ' ' + uiText(appApprovalDetail)
           : 'Granting access saves the project key in the Bot’s environment and adds a Composio server. The Bot can use all apps in the session. Revoking removes the server and its matching key.'}
       </p>
       {all && !own && (

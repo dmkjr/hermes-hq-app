@@ -77,7 +77,7 @@ export type ApprovalAsk = {
    * `tool:<name>`. Leave it out when the answer cannot be remembered. The guard keeps the answers.
    */
   remember?: string
-  /** A person answers every time: at every access level, and whatever they allowed before. */
+  /** Cannot use a remembered chat answer. Only explicit Bot auto-approval can handle it automatically. */
   always?: true
 }
 /**
@@ -99,6 +99,7 @@ export type HostQuestion = {
 /** What a run may do outside its own process. The host supplies it. */
 export type RunGuard = {
   readonly access: HQAccess
+  readonly autoApprove?: boolean
   /** Whether this chat holds text from a connected app. Opening a page could then carry some of it out. */
   apps?(): boolean
   /** A tool that brings in text from elsewhere runs. Helpers' tools come only this way. */

@@ -10,7 +10,7 @@ import { isHQ } from '../shared/availability'
 import { modal, openAgent, set, settings, startDraft, useHQ } from '../store'
 import { AppMark } from './AppMark'
 import { Face } from './Face'
-import { HQAppAccess, HQMacApps } from './HQAppAccess'
+import { appApprovalDetail, HQAppAccess, HQMacApps } from './HQAppAccess'
 import { NousAccounts, type AccountTask } from './NousAccounts'
 import { onReturn, useFirstMatch } from './useFirstMatch'
 import { PageActionField } from './PageActionField'
@@ -39,7 +39,6 @@ const owner = { type: 'account' } as const
 const pageStep = 60
 /** HQ's own Bots have one way to connect, and no gateway behind it. */
 const useOwn = () => useHQ((s) => isHQ(s.host))
-const alwaysAsks = 'Bots can look things up in these apps. Sending, changing, buying and deleting there always asks you first, also with Full access.'
 function explanation({ source, by, host, setup }: AppEntry, bot: string, own: boolean) {
   if (own) return uiText('Choose which Bots can use each account. A Bot with access to all Composio apps can use every account.')
   if (by === 'community')
@@ -179,6 +178,7 @@ function Apps({ bot, picker }: { bot: Bot; picker: ReactNode }) {
   const [place, go] = useState<Place>()
   const [fresh, celebrate] = useState('')
   const list = useRef<HTMLDivElement>(null)
+  const search = useRef<HTMLInputElement>(null)
   const header = useRef<HTMLDivElement>(null)
   const openFirst = useFirstMatch(list, place ? '' : query, '[data-app]')
   const previous = useRef<{ id: string; top: number } | undefined>(undefined)
@@ -270,13 +270,15 @@ function Apps({ bot, picker }: { bot: Bot; picker: ReactNode }) {
   }
   const categories = [...new Set(apps.map((app) => app.category).filter(Boolean))].sort()
   const filtering = !!(query.trim() || category || browse)
+  const popular = useMemo(() => popularApps(apps, 8), [apps])
+  const showPopular = own && browse && !query.trim() && !category
   const results = useMemo(() => {
     if (!filtering) return []
     const rows = category ? apps.filter((app) => app.category === category) : apps
-    return oneEach(query.trim() ? searchApps(rows, query) : sortApps(rows))
-  }, [apps, query, category, filtering])
+    const matches = oneEach(query.trim() ? searchApps(rows, query) : sortApps(rows))
+    return showPopular ? matches.filter((app) => !popular.includes(app)) : matches
+  }, [apps, query, category, filtering, showPopular, popular])
   const mine = useMemo(() => yourApps(apps), [apps])
-  const popular = useMemo(() => popularApps(apps, 8), [apps])
   const tries = useMemo(() => ideas(apps, 4), [apps])
   const community = useCommunity(category || own ? '' : query, shown)
   const others = community.rows.map(communityEntry)
@@ -332,6 +334,7 @@ function Apps({ bot, picker }: { bot: Bot; picker: ReactNode }) {
               <label className="search-field">
                 <Search size={18} />
                 <input
+                  ref={search}
                   data-focus
                   aria-label={uiText('Search all apps')}
                   type="search"
@@ -353,13 +356,23 @@ function Apps({ bot, picker }: { bot: Bot; picker: ReactNode }) {
             </div>
           </div>
           <div className="app-list" ref={list}>
-            {own && !category && <HQMacApps bot={bot} locked={locked} query={query} />}
+            {own && !filtering && !locked && (
+              <div className="box">
+                <Row icon={Plus} label={uiText('Add connector')}
+                  detail={uiText(data.project?.linked ? 'Connect Notion, Slack and more.' : 'Connect Notion, Slack and more with a Composio project key.')}
+                  action={() => narrow(() => { all(true); search.current?.focus() })}>
+                  {uiText('Add connector')}
+                </Row>
+              </div>
+            )}
+            {own && !category && !browse && <HQMacApps bot={bot} locked={locked} query={query} />}
             {locked && <p className="hint">{own ? computerText('HQ is read-only on this Mac. You can browse apps here.') : uiText('This gateway is read-only. You can browse apps here.')}</p>}
             {filtering ? (
               <>
-                {browse && !query.trim() && !category && (
-                  <button className="link connect-more" onClick={() => narrow(() => all(false))}><ArrowLeft size={14} />{uiText('Back to apps')}</button>
+                {browse && (own || (!query.trim() && !category)) && (
+                  <button className="link connect-more" onClick={() => narrow(() => { all(false); type(''); pick('') })}><ArrowLeft size={14} />{uiText('Back to apps')}</button>
                 )}
+                {showPopular && section('popular', uiText('Popular'), popular)}
                 {section('found', uiText(query.trim() ? 'Best matches' : category || 'All apps'), results.slice(0, shown))}
                 {section('community', uiText('Community'), results.length > shown ? [] : others, uiText('Made by others, not reviewed by HQ'))}
                 {(results.length > shown || community.total > others.length) && (
@@ -388,7 +401,7 @@ function Apps({ bot, picker }: { bot: Bot; picker: ReactNode }) {
             ) : (
               <>
                 {keyIssue}
-                {section('mine', uiText('Your apps'), mine, own ? uiText(alwaysAsks) : undefined)}
+                {section('mine', uiText('Your apps'), mine, own ? uiText(appApprovalDetail) : undefined)}
                 {data.nousReady === false && !locked && !apps.some((app) => app.source === 'nous') && (
                   <section data-provider="nous">
                     <button className="link provider-more" onClick={() => openAgent('model', 'provider-accounts', id)}>
@@ -417,9 +430,9 @@ function Apps({ bot, picker }: { bot: Bot; picker: ReactNode }) {
                     <button className="link" onClick={data.refresh}>{uiText('Try again')}</button>
                   </p>
                 )}
-                <button className="link connect-more" onClick={() => narrow(() => all(true))}>
+                {(!own || locked) && <button className="link connect-more" onClick={() => narrow(() => all(true))}>
                   {uiText('Browse all apps')}<ChevronRight size={14} />
-                </button>
+                </button>}
                 {(data.project?.configured || data.project?.linked) && (
                   <button className="link connect-more" onClick={() => modal('composio', id)}>
                     {uiText('Composio settings')}<ChevronRight size={14} />
@@ -428,7 +441,7 @@ function Apps({ bot, picker }: { bot: Bot; picker: ReactNode }) {
               </>
             )}
           </div>
-          <PageActionField page="connect-apps" query={query} search={(value) => narrow(() => type(value))} first={openFirst} />
+          <PageActionField page="connect-apps" hasSearch={own} query={query} search={(value) => narrow(() => type(value))} first={openFirst} />
         </>
       )}
     </Dialog>
@@ -460,7 +473,7 @@ function AppPage(props: PageProps) {
         <h2>{app.name}</h2>
         <strong className="provider-via">{[uiText(viaOf(app)), app.host].filter(Boolean).join(' · ')}</strong>
         {(app.state === 'available' || app.source === 'composio') && <p>{explanation(app, bot.name, own)}</p>}
-        {own && !waiting && <p>{uiText(alwaysAsks)}</p>}
+        {own && !waiting && <p>{uiText(appApprovalDetail)}</p>}
         {connected && !waiting ? (
           <span className="connected-text" role="status">
             <Check size={15} />

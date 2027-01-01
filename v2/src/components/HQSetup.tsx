@@ -114,10 +114,11 @@ const accessDetails: Record<HQAccess, string> = {
   folder: 'Can change files in its folder, run some commands there and share data with websites without asking.',
   full: 'Can read, change or delete your files and run commands on this Mac without asking.',
 }
-const appAccess =
-  'Your Bot can read data from apps you connect to it. Even with Full access, HQ always asks before sending messages, buying or deleting anything through those apps.'
-const accessSummary = (access: HQAccess) => uiText(accessDetails[access]) + ' ' +
-  uiText('HQ always asks before a connected app sends a message, makes a purchase or deletes anything.')
+const autoApproval = 'Auto-approve all requests'
+const autoConsequences = 'Gives this Bot Full access. It can run commands and skills, delete files, send messages and make purchases through connected apps without asking, even on a schedule.'
+const accessTitle = (bot: HQBot) => bot.autoApprove ? uiText('Full access · Auto-approval on') : uiText(accessNames[bot.access])
+const accessSummary = (bot: HQBot) => bot.autoApprove ? uiText(autoConsequences) : uiText(accessDetails[bot.access]) + ' ' +
+  uiText('HQ asks before a connected app sends a message, makes a purchase or deletes anything.')
 
 /** `watch` looks again when the person comes back from installing something, at most every 5 seconds. */
 function useProviders(watch = false) {
@@ -565,6 +566,7 @@ type Fields = {
   name: string
   instructions: string
   access: HQAccess
+  autoApprove?: boolean
   folder?: string
   model?: HQModelChoice
 }
@@ -739,28 +741,40 @@ function AccessChoices({
   change,
   disabled,
 }: {
-  value: HQAccess
-  change: (access: HQAccess) => void
+  value: Fields
+  change: (next: Partial<Fields>) => void
   disabled?: boolean
 }) {
   const name = useId()
+  // Undo a staged escalation, preserving a Bot's previously selected access level.
+  const previous = useRef<HQAccess>(value.access)
+  const toggle = (on: boolean) => {
+    if (on) previous.current = value.access
+    change({ access: on ? 'full' : previous.current, autoApprove: on })
+  }
   return (
     <fieldset className="hq-access" disabled={disabled}>
       <legend className="field-label">{uiText('What it may do')}</legend>
       <div className="box">
         {hqAccess.map((access) => (
           <label key={access} className="row">
-            <input type="radio" className="sr-only" name={name} value={access} checked={access === value}
-              aria-label={uiText(accessNames[access])} aria-describedby={name + access} onChange={() => change(access)} />
+            <input type="radio" className="sr-only" name={name} value={access} checked={access === value.access}
+              aria-label={uiText(accessNames[access])} aria-describedby={name + access}
+              onChange={() => change({ access, autoApprove: false })} />
             <span className="row-body">
               <span>{uiText(accessNames[access])}</span>
               <small id={name + access}>{uiText(accessDetails[access])}</small>
             </span>
-            {access === value ? <CircleCheck size={17} aria-hidden="true" /> : <Circle size={17} aria-hidden="true" />}
+            {access === value.access ? <CircleCheck size={17} aria-hidden="true" /> : <Circle size={17} aria-hidden="true" />}
           </label>
         ))}
+        <Row detail={uiText(autoConsequences)} right={
+          <Toggle label={uiText(autoApproval)} on={!!value.autoApprove} disabled={disabled} change={toggle} />
+        }>{uiText(autoApproval)}</Row>
       </div>
-      <p className="hint">{uiText(appAccess)}</p>
+      {value.autoApprove
+        ? previous.current === 'full' && <p className="hint">{uiText('Turning this off keeps Full access. Choose Ask first to review file changes and commands.')}</p>
+        : <p className="hint">{uiText('Even with Full access, HQ asks before sending messages, buying or deleting through connected apps while auto-approval is off.')}</p>}
     </fieldset>
   )
 }
@@ -827,7 +841,7 @@ function BotFields({
         placeholder={uiText('My Bot')} disabled={disabled} data-focus />
       <ModelFields providers={providers} value={value.model} change={(model) => change({ model })} disabled={disabled} />
       {sharing}
-      <AccessChoices value={value.access} change={(access) => change({ access })} disabled={disabled} />
+      <AccessChoices value={value} change={change} disabled={disabled} />
       {value.model?.provider === 'codex' && platform && platform !== 'darwin' && value.access !== 'full' && (
         <p className="hint">{uiText('On this computer, Codex can read any file you can read without asking.')}</p>
       )}
@@ -874,7 +888,8 @@ export function HQSetup({
   const slot = create ? 'next' : 'first'
   const [fields, edit] = useState<Fields>(() => kept[slot] ?? blank)
   useEffect(() => {
-    kept[slot] = fields
+    // Reopening an unfinished draft must never carry forward an unconfirmed opt-in.
+    kept[slot] = fields.autoApprove ? { ...fields, access: 'ask', autoApprove: false } : fields
   }, [fields])
   const [error, fail] = useState(initialError)
   const sharing = useModelSharing(result, busy || readOnly, step === 'bot' ? fields.model : undefined)
@@ -940,6 +955,7 @@ export function HQSetup({
       name: name.trim(),
       model: { ...model!, model: model!.model.trim() },
       access,
+      ...(fields.autoApprove && { autoApprove: true }),
       ...(instructions.trim() && { instructions: instructions.trim() }),
       ...(folder && { folder }),
     })
@@ -1074,6 +1090,7 @@ export function botChanges(saved: HQBot, fields: Fields) {
     ...(fields.name.trim() !== saved.name && { name: fields.name.trim() }),
     ...(fields.instructions.trim() !== saved.instructions.trim() && { instructions: fields.instructions.trim() }),
     ...(fields.access !== saved.access && { access: fields.access }),
+    ...(!!fields.autoApprove !== !!saved.autoApprove && { autoApprove: !!fields.autoApprove }),
     ...(fields.folder && fields.folder !== saved.folder && { folder: fields.folder }),
     ...(model && !same && { model }),
   }
@@ -1097,7 +1114,7 @@ export function HQBotEditor({ bot }: { bot: Bot }) {
         if (!current) return
         if (!value) throw Error('This Bot is no longer available. Choose a Bot again.')
         load(value)
-        edit({ name: value.name, instructions: value.instructions, access: value.access, folder: value.folder, model: value.model })
+        edit({ name: value.name, instructions: value.instructions, access: value.access, autoApprove: value.autoApprove, folder: value.folder, model: value.model })
       })
       .catch((e) => current && fail(errorText(e)))
     return () => {
@@ -1276,8 +1293,8 @@ export function HQBotRows({ bot }: { bot: Bot }) {
   if (!saved.value) return saved.error ? <Feedback {...saved} /> : null
   return (
     <Section title={uiText('What it may do')}>
-      <Row icon={ShieldCheck} detail={accessSummary(saved.value.access)} action={action}>
-        {uiText(accessNames[saved.value.access])}
+      <Row icon={ShieldCheck} detail={accessSummary(saved.value)} action={action}>
+        {accessTitle(saved.value)}
       </Row>
       <Row icon={FolderOpen} detail={<span dir="ltr">{saved.value.folder}</span>} action={action}>
         {uiText('Folder')}
@@ -1291,9 +1308,9 @@ export function HQAccessRow({ bot, disabled }: { bot: Bot; disabled: boolean }) 
   const saved = useResource(async () => (await ask({ action: 'bot', profile: bot.id })).bot, [bot.id])
   if (!saved.value) return null
   return (
-    <Row icon={ShieldCheck} detail={accessSummary(saved.value.access)}
+    <Row icon={ShieldCheck} detail={accessSummary(saved.value)}
       action={disabled ? undefined : () => modal('edit', bot.id)}>
-      {uiText(accessNames[saved.value.access])}
+      {accessTitle(saved.value)}
     </Row>
   )
 }

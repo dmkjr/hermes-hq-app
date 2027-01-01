@@ -101,7 +101,7 @@ export type PhoneOptions = {
   /** How long the Mac still listens for a phone that was just turned away, so that it can hear why. */
   linger?: number
 }
-type Confirm = (name: string) => Promise<boolean>
+type Confirm = (name: string, autoApprove: boolean) => Promise<boolean>
 export type ConfirmChatModel = (question: { bot: string; model: string; label: string; detail: string }) => Promise<boolean>
 type Core = { host: HQHost; jobs: HostJobs; skills: HostSkills; files: BotFiles; apps: HostApps; tiles: HostTiles }
 
@@ -907,18 +907,18 @@ export class HQHostService {
     }
   }
   /** A window can only ask for Full access. The person gives it in a dialog of the system's. */
-  private async full(name: string, confirm: Confirm) {
-    if (!(await confirm(visible(name).slice(0, 200)))) throw new HostError('CANCELLED', 'Full access wasn’t given, so nothing changed.')
+  private async full(name: string, confirm: Confirm, autoApprove = false) {
+    if (!(await confirm(visible(name).slice(0, 200), autoApprove))) throw new HostError('CANCELLED', 'Full access wasn’t given, so nothing changed.')
   }
   private async create(value: unknown, confirm: Confirm) {
     this.on()
     const draft = this.draft(value)
-    if (draft.access === 'full') await this.full(draft.name, confirm)
+    if (draft.access === 'full') await this.full(draft.name, confirm, draft.autoApprove)
     return this.made(this.on().host.bots.create(draft).id)
   }
   private async start(draft: unknown, confirm: Confirm): Promise<HQHostReply> {
     const { accounts } = this.deps
-    if (record(draft).access === 'full') await this.full(string(record(draft).name), confirm)
+    if (record(draft).access === 'full') await this.full(string(record(draft).name), confirm, record(draft).autoApprove === true)
     const before = accounts.hq
     if (before) {
       const { host } = this.begin()
@@ -954,13 +954,14 @@ export class HQHostService {
     if (!bot) throw gone()
     const next = record(change)
     if (!Number.isSafeInteger(revision) || revision < 1) throw invalid('Reopen this Bot and try again.')
-    const allowed = ['name', 'instructions', 'access', 'folder', 'model'] as const
+    const allowed = ['name', 'instructions', 'access', 'autoApprove', 'folder', 'model'] as const
     const keys = Object.keys(next)
     if (!keys.length || keys.some((key) => !(allowed as readonly string[]).includes(key))) throw invalid('Choose what to change.')
     if ('access' in next && !hqAccess.includes(next.access as never)) throw invalid('Choose what this Bot may do.')
     if ('folder' in next && next.folder !== bot.folder) next.folder = this.folder(next.folder, id)
     // The revision still refuses a Bot that changed while the person decided.
-    if (next.access === 'full' && bot.access !== 'full') await this.full(bot.name, confirm)
+    if ((next.access === 'full' && bot.access !== 'full') || (next.autoApprove === true && !bot.autoApprove))
+      await this.full(bot.name, confirm, next.autoApprove === true)
     this.on().host.bots.save(id, revision, next)
     return this.made(id)
   }
@@ -986,14 +987,16 @@ export class HQHostService {
   // --------------------------------------------------------------- Folders
 
   private draft(value: unknown): HQBotDraft {
-    const { name, model, instructions, access, folder } = record(value)
+    const { name, model, instructions, access, autoApprove, folder } = record(value)
     if (!string(name).trim()) throw invalid('Name your Bot.')
+    if (autoApprove !== undefined && typeof autoApprove !== 'boolean') throw invalid('Choose whether to auto-approve requests.')
     if (!record(model).model) throw invalid('Choose a model for this Bot.')
     return {
       name: string(name),
       model: { ...(record(model) as HQBotDraft['model']), provider: providerID(record(model).provider) },
       ...(instructions === undefined ? {} : { instructions: string(instructions) }),
       ...(access === undefined ? {} : { access: access as HQBotDraft['access'] }),
+      ...(autoApprove === undefined ? {} : { autoApprove }),
       ...(folder === undefined || folder === '' ? {} : { folder: this.folder(folder) }),
     }
   }

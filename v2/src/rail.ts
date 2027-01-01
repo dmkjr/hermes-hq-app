@@ -26,7 +26,7 @@ export function marketplaceGroup(host?: HostInfo) {
     }
   }
   // HQ's own Bots have no shop to open, only apps.
-  if (isHQ(host)) return { heading: 'Apps', items: [{ id: 'connect-apps', detail: 'Email, calendars, files and more' }] }
+  if (isHQ(host)) return { heading: 'Apps', items: [{ id: 'connect-apps', detail: 'Add connectors like Notion and Slack' }] }
   // A manager may also expose tool reports or custom pages. Only promote
   // it here when the gateway offers discovery or an installed inventory.
   const catalogs = host?.clawCatalogs

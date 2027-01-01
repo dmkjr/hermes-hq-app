@@ -1,0 +1,7 @@
+{
+  "for": ["ios", "mac", "windows"],
+  "kind": "improved",
+  "title": "Connectors and automatic approvals for HQ Bots",
+  "detail": "Find Slack, Notion and more in Connectors. You can now let an individual HQ Bot with Full access approve all tool requests automatically, including changes in connected apps.",
+  "test": "Open Slack or Notion setup. Turn on auto-approval for a Bot and confirm the prompt. Turn it off and check that app changes ask again."
+}

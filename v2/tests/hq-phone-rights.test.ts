@@ -122,7 +122,7 @@ test('every method is sorted for phones, and what is not listed is refused', asy
     'chat.rewind', 'chat.send', 'cron.add', 'cron.get', 'cron.list', 'cron.remove', 'cron.run', 'cron.runs', 'cron.status', 'cron.update', 'exec.approval.list',
     'hq.about.get', 'hq.about.save', 'hq.approval.status', 'hq.apps.access', 'hq.apps.cancel', 'hq.apps.catalog', 'hq.apps.check', 'hq.apps.connect',
     'hq.apps.detail', 'hq.apps.disconnect', 'hq.apps.forget', 'hq.apps.identity', 'hq.apps.mac', 'hq.apps.macAccess', 'hq.apps.permission',
-    'hq.apps.rename', 'hq.apps.setup', 'hq.apps.status', 'hq.bot.get',
+    'hq.apps.rename', 'hq.apps.setup', 'hq.apps.status', 'hq.bot.approvals', 'hq.bot.get',
     'hq.files.list', 'hq.files.read', 'hq.notes.get', 'hq.notes.save', 'hq.phone.full', 'hq.phone.info', 'hq.phone.push', 'hq.providers.connect', 'hq.providers.disconnect',
     'hq.providers.list', 'hq.providers.rename', 'hq.skills.list', 'hq.skills.set', 'hq.sync.get', 'hq.sync.save', 'hq.tiles.add', 'hq.tiles.read', 'hq.usage.get',
     'models.list', 'projects.create', 'projects.delete', 'projects.list', 'projects.update', 'question.get', 'question.list', 'question.resolve', 'sessions.branch',

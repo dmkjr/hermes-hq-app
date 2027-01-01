@@ -982,6 +982,7 @@ const spoken = (at: number, zone: string) =>
 /** Lets a Bot see and change its own schedules, and no other Bot's. Every change is shown to the person first. */
 export function jobTools(context: JobToolContext): HostTool[] {
   const { bot, guard, jobs } = context
+  const review = guard.autoApprove ? 'HQ automatically approves this Bot’s requests.' : 'The person is asked first.'
   const call = (method: string, params: Fields) => jobs.methods[method].run(params)
   const own = () => {
     const found: Fields[] = []
@@ -1043,7 +1044,7 @@ export function jobTools(context: JobToolContext): HostTool[] {
       group: 'hq',
       description:
         'Schedule a message to yourself. It starts a new chat of its own each time, so put everything you need in the message. ' +
-        'Give exactly one of cron, every_minutes or at. The person is asked first. It runs while HQ is open; a run missed ' +
+        'Give exactly one of cron, every_minutes or at. ' + review + ' It runs while HQ is open. A run missed ' +
         'while HQ is closed happens once when it opens.',
       inputSchema: {
         type: 'object',
@@ -1103,7 +1104,7 @@ export function jobTools(context: JobToolContext): HostTool[] {
     {
       name: 'schedule_remove',
       group: 'hq',
-      description: 'Delete one of your own schedules for good, by its id from schedule_list. The person is asked first.',
+      description: 'Delete one of your own schedules for good, by its id from schedule_list. ' + review,
       inputSchema: {
         type: 'object',
         properties: { id: { type: 'string' } },

@@ -1,0 +1,292 @@
+diff --git a/App/Pages/PagesTabs.swift b/App/Pages/PagesTabs.swift
+--- a/App/Pages/PagesTabs.swift
++++ b/App/Pages/PagesTabs.swift
+@@ -652,7 +652,10 @@
+         var sections = Self.registered
+         if account?.isOpenClaw == true {
+             sections.removeValue(forKey: PluginPagesMore.section)
+-            let excluded = Self.openClawExcludedMoreRowIDs
++            // HQ shares the transport, but registers its own Connect Apps factory in M2Wiring.
++            let excluded = account?.isHQ == true
++                ? Self.openClawExcludedMoreRowIDs.subtracting([ConnectAppsScreens.directoryID])
++                : Self.openClawExcludedMoreRowIDs
+             for (key, sec) in sections {
+                 sections[key] = MoreSection(id: sec.id, header: sec.header) {
+                     sec.rows().filter { !excluded.contains($0.id) }
+diff --git a/App/Pages/More/Kit/MorePages.swift b/App/Pages/More/Kit/MorePages.swift
+--- a/App/Pages/More/Kit/MorePages.swift
++++ b/App/Pages/More/Kit/MorePages.swift
+@@ -87,7 +87,10 @@
+     ]
+ 
+     /// A More page's search words (More search), by its row id.
+-    static func keywords(for id: String) -> [String] { pages.first { $0.id == id }?.keywords ?? [] }
++    static func keywords(for id: String) -> [String] {
++        if id == ConnectAppsScreens.directoryID, context?.account.isHQ == true { return HQMacConnectors.keywords }
++        return pages.first { $0.id == id }?.keywords ?? []
++    }
+ 
+     /// Set by each page's own file (`MorePages.installProfiles()` …): builds the page pushed on More's stack.
+     static var factories: [String: (Context) -> UIViewController?] = [:]
+diff --git a/App/HQMac/HQMacPages.swift b/App/HQMac/HQMacPages.swift
+--- a/App/HQMac/HQMacPages.swift
++++ b/App/HQMac/HQMacPages.swift
+@@ -32,7 +32,7 @@
+         guard let mac = HQMacBots((services as? AppModel)?.client) else { return groups }
+         var added: [SettingsDirectory.Group] = []
+         if mac.hasProviders { added.append(SettingsDirectory.Group("Models & Providers", [.providers])) }
+-        if mac.hasApps { added.append(SettingsDirectory.Group("Connections", [.more(ConnectAppsScreens.directoryID)])) }
++        if HQMacConnectors.available(mac) { added.append(SettingsDirectory.Group("Connections", [.more(ConnectAppsScreens.directoryID)])) }
+         var groups = groups
+         groups.insert(contentsOf: added, at: min(1, groups.count))
+         return groups
+diff --git a/App/HQMac/HQMacBotPages.swift b/App/HQMac/HQMacBotPages.swift
+--- a/App/HQMac/HQMacBotPages.swift
++++ b/App/HQMac/HQMacBotPages.swift
+@@ -394,7 +394,10 @@
+         let id = botId
+         host?.navigationController?.pushViewController(HQMacFilesPage.page(mac) { [id] }, animated: true)
+     }
+-    func openMacApps() { host?.navigationController?.pushViewController(ConnectAppsScreens.makeRoot(services: services), animated: true) }
++    func openMacApps() {
++        guard let page = HQMacConnectors.page(services) else { return }
++        host?.navigationController?.pushViewController(page, animated: true)
++    }
+     func openMacSkills() {
+         guard let mac else { return }
+         let page = UIHostingController(rootView: HQScaledRoot(HQMacSkillsView(model: HQMacSkillsModel(mac: mac, botId: botId))))
+@@ -431,7 +434,7 @@
+                 if mac.offers("hq.notes.get") { row(hqText("Notes"), "note.text", "notes") { model.openMacText(.notes(model.botId)) } }
+                 if mac.offers("hq.files.list") { row(hqText("Files"), "folder", "files") { model.openMacFiles() } }
+                 if mac.offers("hq.skills.list") { row(hqText("Skills"), "square.grid.2x2", "skills") { model.openMacSkills() } }
+-                if mac.hasApps { row(hqText("Connect Apps"), "app.connected.to.app.below.fill", "apps") { model.openMacApps() } }
++                if HQMacConnectors.available(mac) { row(hqText(HQMacConnectors.title), "powerplug.fill", "apps") { model.openMacApps() } }
+             } footer: { HQSectionFooter { Text(hqText("Notes are what this Bot remembers. You can read, change and delete them.")) } }
+             if mac.offers("hq.about.get") {
+                 Section {
+diff --git a/App/HQMac/HQMacAppsPages.swift b/App/HQMac/HQMacAppsPages.swift
+--- a/App/HQMac/HQMacAppsPages.swift
++++ b/App/HQMac/HQMacAppsPages.swift
+@@ -7,7 +7,7 @@
+ @MainActor enum HQMacAppsPages {
+     static var keyStays: String { HQMacWords.fill("Your Mac tries the key and keeps it there. This %@ never saves it.", DeviceWord.name) }
+     static var asksFirst: String {
+-        hqText("Bots can look things up in these apps. Sending, changing, buying and deleting there always asks you first, also with full access.")
++        hqText("Bots ask before making changes unless you turn on Auto-approve all requests for a Bot with Full access.")
+     }
+     static var readOnly: String { hqText("Your Mac takes no changes right now. You can look at everything here.") }
+     static var barred: String {
+@@ -15,13 +15,13 @@
+     }
+     static var chosenBots: String { hqText("These are the Bots you turned on. Change them under Bot access.") }
+ 
+-    /// More › Connect Apps. Not there with an older HQ.
++    /// More › Connectors. Older versions of HQ on the Mac have no app directory.
+     static func moreRows(_ model: AppModel) -> [MoreRow] {
+-        guard ConnectAppsFeature.isOn, HQMacBots(model.client)?.hasApps == true else { return [] }
+-        return [MoreRow(id: ConnectAppsScreens.directoryID, title: ConnectAppsScreens.directoryTitle, marketplaceDetail: "Gmail, Slack, Notion and more",
+-                        symbol: "square.grid.2x2.fill", image: nil, tile: .systemBlue) { [weak model] in
+-            guard let model, model.account?.isHQ == true else { return nil }
+-            return ConnectAppsScreens.makeRoot(services: model, browseFirst: true)
++        guard let account = model.account, account.isHQ, HQMacConnectors.available(HQMacBots(model.client)) else { return [] }
++        return [MoreRow(id: ConnectAppsScreens.directoryID, title: HQMacConnectors.title, marketplaceDetail: "Gmail, Slack, Notion and more",
++                        symbol: "powerplug.fill", image: nil, tile: .systemBlue) { [weak model] in
++            guard let model, model.account?.id == account.id else { return nil }
++            return HQMacConnectors.page(model)
+         }]
+     }
+ 
+diff --git a/App/HQMac/HQMacAppAccess.swift b/App/HQMac/HQMacAppAccess.swift
+--- a/App/HQMac/HQMacAppAccess.swift
++++ b/App/HQMac/HQMacAppAccess.swift
+@@ -5,6 +5,7 @@
+     let revision: String
+     let before: String
+     let options: [Option]
++    let automatic: Set<String>
+     struct Option: Sendable, Identifiable {
+         let id: String
+         let label: String
+@@ -15,6 +16,10 @@
+         guard let before = json["revision"]?.nonEmptyString, let permissions = json["permissions"]?.array else { return nil }
+         self.revision = revision
+         self.before = before
++        // The grant remains "ask" on the wire. Only an explicit Bot setting changes how HQ handles it.
++        automatic = Set(permissions.compactMap { row in
++            row["autoApprove"]?.bool == true ? row["agentId"]?.nonEmptyString : nil
++        })
+         let accounts: [(String, String)]
+         if json["app"]?["noAuth"]?.bool == true {
+             accounts = [("@app", json["app"]?["name"]?.string ?? "")]
+@@ -55,14 +60,15 @@
+                 Text(account.label).font(Font.hq(.subheadline, weight: .semibold))
+                 ForEach(model.bots) { bot in
+                     if let mode = account.modes[bot.id] {
++                        let automatic = choices?.automatic.contains(bot.id) == true
+                         if mode == "all" {
+-                            Text(HQMacWords.fill("%@ can use all apps. Turn this off under Bots before choosing accounts.", bot.name))
++                            Text(HQMacConnectors.allApps(bot.name, automatic: automatic))
+                                 .foregroundStyle(Color.hqLabel2)
+                         } else {
+                             Picker(selection: Binding(get: { mode }, set: { save(bot.id, account.id, $0) })) {
+                                 Text(hqText("Off")).tag("off")
+                                 Text(hqText("Read only")).tag("read")
+-                                Text(hqText("Ask before changes")).tag("ask")
++                                Text(HQMacConnectors.grantLabel(automatic: automatic)).tag("ask")
+                             } label: { Text(bot.name) }
+                             .disabled(saving || model.macBarred != nil)
+                             .accessibilityIdentifier("hq-mac.apps.account." + bot.id)
+diff --git a/App/ConnectApps/ConnectAppsViews.swift b/App/ConnectApps/ConnectAppsViews.swift
+--- a/App/ConnectApps/ConnectAppsViews.swift
++++ b/App/ConnectApps/ConnectAppsViews.swift
+@@ -109,7 +109,7 @@
+         super.init(services: services, ready: false) { input in
+             HQScaledRoot(ConnectAppsRootView(model: model, input: input))
+         }
+-        title = model.mac == nil ? ComposioRow.title : ConnectAppsScreens.directoryTitle   // [hq-mac]
++        title = model.mac == nil ? ComposioRow.title : hqText(HQMacConnectors.title)
+         navigationItem.largeTitleDisplayMode = .never
+         model.presenter = self
+         listHost.rootView.push = { [weak self] controller in
+@@ -223,7 +223,7 @@
+             NavigationStack {
+                 ConnectAppsSetupView(model: model, selectedApp: selection.app)
+                     .task { await model.findGatewayKey() }
+-                    .navigationTitle("Connect project")
++                    .navigationTitle(model.mac == nil ? hqText("Connect project") : HQMacConnectors.add)
+                     .navigationBarTitleDisplayMode(.inline)
+                     .toolbar {
+                         ToolbarItem(placement: .cancellationAction) {
+@@ -268,15 +268,30 @@
+         ScrollViewReader { proxy in
+             List {
+                 Section {
+-                    Button { connect(nil) } label: {
+-                        ConnectorWayRow(title: "Connect project", detail: "Link your Composio project to connect apps",
+-                                        symbol: ComposioRow.outline)
+-                    }
+-                    .buttonStyle(.plain)
+-                    .accessibilityIdentifier("connect-apps.connect-project")
++                    if model.mac != nil {
++                        if !searching {
++                            HQMacAddConnector { searching = true }
++                            Button { connect(nil) } label: {
++                                Label(hqText("Set up Composio"), systemImage: "key")
++                            }
++                            .disabled(model.macBarred != nil)
++                            .accessibilityIdentifier("connect-apps.connect-project")
++                        }
++                    } else {
++                        Button { connect(nil) } label: {
++                            ConnectorWayRow(title: "Connect project", detail: "Link your Composio project to connect apps",
++                                            symbol: ComposioRow.outline)
++                        }
++                        .buttonStyle(.plain)
++                        .accessibilityIdentifier("connect-apps.connect-project")
++                    }
++                } footer: {
++                    if model.mac != nil, !searching {
++                        HQSectionFooter { Text(model.macBarred ?? hqText("Choose an app below or set up Composio now.")) }
++                    }
+                 }
+                 .id("connect-apps.directory.top")
+-                if popular { HQMacLocalApps(model: model) }
++                if popular && !searching { HQMacLocalApps(model: model) }
+                 Section {
+                     ForEach(visibleApps) { app in
+                         ConnectAppRow(toolkit: app, style: .featured) { connect($0) }
+@@ -433,7 +448,8 @@
+                     }
+                     .padding(.bottom, dp(4))
+                     Text(selectedApp.map { "Connect \($0)" } ?? "Set up Composio").font(Font.hq(.title2, weight: .hqBold))
+-                    Text(gatewaySelected ? "Use the key already on your gateway to connect apps and manage bot access on this device."
++                    Text(model.mac != nil ? HQMacConnectors.setup : gatewaySelected
++                         ? "Use the key already on your gateway to connect apps and manage bot access on this device."
+                          : selectedApp.map { "\($0) uses a separate Composio project. Add its key once, then sign in to the app." } ?? Self.blurb)
+                         .font(Font.hq(.subheadline)).foregroundStyle(Color.hqLabel2)
+                         .fixedSize(horizontal: false, vertical: true).frame(maxWidth: dp(380))
+@@ -596,19 +612,17 @@
+                         .id("connect-apps.home.top")
+                 } else {
+                     Section {
++                        if model.mac != nil { HQMacAddConnector { browseApps() } }
+                         Button { push(UIHostingController(rootView: ConnectAppsBotsView(model: model)).titled("Bots")) } label: { botsRow }
+                             .buttonStyle(.plain)
+                             .accessibilityIdentifier("connect-apps.bots-row")
+-                        Button {
+-                            let page = ConnectSearchHost(services: model.services) { field in
+-                                ConnectAppsHomeView(model: model, input: field, push: push, allApps: true)
++                        if model.mac == nil {
++                            Button { browseApps() } label: {
++                                ConnectorWayRow(title: "Browse all apps", detail: "Find an app and connect an account", symbol: "square.grid.2x2")
+                             }
+-                            push(page.titled("All Apps"))
+-                        } label: {
+-                            ConnectorWayRow(title: "Browse all apps", detail: "Find an app and connect an account", symbol: "square.grid.2x2")
+-                        }
+-                        .buttonStyle(.plain)
+-                        .accessibilityIdentifier("connect-apps.all")
++                            .buttonStyle(.plain)
++                            .accessibilityIdentifier("connect-apps.all")
++                        }
+                     } footer: { HQSectionFooter {
+                         if model.mac != nil { Text(HQMacAppsPages.asksFirst) }   // [hq-mac]
+                         else { Text("Each enabled bot can use every app you connect.") }
+@@ -653,6 +667,13 @@
+                 await model.loadBots()
+             }
+         }
++    }
++
++    private func browseApps() {
++        let page = ConnectSearchHost(services: model.services) { field in
++            ConnectAppsHomeView(model: model, input: field, push: push, allApps: true)
++        }
++        push(page.titled(model.mac == nil ? "All Apps" : HQMacConnectors.add))
+     }
+ 
+     private var botsRow: some View {
+@@ -919,8 +940,10 @@
+             } header: { HQSectionLabel {
+                 Text(model.bots.count == 1 ? "1 bot" : "\(model.bots.count) bots")
+             } } footer: { HQSectionFooter {
+-                if model.mac != nil {   // [hq-mac]
+-                    Text(hqText("Turning a Bot on here allows all Composio apps. To allow just one account, open the app in Connect Apps."))
++                if let mac = model.mac {
++                    Text(mac.mac.offers("hq.apps.permission")
++                         ? hqText("Turning a Bot on here allows all Composio apps. To allow just one account, open the app in Connectors.")
++                         : hqText("Turning a Bot on here allows all Composio apps."))
+                 } else if !model.readOnly {
+                     Text("Turning a bot on adds Composio to it on your gateway. Turning it off takes Composio away again; your connected apps stay.")
+                 }
+@@ -942,6 +965,9 @@
+                 if model.macStatus?.selected.contains(bot.id) == true {
+                     Text(hqText("Selected accounts only")).font(Font.hq(.caption)).foregroundStyle(Color.hqLabel2)
+                 }
++                if model.macStatus?.automatic.contains(bot.id) == true {
++                    Text(hqText("This Bot auto-approves requests.")).font(Font.hq(.caption)).foregroundStyle(Color.hqLabel2)
++                }
+                 if case .failed(let on, let reason) = state {
+                     Text("Couldn’t turn \(on ? "on" : "off"): \(reason)").font(Font.hq(.caption)).foregroundStyle(Color.hqRed).fixedSize(horizontal: false, vertical: true)
+                     if !model.readOnly {
+diff --git a/HermesKit/HQMac/HQMacApps.swift b/HermesKit/HQMac/HQMacApps.swift
+--- a/HermesKit/HQMac/HQMacApps.swift
++++ b/HermesKit/HQMac/HQMacApps.swift
+@@ -29,6 +29,7 @@
+     /// False while a Bot has Full access and this device may not use such Bots.
+     var canChange: Bool
+     var selected: Set<String>
++    var automatic: Set<String>
+     var macRevision: String?
+     var macApps: Bool { macRevision != nil }
+ 
+@@ -42,6 +43,9 @@
+         macRevision = json["macRevision"]?.nonEmptyString
+         selected = Set((json["grants"]?.array ?? []).compactMap { row in
+             row["selected"]?.bool == true ? row["agentId"]?.nonEmptyString : nil
++        })
++        automatic = Set((json["grants"]?.array ?? []).compactMap { row in
++            row["autoApprove"]?.bool == true ? row["agentId"]?.nonEmptyString : nil
+         })
+         grants = Dictionary((json["grants"]?.array ?? []).compactMap { row in
+             row["agentId"]?.nonEmptyString.map { ($0, row["on"]?.bool == true) }

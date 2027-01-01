@@ -41,3 +41,5 @@ native/hermes-hq-rich-cards.patch -text whitespace=-blank-at-eol
 native/hermes-compact-history.patch -text whitespace=-blank-at-eol
 native/hermes-provider-key.patch -text whitespace=-blank-at-eol
 native/completion-volume.patch -text whitespace=-blank-at-eol
+native/changes/2027-01-01-hq-approvals/mobile.patch -text whitespace=-blank-at-eol
+native/changes/2027-01-01-hq-connectors/mobile.patch -text whitespace=-blank-at-eol

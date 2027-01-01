@@ -30,6 +30,7 @@ export const nativeTools = {
   'plugin-page.hermes-hq-gbrain': Globe,
 }
 export type NativeTool = keyof typeof nativeTools
+export const connectorAliases = 'Apps & Integrations apps and integrations built-in connectors add connectors Notion Slack Gmail calendar'
 // Search for actions by their names in Workspace. The only value passed to
 // the helper is the owning destination, never a command or the search text.
 export const workspaceAliases: Readonly<Partial<Record<string, string>>> = {
@@ -39,7 +40,7 @@ export const workspaceAliases: Readonly<Partial<Record<string, string>>> = {
   'config:voice': 'live realtime real time voice model speech to text phone calls beta setup',
   'import-sessions': 'Claude Code Codex conversations',
   marketplace: 'Hermes skills and plugins Nous Research Noose Research',
-  'connect-apps': 'Apps & Integrations apps and integrations built-in connectors Nous Research Noose Research native Gmail calendar',
+  'connect-apps': connectorAliases + ' Nous Research Noose Research native',
   connectors: 'Nous Research Noose Research native connectors',
   composio: 'Composio project connected accounts',
   'command-center': 'Hermes update diagnostics logs',

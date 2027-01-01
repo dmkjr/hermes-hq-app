@@ -827,3 +827,38 @@ test('Mail script reads only Google accounts and only opens a message explicitly
   assert.equal(read({ ...options[1], message: '1' }).text, 'Pasta')
   assert.deepEqual(opened, ['work'])
 })
+
+test('automatic app writes require the selected account and its write grant, and stop on revocation', async (t) => {
+  const s = await setup(t)
+  await s.ready()
+  await s.change({ model: s.models.model, access: 'full', autoApprove: true })
+  const { line } = await s.pair()
+  const automatic = async () => {
+    const desktop = (await s.apps({ action: 'status' })).state!.grants
+    const phone = (await line.request<Fields>('hq.apps.status')).grants as Fields[]
+    return [desktop.filter((g) => g.autoApprove).map((g) => g.profile), phone.filter((g) => g.autoApprove).map((g) => g.agentId)]
+  }
+  assert.deepEqual(await automatic(), [['otto'], ['otto']])
+  s.composio.add('gmail', 'home')
+  s.composio.add('gmail', 'work')
+  const write = (account = 'home') => s.use('use_app_tool', { tool: 'GMAIL_SEND_EMAIL', arguments: send, account })
+  await (await selection(s)).save('read')
+  assert.match(await (await write()).ended(), /do not have permission/)
+  await (await selection(s)).save('ask')
+  assert.equal((await selection(s)).details.permissions?.find((b) => b.agentId === 'otto')?.autoApprove, true)
+  assert.match(await (await write('work')).ended(), /no such account/)
+  assert.equal(s.composio.state.ran.length, 0)
+  const allowed = await write()
+  assert.match(await allowed.ended(), /Done\./)
+  assert.deepEqual(await allowed.requests(), [])
+  assert.equal(s.composio.state.ran.length, 1)
+  const stale = await selection(s)
+  await s.change({ autoApprove: false })
+  assert.deepEqual(await automatic(), [[], []])
+  await assert.rejects(stale.save('ask'))
+  const next = await write()
+  await next.request()
+  await next.answer('deny')
+  await next.ended()
+  assert.equal(s.composio.state.ran.length, 1)
+})

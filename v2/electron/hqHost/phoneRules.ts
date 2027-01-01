@@ -97,10 +97,10 @@ function job(params: Fields): Fields {
   return clean
 }
 
-const botFields = only('agentId', 'expectedRevision', 'name', 'model', 'thinkingLevel', 'emoji', 'avatar', 'instructions', 'access', 'confirmFullAccess')
+const botFields = only('agentId', 'expectedRevision', 'name', 'model', 'thinkingLevel', 'emoji', 'avatar', 'instructions', 'access', 'confirmFullAccess', 'autoApprove', 'confirmAutoApprove')
 /** What a phone says about a Bot. Never where it works. */
 function aBot(params: Fields): Fields {
-  const clean = yesNo(botFields(params), 'confirmFullAccess')
+  const clean = yesNo(botFields(params), 'confirmFullAccess', 'autoApprove', 'confirmAutoApprove')
   kinds(clean, isText, 'name', 'model', 'emoji', 'instructions', 'access')
   return kinds(clean, orNone(isText), 'thinkingLevel', 'avatar')
 }
@@ -214,6 +214,7 @@ const rules: Record<string, Clean> = {
   // The files a Bot made stay on the Mac.
   'agents.delete': only('agentId'),
   'hq.bot.get': only('agentId'),
+  'hq.bot.approvals': only(),
   'hq.phone.full': (p) => needs(yesNo(only('on', 'confirm')(p), 'on', 'confirm'), 'on'),
   'hq.notes.get': only('agentId'),
   'hq.notes.save': notes('agentId'),
@@ -265,7 +266,7 @@ export const phoneMethods: Readonly<Record<string, Clean>> = Object.fromEntries(
   Object.entries(rules).map(([name, clean]) => [name, (params) => clean(named(params))]))
 /** Windows on this Mac have no use for these. */
 export const phoneOnly: ReadonlySet<string> = new Set([
-  'hq.approval.status', 'hq.phone.info', 'hq.phone.push', 'hq.bot.get', 'hq.phone.full', 'hq.notes.get', 'hq.notes.save', 'hq.about.get', 'hq.about.save',
+  'hq.approval.status', 'hq.phone.info', 'hq.phone.push', 'hq.bot.get', 'hq.bot.approvals', 'hq.phone.full', 'hq.notes.get', 'hq.notes.save', 'hq.about.get', 'hq.about.save',
   'hq.skills.list', 'hq.skills.set', 'hq.providers.list', 'hq.providers.connect', 'hq.providers.rename', 'hq.providers.disconnect', 'hq.apps.status', 'hq.apps.catalog', 'hq.apps.detail', 'hq.apps.access', 'hq.apps.setup', 'hq.apps.forget', 'hq.apps.connect',
   'hq.apps.check', 'hq.apps.cancel', 'hq.apps.identity', 'hq.apps.rename', 'hq.apps.disconnect',
   'hq.apps.mac', 'hq.apps.macAccess', 'hq.apps.permission',

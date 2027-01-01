@@ -85,12 +85,51 @@ test('an own Bot gets an app: the key, the sign-in, the access, and a question b
     const chat = await otto(hq, model.address)
     await chat.getByRole('button', { name: 'More', exact: true }).first().click()
     await chat.screenshot({ path: info.outputPath('0-more.png') })
-    await chat.getByRole('button', { name: 'Connect Apps', exact: true }).click()
+    const more = chat.locator('#workspace-more')
+    const apps = more.getByRole('button', { name: 'Connect Apps', exact: true })
+    await expect(apps).toHaveAccessibleDescription('Add connectors like Notion and Slack')
+    await more.getByRole('button', { name: 'Pin Connect Apps', exact: true }).click()
+    await apps.click()
     const page = chat.getByRole('dialog', { name: 'Connect Apps', exact: true })
     await expect(page.locator('[data-app="composio-gmail"]').first()).toBeVisible()
     // Nothing that only a Hermes Bot has.
     await expect(page).not.toContainText(/gateway|Hermes|Nous|Vault|its browser/i)
     await look(app, chat, info, '1-apps')
+
+    // Browse the supplied catalog without a project, external sign-in or access grant.
+    const add = page.getByRole('button', { name: 'Add connector', exact: true })
+    await expect(add).toBeInViewport()
+    await add.click()
+    const search = page.getByRole('searchbox', { name: 'Search all apps' })
+    await expect(search).toBeFocused()
+    for (const name of ['Notion', 'Slack']) {
+      const appId = 'composio-' + name.toLowerCase()
+      await expect(page.locator('[data-app="' + appId + '"]')).toHaveCount(1)
+      await expect(page.locator('[data-apps="popular"] [data-app="' + appId + '"]')).toBeVisible()
+      await search.fill(name)
+      await page.getByRole('button', { name: new RegExp('^Set up ' + name + ' ·') }).click()
+      await expect(page.getByLabel('Composio key')).toBeVisible()
+      await expect(page.getByRole('button', { name: 'Continue to ' + name })).toBeDisabled()
+      await page.getByRole('button', { name: 'Back to apps' }).click()
+      await expect(search).toHaveValue(name)
+      await search.clear()
+    }
+    expect(composio.state.pending).toHaveLength(0)
+    await page.getByRole('button', { name: 'Back to apps' }).click()
+    await expect(add).toBeVisible()
+    await chat.keyboard.press('Escape')
+    await chat.locator('.place-bar [data-place="connect-apps"]').click()
+    await expect(add).toBeVisible()
+    await chat.keyboard.press('Escape')
+    await chat.getByRole('button', { name: 'Search', exact: true }).click()
+    const palette = chat.getByRole('dialog', { name: 'Search', exact: true })
+    const hit = palette.getByRole('option').locator('strong').filter({ hasText: /^Connect Apps$/ })
+    for (const term of ['Add connector', 'Notion', 'Slack']) {
+      await palette.getByRole('combobox').fill(term)
+      await expect(hit).toHaveCount(1)
+    }
+    await hit.click()
+    await expect(add).toBeVisible()
 
     // The first app asks for the key, and goes on to the sign-in by itself.
     await page.getByRole('button', { name: /^Set up Gmail/ }).first().click()
@@ -107,7 +146,7 @@ test('an own Bot gets an app: the key, the sign-in, the access, and a question b
     const access = page.getByRole('switch', { name: 'Composio apps for Otto' })
     if ((await access.getAttribute('aria-checked')) !== 'true') await access.click()
     await expect(access).toHaveAttribute('aria-checked', 'true')
-    await expect(page).toContainText('always asks you first')
+    await expect(page).toContainText('Unless you turn on auto-approval for a Bot, HQ always asks you first')
     await expect(page).not.toContainText(/gateway|Hermes|Vault/i)
     await look(app, chat, info, '4-connected')
 
@@ -153,6 +192,35 @@ test('an own Bot gets an app: the key, the sign-in, the access, and a question b
     await chat.getByRole('button', { name: /^Allow/ }).first().click()
     await expect(chat.locator('.bubble').getByText('The invitation is sent.')).toBeVisible()
     expect(composio.state.ran.map((one) => one.tool_slug)).toEqual(['GMAIL_SEND_EMAIL'])
+
+    // The same account can now send without another decision, after explicit approval for Otto.
+    await app.evaluate(({ dialog }) => {
+      dialog.showMessageBox = (async (...args: unknown[]) => {
+        const { message } = args.at(-1) as Electron.MessageBoxOptions
+        return { response: message === 'Auto-approve all requests for Otto?' ? 1 : 0, checkboxChecked: false }
+      }) as typeof dialog.showMessageBox
+    })
+    // The last layout check left the window at 720 points with the Bot list hidden.
+    await chat.getByRole('button', { name: 'Show sidebar', exact: true }).click()
+    await chat.locator('.bot-button', { hasText: 'Otto' }).click({ button: 'right' })
+    await chat.getByRole('menuitem', { name: 'Edit Bot', exact: true }).click()
+    const edit = chat.getByRole('dialog', { name: 'Edit Bot' })
+    await edit.getByRole('switch', { name: 'Auto-approve all requests' }).click()
+    await edit.getByRole('button', { name: 'Save', exact: true }).click()
+    await expect(edit).toHaveCount(0)
+    if (await chat.locator('.sidebar').isVisible()) await chat.keyboard.press('Escape')
+    await chat.locator('.place-bar [data-place="connect-apps"]').click()
+    await page.getByRole('button', { name: 'Composio settings' }).click()
+    await project.getByRole('button', { name: 'Manage project and Bot access' }).click()
+    await project.getByRole('button', { name: /^Bot access/ }).click()
+    await expect(project).toContainText('This Bot auto-approves requests.')
+    for (let i = 0; i < 3 && (await chat.getByRole('dialog').count()); i++) await chat.keyboard.press('Escape')
+    await expect(chat.getByRole('dialog')).toHaveCount(0)
+    await chat.locator('#composer').fill('Invite Ivy to lunch again')
+    await chat.keyboard.press('Enter')
+    await expect(chat.locator('.bubble').getByText('The invitation is sent.')).toHaveCount(2)
+    await expect(request).toHaveCount(0)
+    expect(composio.state.ran.map((one) => one.tool_slug)).toEqual(['GMAIL_SEND_EMAIL', 'GMAIL_SEND_EMAIL'])
   } finally {
     await model.close()
     await service.close()

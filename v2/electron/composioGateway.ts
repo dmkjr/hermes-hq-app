@@ -41,6 +41,8 @@ export type Grant = {
   revision: string
   /** An HQ Bot can have access to selected accounts only. */
   selected?: boolean
+  /** This HQ Bot can make changes without asking in any writable account it receives. */
+  autoApprove?: boolean
 }
 /** Where a project is shared and Bots get access to it. */
 export type ComposioPlace = Pick<ComposioGateway, 'token' | 'gateway' | 'write' | 'access' | 'importKey' | 'replaceKey' | 'apply'>

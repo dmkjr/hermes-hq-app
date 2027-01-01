@@ -65,6 +65,8 @@ test('sharing is specific to the selected service and model, even on return to a
   await name.fill('Otto')
   await expect(dialog.getByRole('radio', { name: 'Ask first' })).toBeChecked()
   await expect(dialog.getByText(/Even with Full access/)).toContainText('sending messages, buying or deleting')
+  const automatic = dialog.getByRole('switch', { name: 'Auto-approve all requests' })
+  await expect(automatic).not.toBeChecked()
   const consent = dialog.getByRole('checkbox')
   const create = dialog.getByRole('button', { name: 'Create Bot' })
   const provider = dialog.getByLabel('Runs with', { exact: true })
@@ -91,9 +93,13 @@ test('sharing is specific to the selected service and model, even on return to a
   await dialog.getByRole('button', { name: /^OpenAI/ }).click()
   await expect(consent).not.toBeChecked()
   await consent.check()
+  await automatic.click()
+  await expect(dialog.getByRole('radio', { name: 'Full access' })).toBeChecked()
   await page.keyboard.press('Escape')
   await run(page).click()
   await expect(name).toHaveValue('Otto')
+  await expect(automatic).not.toBeChecked()
+  await expect(dialog.getByRole('radio', { name: 'Ask first' })).toBeChecked()
   await expect(consent).not.toBeChecked()
   await provider.selectOption('openrouter')
   await expect(consent).toHaveAccessibleName(/OpenRouter and its model provider/)
@@ -113,6 +119,81 @@ test('sharing is specific to the selected service and model, even on return to a
   await expect(consent).toHaveAccessibleName(/Ollama/)
   await expect(create).toBeDisabled()
   expect(await activity(app)).toEqual({ writes: [], sends: 0 })
+})
+
+test('auto-approval needs a separate confirmation for this Bot and can be turned off or lowered', async ({ hq }) => {
+  const dialog = await setup(hq)
+  type Questions = { questions: Electron.MessageBoxOptions[] }
+  await hq.app.evaluate(({ dialog }) => {
+    const questions: Electron.MessageBoxOptions[] = []
+    ;(globalThis as unknown as Questions).questions = questions
+    dialog.showMessageBox = (async (...args: unknown[]) => {
+      const { message, detail, buttons, defaultId, cancelId } = args.at(-1) as Electron.MessageBoxOptions
+      questions.push({ message, detail, buttons, defaultId, cancelId })
+      return { response: questions.length === 1 ? 0 : 1, checkboxChecked: false }
+    }) as typeof dialog.showMessageBox
+  })
+  const questions = () => hq.app.evaluate(() => (globalThis as unknown as Questions).questions)
+  await dialog.getByRole('button', { name: /^OpenAI/ }).click()
+  await dialog.getByLabel('Name', { exact: true }).fill('Otto')
+  const create = dialog.getByRole('button', { name: 'Create Bot' })
+  await dialog.getByRole('switch', { name: 'Auto-approve all requests' }).click()
+  await expect(dialog.getByRole('radio', { name: 'Full access' })).toBeChecked()
+  await expect(dialog).toContainText(/skills.*connected apps.*schedule/)
+  await expect(create).toBeDisabled()
+  await dialog.getByRole('checkbox').check()
+  await create.click()
+  await expect(dialog.getByRole('alert')).toContainText('nothing changed')
+  expect(await questions()).toMatchObject([{
+    message: 'Auto-approve all requests for Otto?', defaultId: 0, cancelId: 0,
+    buttons: ['Cancel', 'Auto-approve all requests'], detail: expect.stringMatching(/skills.*connected apps.*scheduled work/),
+  }])
+  const opening = hq.app.waitForEvent('window')
+  await create.click()
+  const chat = await opening
+  const edit = chat.getByRole('dialog', { name: 'Edit Bot' })
+  const automatic = edit.getByRole('switch', { name: 'Auto-approve all requests' })
+  const folder = edit.getByRole('radio', { name: 'Work in its folder' })
+  const open = async () => {
+    await chat.locator('.bot-button', { hasText: 'Otto' }).click({ button: 'right' })
+    await chat.getByRole('menuitem', { name: 'Edit Bot', exact: true }).click()
+    await expect(automatic).toBeVisible()
+  }
+  const save = async () => {
+    await edit.getByRole('button', { name: 'Save', exact: true }).click()
+    await expect(edit).toHaveCount(0)
+  }
+  await open()
+  await expect(automatic).toBeChecked()
+  await expect(edit).toContainText('Turning this off keeps Full access.')
+  await automatic.click()
+  await expect(edit.getByRole('radio', { name: 'Full access' })).toBeChecked()
+  await save()
+  await open()
+  await expect(automatic).not.toBeChecked()
+  await folder.press('Space')
+  await automatic.click()
+  await expect(edit.getByRole('radio', { name: 'Full access' })).toBeChecked()
+  await automatic.click()
+  await expect(folder).toBeChecked()
+  await automatic.click()
+  await save()
+  await open()
+  await expect(automatic).toBeChecked()
+  await folder.press('Space')
+  await expect(automatic).not.toBeChecked()
+  await save()
+  await open()
+  await expect(folder).toBeChecked()
+  await expect(automatic).not.toBeChecked()
+  expect((await questions()).map((q) => q.message)).toEqual(Array(3).fill('Auto-approve all requests for Otto?'))
+  expect((await activity(hq.app)).writes).toMatchObject([
+    { action: 'start', bot: { access: 'full', autoApprove: true } },
+    { action: 'start', bot: { access: 'full', autoApprove: true } },
+    { action: 'saveBot', change: { autoApprove: false } },
+    { action: 'saveBot', change: { autoApprove: true } },
+    { action: 'saveBot', change: { access: 'folder', autoApprove: false } },
+  ])
 })
 
 test('the first task is an editable draft, and a change of model needs its own consent', async ({ hq }) => {

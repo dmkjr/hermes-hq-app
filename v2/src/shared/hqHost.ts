@@ -11,7 +11,7 @@ export type HQProviderID =
   | 'claude-code'
   | `custom-${string}`
 
-/** `ask` reads its own folder and asks for the rest. `folder` also works inside it. `full` never asks. */
+/** `ask` reads its own folder and asks for the rest. `folder` also works inside it. `full` includes unrestricted commands. Auto-approval is separate. */
 export type HQAccess = 'ask' | 'folder' | 'full'
 export const hqAccess: readonly HQAccess[] = ['ask', 'folder', 'full']
 
@@ -45,6 +45,8 @@ export type HQBot = {
   name: string
   instructions: string
   access: HQAccess
+  /** Explicit opt-in, valid for this Bot with Full access only. */
+  autoApprove?: boolean
   folder: string
   model?: HQModelChoice
   /** Goes up on every save. A stale save is refused. */
@@ -209,7 +211,7 @@ export type HQHostRequest =
       action: 'saveBot'
       profile: string
       revision: number
-      change: Partial<Pick<HQBot, 'name' | 'instructions' | 'access' | 'folder' | 'model'>>
+      change: Partial<Pick<HQBot, 'name' | 'instructions' | 'access' | 'autoApprove' | 'folder' | 'model'>>
     }
   | { action: 'deleteBot'; profile: string; files?: boolean }
   /** Opens the system's folder dialog. Only a folder chosen there may be saved. */
@@ -241,6 +243,7 @@ export type HQBotDraft = {
   model: HQModelChoice
   instructions?: string
   access?: HQAccess
+  autoApprove?: boolean
   folder?: string
 }
 export type HQHostReply = {

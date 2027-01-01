@@ -326,11 +326,17 @@ export class HostStore {
   }
 
   // ------------------------------------------------------------------ Bots
+  // A local grant belongs to one incarnation of the Bot and its current revision. An older HQ
+  // editing the Bot cannot silently carry a grant forward. Backups omit these private settings.
+  private static readonly botRows = `SELECT bots.*, EXISTS(
+    SELECT 1 FROM settings WHERE name='autoApprove.' || bots.ord AND value=CAST(bots.revision AS TEXT)
+  ) AS automatic FROM bots`
   private bot = (row: Row): StoredBot => ({
     id: text(row.id),
     name: text(row.name),
     instructions: text(row.instructions),
     access: text(row.access) as HQAccess,
+    ...(row.access === 'full' && row.automatic === 1 && { autoApprove: true }),
     folder: text(row.folder),
     ...(row.model
       ? {
@@ -351,10 +357,10 @@ export class HostStore {
     instructionsAt: number(row.instructions_at),
   })
   bots(): StoredBot[] {
-    return this.all('SELECT * FROM bots ORDER BY ord').map(this.bot)
+    return this.all(HostStore.botRows + ' ORDER BY ord').map(this.bot)
   }
   getBot(id: string) {
-    const row = this.one('SELECT * FROM bots WHERE id=?', id)
+    const row = this.one(HostStore.botRows + ' WHERE id=?', id)
     return row && this.bot(row)
   }
   addBot(bot: Omit<HQBot, 'revision'> & { emoji?: string; description?: string; avatar?: string }, at: number) {
@@ -364,29 +370,36 @@ export class HostStore {
       bot.id, bot.name, bot.instructions, at, bot.access, bot.folder, bot.model?.provider ?? '',
       bot.model?.model ?? '', bot.model?.effort ?? '', bot.emoji ?? '', bot.description ?? '', bot.avatar ?? '',
     )
+    if (bot.autoApprove && bot.access === 'full') this.grantAutoApproval(bot.id)
     return this.getBot(bot.id)!
+  }
+  private grantAutoApproval(id: string) {
+    this.do(`INSERT OR REPLACE INTO settings(name,value) SELECT 'autoApprove.' || ord, CAST(revision AS TEXT) FROM bots WHERE id=? AND access='full'`, id)
   }
   /** Saves over exactly the revision the caller read. False when someone else saved first. */
   saveBot(
     id: string,
     revision: number,
-    change: Partial<Pick<StoredBot, 'name' | 'instructions' | 'access' | 'folder' | 'avatar' | 'emoji' | 'description'>> & {
+    change: Partial<Pick<StoredBot, 'name' | 'instructions' | 'access' | 'autoApprove' | 'folder' | 'avatar' | 'emoji' | 'description'>> & {
       model?: HQModelChoice
     },
     at: number,
   ) {
-    const { model, ...rest } = change
+    const { model, autoApprove, ...rest } = change
     const columns: Record<string, SQLInputValue> = { revision: revision + 1 }
     for (const [key, value] of Object.entries(rest)) if (value !== undefined) columns[key] = value
     if (rest.instructions !== undefined) columns.instructions_at = at
     if (model) Object.assign(columns, { provider: model.provider, model: model.model, effort: model.effort ?? '' })
     const names = Object.keys(columns)
-    return (
-      this.do(
-        `UPDATE bots SET ${names.map((name) => name + '=?').join(',')} WHERE id=? AND revision=?`,
-        ...Object.values(columns), id, revision,
-      ) === 1
-    )
+    return this.tx(() => {
+      const before = this.getBot(id)
+      if (!before || before.revision !== revision) return false
+      this.do(`UPDATE bots SET ${names.map((name) => name + '=?').join(',')} WHERE id=? AND revision=?`,
+        ...Object.values(columns), id, revision)
+      if ((autoApprove ?? before.autoApprove) && (rest.access ?? before.access) === 'full') this.grantAutoApproval(id)
+      else if (before.autoApprove) this.do('DELETE FROM settings WHERE name=?', 'autoApprove.' + before.order)
+      return true
+    })
   }
   saveMemory(id: string, memory: string, at: number) {
     this.set('bots', 'id', id, { memory, memory_at: at })
@@ -400,6 +413,7 @@ export class HostStore {
   removeBot(id: string, lost: string[] = []) {
     this.tx(() => {
       for (const chat of this.chats({ bot: id })) this.removeChat(chat.sid, lost)
+      this.do(`DELETE FROM settings WHERE name=(SELECT 'autoApprove.' || ord FROM bots WHERE id=?)`, id)
       this.do('DELETE FROM bots WHERE id=?', id)
     })
   }

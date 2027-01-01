@@ -77,7 +77,7 @@ import { navigationIcons, pinIcon } from './NavigationIcon'
 import { configurationIcon, preferenceIcons } from './SettingsIcons'
 import { filesPlaces, inWindow } from '../shared/rail'
 import { filesDetails } from '../filesPlaces'
-import { nativeEntries, openGateways, openNative, workspaceAliases } from '../native'
+import { connectorAliases, nativeEntries, openGateways, openNative, workspaceAliases } from '../native'
 import { messageWords } from '../shared/voiceMemo'
 import { workPages, destinations } from '../workspace'
 import { GroupFace } from './Sidebar'
@@ -381,8 +381,10 @@ export const Search = memo(function Search({ profile }: { profile?: Bot }) {
       for (const { id, detail } of [...markets].sort((a, b) => described(b) - described(a))) {
         const { label, icon } = railItem(id)
         const section = clawPlaces[id]
-        const aliases = section ? clawSearchText(section, host?.clawCatalogs?.skillSearch) : workspaceAliases[id]
-        if (!matchWords([label, uiText(label), 'Marketplace', heading, aliases].join(' '), q)) continue
+        const aliases = section ? clawSearchText(section, host?.clawCatalogs?.skillSearch)
+          : id === 'connect-apps' && isHQ(host) ? connectorAliases : workspaceAliases[id]
+        const action = id === 'connect-apps' ? uiText('Add connector') : ''
+        if (!matchWords([label, uiText(label), 'Marketplace', heading, aliases, action].join(' '), q)) continue
         const Icon = pinIcon(id, icon)
         hits.push({
           section: heading,

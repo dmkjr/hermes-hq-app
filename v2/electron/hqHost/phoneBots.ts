@@ -12,7 +12,7 @@ export type PhoneCaller = {
   here(): void
   check(bot: string, sid?: string): void
 }
-type Change = Partial<Pick<StoredBot, 'name' | 'instructions' | 'access' | 'model' | 'avatar' | 'emoji'>>
+type Change = Partial<Pick<StoredBot, 'name' | 'instructions' | 'access' | 'autoApprove' | 'model' | 'avatar' | 'emoji'>>
 type Notes = { text: string; revision: string; limit: number }
 /** What the host lends. Each part checks again what it is given. */
 type Deps = {
@@ -44,7 +44,7 @@ const rank = (access: HQAccess) => hqAccess.indexOf(access)
 export const emojiOf = (value: unknown) => Array.from(string(value).trim()).slice(0, 8).join('')
 /** Windows use the page of the Bot, which asks with a system dialog. */
 export function checkWindow(p: Fields) {
-  if (['access', 'confirmFullAccess', 'instructions'].some((name) => p[name] !== undefined)) throw invalid('Change this on the Bot’s page in HQ.')
+  if (['access', 'confirmFullAccess', 'autoApprove', 'confirmAutoApprove', 'instructions'].some((name) => p[name] !== undefined)) throw invalid('Change this on the Bot’s page in HQ.')
 }
 
 export class PhoneBots {
@@ -60,18 +60,19 @@ export class PhoneBots {
       return {
         agentId: bot.id, name: bot.name, description: bot.description, emoji: bot.emoji, avatar: small,
         model: bot.model ? bot.model.provider + '/' + bot.model.model : '', thinkingLevel: wireEffort(bot.model?.effort),
-        instructions: bot.instructions, instructionsLimit: limits.instructions, access: bot.access, revision: bot.revision,
+        instructions: bot.instructions, instructionsLimit: limits.instructions, access: bot.access, autoApprove: !!bot.autoApprove, revision: bot.revision,
         ...(this.barred(bot, by) ? { phone: 'read' } : {}),
       }
     }
   }
   create(p: Fields, by: PhoneCaller): Fields {
     const access = this.access(p.access) ?? 'ask'
+    const autoApprove = this.automatic(p, access)
     if (access === 'full') this.confirmed(p, by)
     const model = this.model(p, this.deps.store.bots()[0]?.model)
     if (!model) throw invalid('Choose a model for this Bot.')
     const bot = this.deps.create(
-      { name: string(p.name), instructions: string(p.instructions), access, model },
+      { name: string(p.name), instructions: string(p.instructions), access, autoApprove, model },
       { emoji: emojiOf(p.emoji), ...(p.avatar == null ? {} : { avatar: this.picture(p.avatar) }) },
     )
     if (access === 'full') this.gave(bot, by)
@@ -80,12 +81,13 @@ export class PhoneBots {
   update(p: Fields, by: PhoneCaller): Fields {
     const bot = this.deps.bot(p.agentId)
     const access = this.access(p.access)
-    const changes = ['name', 'emoji', 'avatar', 'model', 'thinkingLevel', 'instructions', 'access'].filter((name) => p[name] !== undefined)
+    const autoApprove = this.automatic(p, access ?? bot.access)
+    const changes = ['name', 'emoji', 'avatar', 'model', 'thinkingLevel', 'instructions', 'access', 'autoApprove'].filter((name) => p[name] !== undefined)
     if (!changes.length) throw invalid('Choose what to change.')
     // Whoever sees a Bot that may do too much can always hold it back.
     const lower = access !== undefined && rank(access) < rank(bot.access)
     if (!lower || changes.length > 1) by.check(bot.id)
-    const raised = access === 'full' && bot.access !== 'full'
+    const raised = (access === 'full' && bot.access !== 'full') || (autoApprove === true && !bot.autoApprove)
     if (raised) this.confirmed(p, by)
     const model = p.model !== undefined || p.thinkingLevel !== undefined ? this.model(p, bot.model) : undefined
     const saved = this.deps.save(bot.id, p.expectedRevision as number, {
@@ -95,6 +97,7 @@ export class PhoneBots {
       ...(p.instructions === undefined ? {} : { instructions: string(p.instructions) }),
       ...(model ? { model } : {}),
       ...(access === undefined ? {} : { access }),
+      ...(autoApprove === undefined ? {} : { autoApprove }),
     })
     if (raised) this.gave(saved, by, bot.name)
     return { ok: true, agentId: saved.id, revision: saved.revision }
@@ -151,13 +154,18 @@ export class PhoneBots {
     if (!hqAccess.includes(value as HQAccess)) throw invalid('Choose what this Bot may do.')
     return value as HQAccess
   }
+  private automatic(p: Fields, access: HQAccess) {
+    if (p.autoApprove === undefined) return
+    if (typeof p.autoApprove !== 'boolean' || (p.autoApprove && access !== 'full')) throw invalid('Auto-approval requires Full access.')
+    return p.autoApprove
+  }
   private confirmed(p: Fields, by: PhoneCaller) {
     if (!this.deps.full(by.phone.id)) throw fullAccess()
-    if (p.confirmFullAccess !== true) throw confirmRequired()
+    if (p.confirmFullAccess !== true || (p.autoApprove === true && p.confirmAutoApprove !== true)) throw confirmRequired()
   }
   /** `before` is what the person here knows the Bot by. A new name must not hide which one it is. */
   private gave(bot: StoredBot, { phone }: PhoneCaller, before = bot.name) {
-    this.deps.emit('hq.access.changed', { kind: 'bot', phone: { id: phone.id, name: phone.name }, agentId: bot.id, name: before, ...(before === bot.name ? {} : { renamed: bot.name }), at: this.deps.now() })
+    this.deps.emit('hq.access.changed', { kind: 'bot', ...(bot.autoApprove && { autoApprove: true }), phone: { id: phone.id, name: phone.name }, agentId: bot.id, name: before, ...(before === bot.name ? {} : { renamed: bot.name }), at: this.deps.now() })
   }
   /** A level belongs to the model it was chosen for. */
   private model(p: Fields, before?: HQModelChoice): HQModelChoice | undefined {
