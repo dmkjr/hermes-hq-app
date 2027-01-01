@@ -86,7 +86,7 @@ private struct DirectBotConnections: View {
             value?["autoApprove"]?.bool == true ? "Changes are auto-approved." : "Ask before changes"
         VStack(alignment: .leading, spacing: dp(6)) {
             Text(name).font(Font.hq(.body, weight: .semibold))
-            Text(hqText(caption)).font(Font.hq(.footnote)).foregroundStyle(.secondary)
+            Text(hqText(caption)).font(Font.hq(.footnote)).foregroundStyle(Color.hqLabel2)
             if working {
                 Button(hqText("Cancel")) { change(slug, revision, "cancel") }
             } else if mode == "off" {

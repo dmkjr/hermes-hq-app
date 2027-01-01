@@ -80,7 +80,7 @@ private struct WorkflowList: View {
                         Button { Task { await load(item) } } label: {
                             VStack(alignment: .leading) {
                                 Text(item.name)
-                                Text(bot(item.agentId) + " · " + status(item)).foregroundStyle(.secondary).font(.footnote)
+                                Text(bot(item.agentId) + " · " + status(item)).foregroundStyle(Color.hqLabel2).font(.footnote)
                             }
                         }
                     }
