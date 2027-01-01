@@ -74,11 +74,12 @@ export function integrity(db: DatabaseSync) {
   )
 }
 
-export function sourceHeader(db: DatabaseSync, folders: string, schema: HostBackupSchema) {
+export function sourceHeader(db: DatabaseSync, folders: string, schema: HostBackupSchema, single?: { id: string; order: number }) {
   const storeVersion = version(db.prepare('PRAGMA user_version').get()?.user_version, schema)
   const ids: string[] = []
   const managed = new Set<string>()
-  for (const row of db.prepare('SELECT id, folder FROM bots ORDER BY ord').iterate()) {
+  for (const row of db.prepare('SELECT id, folder, ord FROM bots ORDER BY ord').iterate()) {
+    if (single && (row.id !== single.id || row.ord !== single.order)) continue
     const id = botId(row.id)
     check(ids.length < maxBots, 'LIMIT')
     ids.push(id)
@@ -86,6 +87,7 @@ export function sourceHeader(db: DatabaseSync, folders: string, schema: HostBack
     // Never resolve or walk a path supplied by the database.
     if (row.folder === join(folders, id)) managed.add(id)
   }
+  if (single) check(ids.length === 1, 'CHANGED')
   const header: Header = {
     createdAt: Date.now(),
     storeVersion,
@@ -145,6 +147,7 @@ type Context = HostLocations & {
   schema: HostBackupSchema
   header: Header
   attachments: Set<string>
+  single?: { id: string; order: number }
 }
 
 class Transfer {
@@ -162,10 +165,31 @@ class Transfer {
     this.remaining = new Set(this.bots)
   }
 
+  /** Only the selected Bot's own history. Shared boards and other account settings stay behind. */
+  private selected(table: Table, row: Row, bot: { id: string; order: number }) {
+    switch (table) {
+      case 'bots': return row.id === bot.id && row.ord === bot.order
+      case 'chats':
+        if (row.bot !== bot.id) return false
+        if ('project' in row) row.project = ''
+        row.extra = '{}'
+        return true
+      case 'messages':
+      case 'runs':
+      case 'gone': return this.chats.has(text(row.sid))
+      case 'hq_limits': return row.bot === 0 || row.bot === bot.order
+      case 'hq_spend': return row.bot === bot.order
+      case 'hq_jobs':
+      case 'hq_job_runs': return row.bot === bot.id
+      default: return false
+    }
+  }
+
   // Apply the same rules when importing a validly encrypted but untrusted backup.
   row(table: Table, row: Row, restoring: boolean) {
     check(++this.rows <= maxRows, 'LIMIT')
     const context = this.context
+    if (!restoring && context.single && !this.selected(table, row, context.single)) return false
     switch (table) {
       case 'bots': {
         const id = botId(row.id)

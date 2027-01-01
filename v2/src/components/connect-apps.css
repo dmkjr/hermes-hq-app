@@ -179,3 +179,13 @@
 .app-detail .brand.app-letter {
   font-size: var(--type-display);
 }
+.connect-apps-dialog .channel-field {
+  display: grid;
+  gap: var(--gap-compact);
+  min-width: 0;
+  font-size: var(--type-control);
+}
+.connect-apps-dialog .channel-field .field {
+  min-width: 0;
+  width: 100%;
+}

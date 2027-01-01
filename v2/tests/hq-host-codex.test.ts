@@ -808,3 +808,16 @@ test('the real Codex takes messages, files and a no in the middle of a reply', {
     service.close()
   }
 })
+
+test('text-only specialist has no dynamic tools or web search in its fresh Codex thread', async t => {
+  const mac = setup()
+  t.after(() => mac.driver.close())
+  assert.deepEqual(await mac.go('hello', { textOnly: true, tools: [] }).run.done, { reason: 'done' })
+  const start = mac.sent('thread/start')[0]
+  assert.deepEqual(start.dynamicTools, [])
+  assert.equal(start.ephemeral, true)
+  const config = start.config as Fields
+  assert.equal(config.web_search, 'disabled')
+  assert.equal((config.features as Fields).shell_tool, false)
+  assert.equal((config.features as Fields).multi_agent, false)
+})

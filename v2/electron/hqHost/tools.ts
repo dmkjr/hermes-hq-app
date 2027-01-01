@@ -15,6 +15,8 @@ export type ToolDeps = {
   home: string
   /** `<userData>/hq-host`. Never opened by a tool. */
   dataDir: string
+  /** Dedicated services never expose their login account to a Bot. */
+  folderOnly?: boolean
   env: NodeJS.ProcessEnv
   platform: NodeJS.Platform
   fetchPage?: PageReader
@@ -273,6 +275,8 @@ export function hostTools(deps: ToolDeps): ToolFactory {
     async function permit(action: Action, rule: Rules, call: ToolCall) {
       call.signal.throwIfAborted()
       if (action.type === 'write' || action.type === 'command') checkWritable()
+      if (deps.folderOnly && 'place' in action && !action.place.inside)
+        throw new Refusal('Use only files in your own folder on this computer.')
       const decision = decide(guard.access, action, rule)
       if (decision.do === 'refuse') throw new Refusal(decision.reason)
       if (decision.do === 'allow') return { sandbox: decision.sandbox === true, asked: false }
@@ -647,7 +651,7 @@ export function hostTools(deps: ToolDeps): ToolFactory {
       return 'Removed.'
     })
 
-    return [listFiles, readFile, writeFile, editFile, searchFiles, runCommand, fetchTool, askPerson, remember, forget]
+    return [listFiles, readFile, writeFile, editFile, searchFiles, ...(deps.folderOnly ? [] : [runCommand]), fetchTool, askPerson, remember, forget]
   }
 }
 

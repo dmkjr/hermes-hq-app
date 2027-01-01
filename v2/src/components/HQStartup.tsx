@@ -4,6 +4,7 @@ import { scheduleWords } from '../shared/hqSetup'
 import { errorText } from '../shared/identity'
 import { uiText } from '../shared/localization'
 import { useHQ } from '../store'
+import { HQDedicated } from './HQDedicated'
 import { Feedback, Row, Toggle, useResource } from './ui'
 
 /** General → Startup in the window for the Bots HQ runs here. Nothing is synced. */
@@ -71,6 +72,7 @@ export function HQStartup() {
       <Row detail={<span role="status">{uiText(health)} {running && !readOnly && uiText(scheduleWords)}</span>}>
         {uiText('Bots on this Mac')}
       </Row>
+      <HQDedicated />
     </>
   )
 }

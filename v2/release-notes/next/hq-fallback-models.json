@@ -1,0 +1,7 @@
+{
+  "for": ["ios", "mac", "windows"],
+  "kind": "new",
+  "title": "Fallback models for Bots you run in HQ",
+  "detail": "In Edit Bot, choose up to three models to try in order if the default is unavailable or rate limited. The reply shows which fallback answered.",
+  "test": "Choose a fallback for a test Bot. Have the default reject a request before it starts, then check the reply, Token Usage and the next message’s default."
+}

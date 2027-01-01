@@ -1,0 +1,191 @@
+--- a/App/HQMac/HQMacFlow.swift
++++ b/App/HQMac/HQMacFlow.swift
+@@ -4,9 +4,9 @@
+ import UIKit
+ 
+ @MainActor enum HQMacFlow {
+-    static let title = "Use Bots from my Mac"
+-    static let addTitle = "Bots from my Mac"
+-    static let text = "Scan the code HQ shows on your Mac."
++    static let title = "Use Bots from a Mac or server"
++    static let addTitle = "Bots from a Mac or server"
++    static let text = "Scan a code from HQ or paste a private code from your server."
+     static let symbol = "macbook.and.iphone"
+ 
+     /// Whether to offer it. HQ on a Mac has these Bots of its own.
+--- a/HermesKit/HQMac/HQMacCode.swift
++++ b/HermesKit/HQMac/HQMacCode.swift
+@@ -12,6 +12,7 @@
+     var pin: String
+     var bootstrapToken: String
+     var expiresAt: Date
++    var dedicated: HQDedicated?
+ 
+     enum Problem: Error, Sendable, Equatable { case notHQ, turnedOff, unsafe }
+ 
+@@ -50,6 +51,7 @@
+         macName = HQMacRoute.name(body["macName"]?.string)
+         self.routes = routes
+         self.pin = pin
++        dedicated = HQDedicated.from(body)
+         bootstrapToken = token
+         expiresAt = Date(timeIntervalSince1970: expires / 1000)
+     }
+--- a/App/HQMac/HQMacPairing.swift
++++ b/App/HQMac/HQMacPairing.swift
+@@ -35,6 +35,7 @@
+         self.onDone = onDone
+     }
+ 
++    var dedicated: Bool { code?.dedicated != nil }
+     var working: Bool { if case .waiting = phase { true } else { false } }
+ 
+     /// Scanned, read from a picture or pasted. Returns what is wrong with it, or nil when it is on its way.
+@@ -118,7 +119,9 @@
+             case .failed(let error):
+                 if error.failure == .tls || error.failure == .notOpenClaw { return fail(HQMacWords.clash) }
+                 needsSettings = error.localNetworkOff
+-                trouble = HQMacWords.say(error, hasTailscaleRoute: tailscale)
++                trouble = dedicated && !error.localNetworkOff
++                    ? hqText("Check that HQ is running and Tailscale is on for both devices.")
++                    : HQMacWords.say(error, hasTailscaleRoute: tailscale)
+             }
+             try? await Task.sleep(for: .seconds(wait))
+         }
+--- a/App/HQMac/HQMacPairingView.swift
++++ b/App/HQMac/HQMacPairingView.swift
+@@ -43,7 +43,7 @@
+     // MARK: Start
+ 
+     @ViewBuilder private var start: some View {
+-        heading(symbol: "desktopcomputer", "Use Bots from my Mac", "On your Mac, open HQ, then Settings, then Phones, and choose Add a Phone.")
++        heading(symbol: "desktopcomputer", HQMacFlow.title, "On a Mac, choose Settings → Phones → Add a Phone. For a dedicated service, turn on Tailscale and paste the private code from the terminal.")
+         if scanning {
+             #if !targetEnvironment(macCatalyst)
+             HQMacScanner { text in
+@@ -116,7 +116,7 @@
+     // MARK: After the code
+ 
+     @ViewBuilder private var replace: some View {
+-        heading(symbol: "desktopcomputer", "Replace the connection to this Mac?", HQMacWords.fill("%@ is already in HQ. Your chats stay.", model.macName))
++        heading(symbol: "desktopcomputer", "Replace this connection?", HQMacWords.fill("%@ is already in HQ. Your chats stay.", model.macName))
+         VStack(spacing: dp(12)) {
+             Button { model.pair() } label: { wideLabel("Replace", nil) }
+                 .hqGlassProminentButtonStyle()
+@@ -129,7 +129,11 @@
+ 
+     @ViewBuilder private func waiting(_ number: String?) -> some View {
+         if let number {
+-            heading(symbol: nil, "Does your Mac show this number?", "If it does, choose Allow on your Mac.")
++            if model.dedicated {
++                heading(symbol: nil, "Confirm on your computer", "Enter these six digits in the terminal where you requested the code. Never share them.")
++            } else {
++                heading(symbol: nil, "Does your Mac show this number?", "If it does, choose Allow on your Mac.")
++            }
+             Text(verbatim: "\(number.prefix(3)) \(number.suffix(3))")
+                 .font(Font.hqSystem(size: 60, weight: .semibold).monospacedDigit())
+                 .foregroundStyle(Color.hqLabel)
+--- a/App/HQMac/HQMacPages.swift
++++ b/App/HQMac/HQMacPages.swift
+@@ -110,6 +110,8 @@
+ struct HQMacConnectionSection: View {
+     let name: String
+     let signedOut: Bool
++    let mac: HQMacBots?
++    let online: Bool
+     let rename: () -> Void
+     let signInAgain: () -> Void
+ 
+@@ -125,7 +127,7 @@
+             }
+             .accessibilityIdentifier("hq-mac.name")
+         } header: { HQSectionLabel { Text(hqText("Connection")) } } footer: { HQSectionFooter {
+-            Text(HQMacWords.connection)
++            HQDedicatedFooter(mac: mac, online: online).id(mac?.client.account.id)
+         } }
+     }
+ }
+--- a/App/Settings/GatewayPageView.swift
++++ b/App/Settings/GatewayPageView.swift
+@@ -566,7 +566,9 @@
+             }
+ 
+             if model.isMac, let current = model.current {   // [hq-mac]
+-                HQMacConnectionSection(name: current.title, signedOut: model.signedOut, rename: { model.rename(current) },
++                HQMacConnectionSection(name: current.title, signedOut: model.signedOut,
++                                       mac: HQMacBots((model.services as? AppModel)?.gateway), online: model.services.connection == .ready,
++                                       rename: { model.rename(current) },
+                                        signInAgain: { model.signInAgain() })
+                 if let mac = HQMacBots((model.services as? AppModel)?.gateway) { HQMacFullSection(mac: mac, online: model.services.connection == .ready); HQMacTasksSection(client: mac.client) }
+             } else { Section {
+--- a/HermesKit/HQMac/HQMacWords.swift
++++ b/HermesKit/HQMac/HQMacWords.swift
+@@ -65,7 +65,7 @@
+ 
+     /// An HQ code in a place for other codes.
+     static var wrongPlace: String {
+-        HQOwnBots.on ? hqText("This code is from HQ on your Mac. Use it with Use Bots from my Mac.") : updateToUse
++        HQOwnBots.on ? hqText("This code is for Use Bots from a Mac or server.") : updateToUse
+     }
+ 
+     static var connection: String {
+--- a/App/HQMac/HQMacProviderPages.swift
++++ b/App/HQMac/HQMacProviderPages.swift
+@@ -158,7 +158,7 @@
+                 Section { HQMacProblemRow(words: problem) }
+             }
+             if !list.storage {
+-                Section { HQMacProblemRow(words: hqText("Your Mac can’t keep keys right now. Unlock it, then try again.")) }
++                Section { HQMacProblemRow(words: hqText("HQ can’t save keys on the connected computer. Check its storage and permissions.")) }
+             }
+             Section {
+                 if mine.isEmpty {
+@@ -170,7 +170,7 @@
+                         .hqMacFormRowHeight()
+                         .accessibilityIdentifier("providers.add-row")
+                 }
+-            } footer: { HQSectionFooter { Text(hqText("Keys stay on your Mac. All your Bots there can use these models.")) } }
++            } footer: { HQSectionFooter { Text(hqText("Keys stay on the computer running your Bots. All your Bots there can use these models.")) } }
+             if !apps.isEmpty {
+                 Section { ForEach(apps) { row($0) } } header: { HQSectionLabel { Text(hqText("Apps on Your Mac")) } } footer: { HQSectionFooter {
+                     Text(hqText("They use a plan you already have. You sign in to them on your Mac."))
+@@ -262,8 +262,8 @@
+                 Section { ForEach(some(.app)) { choice($0) } } header: { HQSectionLabel { Text(hqText("With a Plan You Have")) } }
+             }
+             if !some(.local).isEmpty {
+-                Section { ForEach(some(.local)) { choice($0) } } header: { HQSectionLabel { Text(hqText("On Your Mac")) } } footer: { HQSectionFooter {
+-                    Text(hqText("Models that run on your Mac itself."))
++                Section { ForEach(some(.local)) { choice($0) } } header: { HQSectionLabel { Text(hqText("On the Connected Computer")) } } footer: { HQSectionFooter {
++                    Text(hqText("These models run on the same computer as your Bots."))
+                 } }
+             }
+             if list.canChange {
+@@ -528,7 +528,7 @@
+                 .privacySensitive()
+                 .disabled(model.locked)
+         } footer: { HQSectionFooter {
+-            Text(HQMacWords.fill("Your Mac tries the key and keeps it there. This %@ never saves it.", DeviceWord.name))
++            Text(HQMacWords.fill("The computer running your Bots checks and saves the key. This %@ never saves it.", DeviceWord.name))
+         } }
+     }
+ 
+@@ -545,7 +545,7 @@
+     private func askRemove() {
+         guard let provider = model.provider else { return }
+         TextPrompt.confirm(title: HQMacWords.fill("Remove %@?", provider.name),
+-                           message: HQMacWords.fill("Its key is removed from your Mac. Bots that use %@ stop working until you add it again.", provider.name),
++                           message: HQMacWords.fill("HQ removes its key from the connected computer. Bots that use %@ stop working until you add it again.", provider.name),
+                            action: hqText("Remove"), from: here.page) {
+             Task {
+                 if await model.remove() {
+--- a/App/HQMac/HQMacAppsPages.swift
++++ b/App/HQMac/HQMacAppsPages.swift
+@@ -5,7 +5,7 @@
+ import UIKit
+ 
+ @MainActor enum HQMacAppsPages {
+-    static var keyStays: String { HQMacWords.fill("Your Mac tries the key and keeps it there. This %@ never saves it.", DeviceWord.name) }
++    static var keyStays: String { HQMacWords.fill("The computer running your Bots checks and saves the key. This %@ never saves it.", DeviceWord.name) }
+     static var asksFirst: String {
+         hqText("Bots ask before making changes unless you turn on Auto-approve all requests for a Bot with Full access.")
+     }

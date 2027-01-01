@@ -1,0 +1,10 @@
+{
+  "for": [
+    "mac",
+    "windows"
+  ],
+  "kind": "new",
+  "title": "Move one Bot to a dedicated computer",
+  "detail": "Choose a single Bot in Backup & recovery. The encrypted archive includes its chats, managed folder and paused schedules.",
+  "test": "Back up one of two Bots and restore to an empty installation. Check the chats and review the paused jobs before enabling them on one computer only."
+}

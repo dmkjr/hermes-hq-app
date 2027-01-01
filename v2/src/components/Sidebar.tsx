@@ -759,6 +759,7 @@ export const Sidebar = memo(function Sidebar({ narrow }: { narrow: boolean }) {
   const newMenu: Action[] = [
     ...(makesBots ? [{ label: uiText("New Bot"), icon: Shapes, hint: '⌥ ⇧ ⌘ N', disabled: readOnly, action: () => modal('new') }] :
       canOpenAgent(host, 'system', 'agentManager') ? [{label:uiText("Manage agents"),icon:Shapes,action:()=>openAgent('system','agentManager')}] : []),
+    ...(isHQ(host) ? [{ label: uiText('Import from Hermes'), icon: FolderInput, disabled: readOnly, action: () => modal('importHermes') }] : []),
     { label: uiText("Add Bots from gateways"), icon: Server, action: showLinkedBots },
     {
       label: main ? 'Chat with ' + bots.find(b => b.id === main)?.name : uiText("Chat with…"),

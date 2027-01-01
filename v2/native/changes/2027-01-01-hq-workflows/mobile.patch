@@ -1,0 +1,28 @@
+--- a/App/Pages/Jobs/JobsViewController.swift
++++ b/App/Pages/Jobs/JobsViewController.swift
+@@ -233,6 +233,8 @@
+         return button
+     }()
+ 
++    private lazy var workflowButton = HQWorkflowPage.button(self)
++
+     private func updateFilters() {
+         let bots = services?.bots ?? []
+         let title = ScopeMenu.title(scope: scope, bots: bots)
+@@ -240,6 +242,7 @@
+         statePicker.configuration?.title = jobFilter.rawValue + (selected ? title.map { " · " + $0 } ?? "" : "")
+         statePicker.accessibilityHint = title == nil ? "Filter jobs by status" : "Filter jobs by status or Bot"
+         inboxButton.isHidden = inboxStore?.supported != true
++        workflowButton.isHidden = store.workflowMac == nil
+         let unread = inboxStore?.unreadCount ?? 0
+         inboxButton.configuration?.title = unread > 0 ? "Inbox (\(unread))" : "Inbox"
+         inboxButton.configuration?.image = inboxItem.image
+@@ -291,7 +294,7 @@
+         statePicker.menu = UIMenu(children: [UIDeferredMenuElement.uncached { [weak self] complete in
+             complete(self?.filterActions() ?? [])
+         }])
+-        let filters = UIStackView(arrangedSubviews: [statePicker, UIView(), inboxButton])
++        let filters = UIStackView(arrangedSubviews: [statePicker, UIView(), workflowButton, inboxButton])
+         filters.spacing = 8
+         filters.alignment = .center
+         filters.translatesAutoresizingMaskIntoConstraints = false

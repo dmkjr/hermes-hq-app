@@ -12,7 +12,12 @@ import type { Files } from '../files'
 import type { SecureCipher } from '../privateRecord'
 import { MacCertificate, pinOf, type MacIdentity } from './certificate'
 import { projectFile, type ComposioQuery } from '../composio'
+import { InstalledAgents } from './installedAgent'
+import { HostChannels, type BeforeChannelChat, type ChannelTarget } from './channels'
 import { HostApps } from './apps'
+import { DirectApps } from './directApps'
+import { HostMcp, type McpOptions } from './mcp'
+import { HostAssistance } from './assistance'
 import { createHostBackup, HostBackupError, restoreHostBackup } from './backup'
 import { HostStore } from './store'
 import { Spending } from './spending'
@@ -23,14 +28,16 @@ import { createClaudeDriver } from './drivers/claude'
 import { createCodexDriver } from './drivers/codex'
 import { patientFetch } from './drivers/patient'
 import { eraseBots, hasBotData, type ConfirmErase } from './erase'
+import type { ConfirmFallbacks } from './fallbacks'
 import { HQHost } from './host'
+import { HermesImport } from './hermesImport'
 import { HostJobs } from './jobs'
 import { RemoteAccess, relayDomain, type RelayDial } from './remote'
 import { PhoneDoor, phonePort, type DoorDeps } from './listener'
 import { fullMethod, skillMethods } from './phoneBots'
 import { providerMethods, providersChanged } from './phoneProviders'
 import { PhonePush, pushMethod, type PhoneRelay } from './phonePush'
-import { addressesOf, Phones, type ConfirmPhone, type Interfaces } from './phones'
+import { addressesOf, dedicatedAddress, Phones, type ConfirmPhone, type Interfaces } from './phones'
 import { isPrivate, locate, nearSkills, realPlace, realRules, Refusal, visible, within, type Place, type Rules } from './policy'
 import { HostProviders } from './providers'
 import { recallTools } from './recall'
@@ -40,9 +47,9 @@ import { HostTiles } from './tiles'
 import { taskTools } from './taskTools'
 import { hostTools } from './tools'
 import { HostError, type Driver, type DriverRegistry, type HostDeps, type HostListener } from './types'
-import { hostWire } from './wire'
+import { hostWire, localPrincipal } from './wire'
 
-export type HQHostServiceDeps = {
+export type HQHostServiceDeps = McpOptions & {
   /** HQ's own data folder. The Bots' data goes in `hq-host` there. */
   root: string
   /** Where new Bots get their folder: `~/HQ/Bots`. */
@@ -61,6 +68,7 @@ export type HQHostServiceDeps = {
   showItemInFolder(folder: string): void
   /** Opens a page in this computer's browser. */
   openExternal?(url: string): Promise<void>
+  controls?: { tools: import('./types').ToolFactory; forget: NonNullable<HostDeps['forgetBrowser']> }
   macApps?: import('../macAccess').MacBridge
   macGoogle?: import('./googleApps').MacGoogle
   /** Where other apps say they keep their files. A test looks in its own home folder only. */
@@ -73,17 +81,21 @@ export type HQHostServiceDeps = {
   packaged?: boolean
   platform?: NodeJS.Platform
   fetch?: typeof fetch
+  beforeChannelChat?: BeforeChannelChat
   /** Tests bring their own. */
   apps?: () => Driver[]
   /** Makes a picture smaller for a phone. */
   shrink?: HostDeps['shrink']
-  /** Lets an iPhone or iPad use these Bots. Without it, and anywhere but on a Mac, phones aren't supported. */
+  /** Only the standalone service opts in. No renderer action can select this mode. */
+  dedicated?: boolean
+  /** Lets an iPhone or iPad use these Bots. */
   phones?: PhoneOptions
 }
 export type PhoneOptions = {
   /** Dialogs of the system's, which no window can answer. An aborted one closes by itself. */
   remoteDomain?: string
   relayDial?: RelayDial
+  chooseHermes?(name: string): Promise<string | undefined>
   confirm: ConfirmPhone
   confirmFull(name: string, signal?: AbortSignal): Promise<boolean>
   /** The rest is for tests. */
@@ -103,7 +115,7 @@ export type PhoneOptions = {
 }
 type Confirm = (name: string, autoApprove: boolean) => Promise<boolean>
 export type ConfirmChatModel = (question: { bot: string; model: string; label: string; detail: string }) => Promise<boolean>
-type Core = { host: HQHost; jobs: HostJobs; skills: HostSkills; files: BotFiles; apps: HostApps; tiles: HostTiles }
+type Core = { host: HQHost; installed: InstalledAgents; assistance: HostAssistance; jobs: HostJobs; skills: HostSkills; files: BotFiles; apps: HostApps; direct: DirectApps; mcp: HostMcp; tiles: HostTiles; channels: HostChannels }
 
 const lingerMs = 20_000
 const failed = 'HQ couldn’t do that. Try again.'
@@ -130,6 +142,7 @@ export class HQHostService {
   private readonly dir: string
   /** `~/HQ/Skills`, beside the Bots' folders. */
   private readonly skillsDir: string
+  private readonly hermes: HermesImport
   private readonly platform: NodeJS.Platform
   private core?: Core
   private started = false
@@ -164,6 +177,7 @@ export class HQHostService {
   constructor(private readonly deps: HQHostServiceDeps) {
     this.dir = join(deps.root, 'hq-host')
     this.skillsDir = join(dirname(deps.folders), 'Skills')
+    this.hermes = new HermesImport(this.dir, deps.folders)
     this.platform = deps.platform ?? process.platform
     this.loadPhoneServices()
   }
@@ -172,14 +186,14 @@ export class HQHostService {
     const { deps } = this
     this.identity = undefined
     this.certificate = new MacCertificate(join(this.dir, 'mac-certificate'), deps.cipher)
-    if (deps.phones && this.platform === 'darwin' && relayDomain(deps.phones.remoteDomain)) {
+    if (deps.phones && !deps.dedicated && this.platform === 'darwin' && relayDomain(deps.phones.remoteDomain)) {
       this.relay = new RemoteAccess(deps.phones.remoteDomain!, join(this.dir, 'remote'), deps.cipher,
         (stream) => {
           if (this.door && this.phones?.on) this.door.remote(stream)
           else stream.destroy()
         }, () => this.door?.changed(), deps.phones.relayDial)
     }
-    if (deps.phones && this.platform === 'darwin')
+    if (deps.phones && (this.platform === 'darwin' || (deps.dedicated && this.platform === 'linux')))
       this.phones = new Phones({
         path: join(this.dir, 'phones'), cipher: deps.cipher, now: deps.phones.now ?? Date.now, confirm: deps.phones.confirm,
         readOnly: deps.readOnly,
@@ -190,6 +204,7 @@ export class HQHostService {
           this.door?.drop(id)
           this.core?.host.forgetPhone(id)
           this.core?.apps.forgetPhone(id)
+          this.core?.direct.forgetPhone(id)
           // A future pairing must not inherit a removed phone's public route.
           if (this.relay && !this.phones?.list(() => false).length) {
             try { this.relay.enable(false) } catch { this.deps.log('remote', { ok: false }) }
@@ -204,8 +219,15 @@ export class HQHostService {
   /** When HQ opens: schedules and waiting messages go on, once a person turned these Bots on. */
   launch() {
     try {
-      if (this.deps.accounts.hq) this.begin()
+      if (!this.deps.accounts.hq) return
+      if (this.deps.dedicated) {
+        // A damaged service must fail before any queued message or job can run.
+        this.supported().list(() => false)
+        if (!this.providers().storage()) throw new HostError('UNAVAILABLE', 'Check the saved provider keys before restarting HQ.')
+      }
+      this.begin()
     } catch (error) {
+      if (this.deps.dedicated) throw error
       // Opening the window says what is wrong.
       this.deps.log('launch', { ok: false, error: kindOf(error) })
     }
@@ -217,8 +239,12 @@ export class HQHostService {
   /** HQ became read-only: replies end here, with the commands and apps behind them. */
   halt() {
     this.authorizing?.stop.abort()
+    this.core?.channels.stop()
     this.core?.host.stopAll()
     this.core?.apps.clear()
+    this.core?.installed.clear()
+    this.core?.direct.clear()
+    this.core?.mcp.clear()
     // Nobody new gets in, also not with a yes that comes later.
     this.phones?.cancelCodes(true)
     this.door?.changed()
@@ -226,6 +252,7 @@ export class HQHostService {
   /** Changes are allowed again, so what waited goes on without another request. */
   accessChanged() {
     this.core?.host.resume()
+    if (this.started) this.core?.channels.start()
     this.door?.changed()
   }
   /** This Mac goes to sleep. */
@@ -235,6 +262,7 @@ export class HQHostService {
   /** It is back. Phones can't know that their connection is dead, so they are made to dial again. */
   phoneWake() {
     this.core?.host.wake()
+    void this.core?.assistance.tick()
     this.door?.hangUp()
     if (this.door) void this.nameMac().then(() => this.door?.changed())
   }
@@ -295,8 +323,14 @@ export class HQHostService {
     await this.stop()
   }
   private async end() {
+    this.core?.channels.stop()
+    this.hermes.clear()
+    await this.core?.assistance.close()
     if (this.exporting) await this.exporting.catch(() => {})
     const { core, sources } = this
+    core?.installed.clear()
+    core?.direct.clear()
+    core?.mcp.clear()
     this.phones?.cancelCodes(true)
     await this.shutDoor()
     this.core = undefined
@@ -351,19 +385,45 @@ export class HQHostService {
       },
       close: () => providers.close(),
     }
-    const work = hostTools({ home: deps.home, dataDir: this.dir, env: deps.environment(), platform: this.platform, readOnly: deps.readOnly })
+    const work = hostTools({ folderOnly: deps.dedicated, home: deps.home, dataDir: this.dir, env: deps.environment(), platform: this.platform, readOnly: deps.readOnly })
     const host: HQHost = new HQHost({
-      dir: this.dir, folders: deps.folders, version: deps.version, drivers, readOnly: deps.readOnly, log: deps.log, awake: deps.awake, shrink: deps.shrink,
+      dir: this.dir, folders: deps.folders, folderOnly: deps.dedicated, version: deps.version, drivers, fallbackProviders: providers, readOnly: deps.readOnly, log: deps.log, awake: deps.awake, shrink: deps.shrink,
+      recipient: ({ provider, model }) => {
+        const { name, address, remote } = providers.recipient(provider, model)
+        const host = address && URL.parse(address)?.host
+        return { label: host && name !== host ? name + ' (' + host + ')' : name, address, remote }
+      },
       macName: () => this.mac.name,
       phone: (id) => (this.phones?.has(id) ? this.phones.asHost(id) : undefined),
-      tools: (context) => [...work(context), ...recallTools(context), ...skills.tools(context), ...jobs.tools(context), ...apps.tools(context), ...tiles.tools(context), ...taskTools(context, { tasks: host.tasks, store: host.store, now: Date.now, checkWritable: () => this.checkWritable() })],
+      tools: (context) => [...work(context), ...recallTools(context), ...skills.tools(context), ...jobs.tools(context), ...apps.tools(context), ...direct.tools(context), ...mcp.tools(context), ...installed.tools(context), ...(deps.controls?.tools(context) ?? []), ...tiles.tools(context), ...taskTools(context, { tasks: host.tasks, store: host.store, now: Date.now, checkWritable: () => this.checkWritable() })],
+      notionGrant: id => deps.dedicated ? undefined : direct.notionGrant(id),
+      notionRead: (bot, guard) => deps.dedicated ? undefined : direct.tools({ bot, guard }, true)[0],
+      forgetBrowser: deps.controls?.forget,
       skills: (bot) => skills.forBot(bot),
       copied: (from, to) => {
         skills.copyBot(from, to)
         apps.copyBot(from, to)
       },
     })
-    let jobs: HostJobs, skills: HostSkills, apps: HostApps, tiles: HostTiles
+    const installed: InstalledAgents = new InstalledAgents({
+      dir: this.dir, home: deps.home, cipher: deps.cipher, environment: deps.environment,
+      bot: id => host.store.getBot(id),
+      available: id => !deps.dedicated && !!deps.accounts.hq && !deps.readOnly() && !this.stopping && !this.closed &&
+        host.spending.allowsUnmetered(id),
+    })
+    const direct = new DirectApps({
+      dir: this.dir, cipher: deps.cipher, readOnly: deps.readOnly, openExternal: deps.openExternal, fetch: deps.fetch,
+      bot: (id) => host.store.getBot(id), changed: () => {
+        host.workflows.accessChanged()
+        host.runner.emit('hq.apps.changed', {})
+      },
+      tell: ({ phone }, name) => host.runner.emit('hq.access.changed', { kind: 'app', action: 'access', name,
+        phone: { id: phone.id, name: phone.name }, at: (deps.phones?.now ?? Date.now)() }),
+    })
+    let jobs: HostJobs, skills: HostSkills, apps: HostApps, mcp: HostMcp, tiles: HostTiles, assistance: HostAssistance
+    const channels = new HostChannels({ host, dir: this.dir, cipher: deps.cipher, readOnly: deps.readOnly,
+      fetch: deps.fetch, beforeChat: deps.beforeChannelChat })
+    channels.bindWorkflows()
     const files = new BotFiles({ store: host.store, home: deps.home, dataDir: this.dir, platform: this.platform, shrink: deps.shrink })
     try {
       jobs = new HostJobs({ db: host.store.db, runner: host.runner, readOnly: deps.readOnly })
@@ -382,9 +442,30 @@ export class HQHostService {
         changed: () => host.runner.emit('hq.apps.changed', {}),
         told: (what, { id, name }) => host.runner.emit('hq.access.changed', { ...what, kind: 'app', phone: { id, name }, at: (deps.phones?.now ?? Date.now)() }),
       })
+      mcp = new HostMcp({
+        dir: this.dir, db: host.store.db, bots: () => host.store.bots(), cipher: deps.cipher, home: deps.home,
+        environment: deps.environment, fetch: deps.fetch, confirmMcp: deps.confirmMcp, mcpProviders: deps.mcpProviders,
+        readOnly: () => deps.readOnly() || this.closed || !!this.stopping || !deps.accounts.hq,
+        changed: (by, event) => {
+          host.runner.emit('hq.apps.changed', {})
+          if (by && event) host.runner.emit('hq.access.changed', { ...event, kind: 'app',
+            phone: { id: by.phone.id, name: by.phone.name }, at: Date.now() })
+        },
+      })
+      if (!deps.dedicated) host.addMethods(mcp.methods)
       host.addMethods(jobs.methods)
+      if (this.phones && deps.phones?.chooseHermes) host.addMethods(this.hermes.phoneMethods(
+        { host, jobs }, deps.phones.chooseHermes, () => {
+          this.checkWritable()
+          if (!this.running || this.core?.host !== host || !this.deps.accounts.hq) throw gone()
+        }, value => this.draft(value),
+      ))
       host.addMethods(apps.methods)
+      if (!deps.dedicated) host.addMethods(direct.methods)
+      host.addMethods(channels.methods)
       host.addMethods(skillMethods(host, skills))
+      assistance = new HostAssistance({ host, skills, work, now: Date.now, readOnly: deps.readOnly,
+        log: () => deps.log('assistance', { ok: false }) })
       host.addMethods(files.methods)
       host.addMethods(usageMethods({ store: host.store, spending: host.spending, now: deps.phones?.now ?? Date.now, modelName: (id) => this.modelNames.get(id) }))
       host.addMethods(providerMethods(providers, {
@@ -407,7 +488,7 @@ export class HQHostService {
         host.addMethods(pushMethod((id, registration) => phones.setPush(id, registration), () => this.checkWritable(), deps.phones?.now))
         host.listen((event, payload) => push.receive(event, payload))
       }
-      host.addMethods(fullMethod({
+      if (!deps.dedicated) host.addMethods(fullMethod({
         cancel: (id) => { if (this.authorizing?.id === id) this.authorizing.stop.abort() },
         confirm: async (id, name) => {
           if (!deps.phones || this.authorizing || !this.supported().has(id)) return false
@@ -427,10 +508,17 @@ export class HQHostService {
         checkWritable: () => this.checkWritable(), emit: host.runner.emit, now: deps.phones?.now ?? Date.now,
       }))
       host.listen((event, payload) => {
+        if (event === 'agents.changed') {
+          channels.refresh()
+          installed.cancel(string(payload.agentId))
+        }
         if (event !== 'agents.changed' || payload.action !== 'deleted') return
         jobs.removeBot(string(payload.agentId))
         skills.removeBot(string(payload.agentId))
+        installed.remove(string(payload.agentId))
+        mcp.removeBot(string(payload.agentId))
         apps.removeBot(string(payload.agentId))
+        direct.removeBot(string(payload.agentId))
         tiles.removeBot(string(payload.agentId))
       })
       if (deps.events) host.listen(deps.events)
@@ -439,7 +527,7 @@ export class HQHostService {
       void host.close()
       throw error
     }
-    return (this.core = { host, jobs, skills, files, apps, tiles })
+    return (this.core = { host, jobs, skills, files, apps, direct, mcp, tiles, channels, assistance, installed })
   }
   /** Lets replies and schedules run. */
   private begin() {
@@ -447,6 +535,8 @@ export class HQHostService {
     if (!this.started) {
       core.host.start()
       core.jobs.start()
+      core.channels.start()
+      core.assistance.start()
       this.started = true
       void this.nameMac()
       // Nothing is read or made for people without a phone.
@@ -473,16 +563,46 @@ export class HQHostService {
       local: /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(local) ? local.toLowerCase() : '',
     }
   }
-  private addresses() {
+  private addresses(): HQPhones['addresses'] {
     const phones = this.deps.phones!
+    if (this.deps.dedicated) {
+      const address = dedicatedAddress((phones.interfaces ?? networkInterfaces)(), this.platform)
+      return address ? [{ address, kind: 'tailscale' }] : []
+    }
     return addressesOf(this.mac.local, (phones.interfaces ?? networkInterfaces)(), phones.loopback)
   }
+  /** Interface changes must never shift a dedicated listener onto another network. */
+  refreshDedicatedNetwork() {
+    if (!this.deps.dedicated || !this.running || !this.phones) return
+    if (this.door && this.door.dedicatedAddress !== this.addresses()[0]?.address) this.closeDoor()
+    if (!this.door && this.expecting()) return this.openDoor()
+  }
+
+  dedicatedPaired(id: string) {
+    return this.deps.dedicated && this.supported().redeemed(id)
+  }
+
+  /** Read only. Never probes a provider or opens an inactive account. */
+  dedicatedStatus() {
+    if (!this.deps.dedicated || !this.running || !this.core) throw invalid('Run Bots on this Mac first.')
+    const paired = this.supported().list(id => !!this.door?.here(id))
+    const bots = this.core.host.bots.list()
+    const needsProvider = bots.filter(({ model }) => !model || !this.providers().isSaved(model.provider)).length
+    return {
+      running: true, platform: this.platform, bots: bots.length, needsProvider, replying: this.working(),
+      schedules: this.core.jobs.summary(), network: this.addresses().length ? 'ready' : 'unavailable',
+      phones: paired.map(({ id, kind, added, here, seen }) => ({ id, kind, added, here, seen })),
+      access: !this.expecting() ? 'off' : this.doorProblem ? 'retrying' : this.door ? 'listening' : 'starting',
+    }
+  }
+
   /** What every phone is told about this Mac. */
   private phoneInfo() {
     const port = this.door?.port ?? phonePort
     return {
       macId: this.identity?.macId ?? '', macName: this.mac.name, readOnly: this.deps.readOnly(),
       routes: this.addresses().map(({ address }) => address + ':' + port),
+      ...(this.deps.dedicated ? { dedicated: this.platform } : {}),
       // Only a phone with a verified local pairing may learn the public route.
       ...(this.relay?.route ? { remote: this.relay.route } : {}),
     }
@@ -521,9 +641,14 @@ export class HQHostService {
         // Said here and not by `expecting`, as a list that can't be read is a problem to show.
         if (!phones.expected && !this.adding) return
         await this.nameMac()
+        const address = this.deps.dedicated ? this.addresses()[0]?.address : undefined
+        if (this.deps.dedicated && !address) throw new HostError('UNAVAILABLE', 'Turn on Tailscale on this computer and try again.')
         const now = options.now ?? Date.now
+        if (this.deps.dedicated && phones.list(() => false).length && !this.certificate.read())
+          throw new HostError('UNAVAILABLE', 'Check the saved phone certificate before restarting HQ.')
         this.identity = this.certificate.get(this.mac.local && this.mac.local + '.local', now())
         door = new PhoneDoor({
+          ...(address ? { dedicated: { address, platform: this.platform } } : {}),
           host: core.host, phones, identity: this.identity, port: options.port ?? phonePort, loopback: options.loopback, now,
           interfaces: options.interfaces ?? networkInterfaces, info: () => this.phoneInfo(), log: this.deps.log, limits: options.limits,
         })
@@ -606,10 +731,13 @@ export class HQHostService {
     const { door, identity } = this
     if (!door || !identity) throw new HostError('UNAVAILABLE', this.doorProblem ?? 'Phones are turned off. Try again.')
     const { macId, macName, routes } = this.phoneInfo()
+    if (this.deps.dedicated && (!routes.length || door.dedicatedAddress !== this.addresses()[0]?.address))
+      throw new HostError('UNAVAILABLE', 'Turn on Tailscale on this computer and try again.')
     if (!routes.length) throw new HostError('UNAVAILABLE', 'This Mac isn’t on a network. Connect it to your Wi-Fi and try again.')
     const host = routes[0].slice(0, routes[0].lastIndexOf(':'))
     const phoneCode = phones.addCode((bootstrapToken, expiresAtMs) => Buffer.from(JSON.stringify({
       url: 'wss://' + routes[0], host, port: door.port, tls: true, product: 'hq', macId, macName, routes,
+      ...(this.deps.dedicated ? { dedicated: this.platform } : {}),
       tlsFingerprint: pinOf(identity.cert), bootstrapToken, expiresAtMs,
     })).toString('base64url'))
     return { phoneCode, phones: await this.phoneList() }
@@ -678,7 +806,7 @@ export class HQHostService {
 
   /** `choose` opens the system's folder dialog. `confirm` asks, outside the window, whether this Bot may do everything. */
   async request(input: HQHostRequest, choose: () => Promise<string | undefined>, confirm: Confirm = async () => false,
-    confirmErase: ConfirmErase = async () => false): Promise<HQHostReply> {
+    confirmErase: ConfirmErase = async () => false, confirmFallbacks: ConfirmFallbacks = async () => false, owner = 'desktop'): Promise<HQHostReply> {
     const q = record(input) as HQHostRequest
     this.available()
     const exclusive = q.action === 'restoreBots' || q.action === 'erase'
@@ -687,7 +815,7 @@ export class HQHostService {
     this.maintenance = exclusive
     this.requests++
     try {
-      return await this.answer(q, choose, confirm, confirmErase)
+      return await this.answer(q, choose, confirm, confirmErase, confirmFallbacks, owner)
     } catch (error) {
       if (error instanceof HostError) throw error
       this.deps.log('window', { action: string(q.action).slice(0, 40), ok: false, error: kindOf(error) })
@@ -698,11 +826,15 @@ export class HQHostService {
       if (exclusive) this.maintenance = false
     }
   }
-  private async transfer(q: { action: 'backupBots' | 'restoreBots'; password: string }, choose: () => Promise<string | undefined>): Promise<HQHostReply> {
+  private async transfer(q: { action: 'backupBots' | 'restoreBots'; password: string; profile?: string }, choose: () => Promise<string | undefined>): Promise<HQHostReply> {
     this.checkWritable()
     if (typeof q.password !== 'string' || q.password.trim().length < 12 || q.password.length > 4096)
       throw new HostBackupError('PASSWORD')
     if (q.action === 'restoreBots' && (this.deps.accounts.hq || this.core)) throw new HostBackupError('EXISTS')
+    const profile = q.profile === undefined ? undefined : botID(q.profile)
+    if (profile && q.action !== 'backupBots') throw new HostBackupError('INVALID')
+    const selected = profile && this.on().host.store.getBot(profile)
+    if (profile && !selected) throw new HostBackupError('CHANGED')
     const file = await choose()
     if (!file || this.closed || this.stopping) return {}
     this.checkWritable()
@@ -712,7 +844,8 @@ export class HQHostService {
         (q.action === 'restoreBots' ? !this.deps.accounts.hq : !!this.deps.accounts.hq),
     }
     if (q.action === 'backupBots')
-      return { backup: await createHostBackup({ ...options, db: this.on().host.store.db }) }
+      return { backup: await createHostBackup({ ...options, db: this.on().host.store.db,
+        ...(selected && { single: { id: selected.id, order: selected.order } }) }) }
     if (this.deps.accounts.hq || this.core) throw new HostBackupError('EXISTS')
     await this.stop()
     const backup = await restoreHostBackup({ ...options, initialize(dir) {
@@ -726,8 +859,29 @@ export class HQHostService {
     } })
     return { backup }
   }
-  private async answer(q: HQHostRequest, choose: () => Promise<string | undefined>, confirm: Confirm, confirmErase: ConfirmErase): Promise<HQHostReply> {
+  private async answer(q: HQHostRequest, choose: () => Promise<string | undefined>, confirm: Confirm, confirmErase: ConfirmErase, confirmFallbacks: ConfirmFallbacks, owner: string): Promise<HQHostReply> {
     switch (q.action) {
+      case 'installedAgent':
+        return { installedAgent: this.on(false).installed.status(botID(q.profile)) }
+      case 'setInstalledAgent': {
+        const core = this.on()
+        return { installedAgent: await core.installed.configure(botID(q.profile), q.revision, q.argument, async () => {
+          const file = await choose()
+          if (this.core !== core || this.stopping || this.closed || !this.deps.accounts.hq) throw gone()
+          this.checkWritable()
+          return file
+        }) }
+      }
+      case 'directStatus':
+        return { direct: this.on(false).direct.status(botID(q.agentId)) }
+      case 'directChange':
+        return { direct: this.on(true).direct.change(q) }
+      case 'mcp':
+        return { mcp: await this.on(record(q.query).op !== 'list').mcp.request(q.query, undefined, owner) }
+      case 'channelStatus':
+        return { channels: this.on(false).channels.status() }
+      case 'channelChange':
+        return { channels: await this.on().channels.change(record(q.change)) }
       case 'backupBots':
         if (this.exporting) throw invalid('Wait for the Bot data transfer to finish.')
         return (this.exporting = this.transfer(q, choose).finally(() => { this.exporting = undefined }))
@@ -747,6 +901,13 @@ export class HQHostService {
           this.modelNames.clear()
           this.loadPhoneServices()
         }) }
+      }
+      case 'workflows': {
+        const methods = this.on(q.operation === 'change').host.workflows.methods
+        if (q.operation === 'list') return { workflows: { list: methods['hq.workflows.list'].run({}) } }
+        if (q.operation === 'get') return { workflows: { detail: methods['hq.workflows.get'].run(record(q.params)) } }
+        if (q.operation === 'change') return { workflows: { changed: methods['hq.workflows.change'].run(record(q.params)) } }
+        throw invalid('Check the workflow settings and try again.')
       }
       case 'phones':
         return { phones: await this.phoneList() }
@@ -810,11 +971,36 @@ export class HQHostService {
         await this.providers().disconnect(providerID(q.provider))
         this.providersChanged()
         return {}
+      case 'chooseHermes':
+        this.checkWritable()
+        return { hermesProfiles: await this.hermes.choose(owner, choose) }
+      case 'reviewHermes':
+        this.checkWritable()
+        return { hermesReview: await this.hermes.review(owner, q, this.core) }
       case 'start':
         // A second click joins the first.
-        return (this.starting ??= this.start(q.bot, confirm).finally(() => (this.starting = undefined)))
+        return (this.starting ??= this.start(q.bot, confirm, owner, q.hermes).finally(() => (this.starting = undefined)))
       case 'createBot':
+        if (q.hermes !== undefined) {
+          const make = await this.hermes.prepare(owner, q.hermes, this.on())
+          return this.made(make(this.on(), this.importDraft(q.bot)).id)
+        }
         return this.create(q.bot, confirm)
+      case 'fallbacks':
+        return { fallbacks: await this.on(false).host.fallbacks!.get(botID(q.profile)) }
+      case 'saveFallbacks': {
+        const { host } = this.on()
+        await host.fallbacks!.save(botID(q.profile), q.change, confirmFallbacks, () => {
+          if (this.on().host !== host) throw gone()
+        })
+        return {}
+      }
+      case 'team':
+      case 'teamMembers':
+      case 'teamStop': {
+        const method = q.action === 'team' ? 'hq.team.get' : q.action === 'teamMembers' ? 'hq.team.set' : 'hq.team.stop'
+        return { team: await this.on(q.action === 'teamMembers').host.request(method, q, localPrincipal) as HQHostReply['team'] }
+      }
       case 'bot':
         return this.made(botID(q.profile))
       case 'saveBot':
@@ -838,6 +1024,10 @@ export class HQHostService {
       case 'saveSpending':
         this.on().host.spending.save(q.revision, q.change)
         return {}
+      case 'assistance':
+        return { assistance: this.on(false).assistance.get(botID(q.profile)) }
+      case 'changeAssistance':
+        return { assistance: await this.on().assistance.change(botID(q.profile), q) }
       case 'skills':
         return { skills: await this.on(false).skills.list() }
       case 'skill':
@@ -871,9 +1061,19 @@ export class HQHostService {
     }
   }
 
+  /** Call on OAuth sign-in, account replacement or disconnect, not ordinary token refresh. */
+  mcpChanged() {
+    this.core?.mcp.clear()
+    this.core?.host.runner.emit('hq.apps.changed', {})
+  }
+
   /** Phones read their list again. */
   private providersChanged() {
     if (this.core) providersChanged(this.core.host.runner.emit)
+  }
+  /** Trusted workflow output, never exposed as a generic window or phone method. */
+  sendChannel(target: ChannelTarget, text: string) {
+    return this.on().channels.send(target, text)
   }
   /** Connect Apps, in a window. */
   composio(q: ComposioQuery) {
@@ -916,26 +1116,37 @@ export class HQHostService {
     if (draft.access === 'full') await this.full(draft.name, confirm, draft.autoApprove)
     return this.made(this.on().host.bots.create(draft).id)
   }
-  private async start(draft: unknown, confirm: Confirm): Promise<HQHostReply> {
+  private importDraft(value: unknown) {
+    const { name, model } = record(value)
+    return this.draft({ name, model })
+  }
+  private async start(draft: unknown, confirm: Confirm, owner: string, hermes?: unknown): Promise<HQHostReply> {
     const { accounts } = this.deps
+    if (hermes !== undefined) {
+      this.checkWritable()
+      draft = this.importDraft(draft)
+    }
+    const make = hermes === undefined ? undefined : await this.hermes.prepare(owner, hermes, this.core)
+    const create = (core: Core, value: HQBotDraft) => make ? make(core, value) : core.host.bots.create(value)
     if (record(draft).access === 'full') await this.full(string(record(draft).name), confirm, record(draft).autoApprove === true)
     const before = accounts.hq
     if (before) {
-      const { host } = this.begin()
-      const profile = host.bots.list().length ? undefined : host.bots.create(this.draft(draft)).id
+      const core = this.begin()
+      const profile = !make && core.host.bots.list().length ? undefined : create(core, this.draft(draft)).id
       // Opening them again is a choice, like opening any gateway.
       accounts.select(before)
       return { gateway: before, ...(profile ? { profile } : {}) }
     }
     if (this.deps.readOnly()) throw this.readOnly()
     accounts.prepareSignIn()
-    const { host } = this.open()
+    const core = this.open()
+    const { host } = core
     // Without a draft, Bots left from before simply come back.
     const next = draft === undefined && host.bots.list().length ? undefined : this.draft(draft)
     const active = accounts.list().active
     const gateway = accounts.addHQ()
     try {
-      const profile = next && host.bots.create(next).id
+      const profile = next && create(core, next).id
       this.begin()
       return { gateway, ...(profile ? { profile } : {}) }
     } catch (error) {

@@ -46,6 +46,21 @@ test('the tools are split between work and HQ', (t) => {
   for (const tool of tools) assert.equal(tool.inputSchema.type, 'object')
 })
 
+test('dedicated file tools stay inside the Bot folder even with a willing approver', posix, async t => {
+  const b = bench(t, 'folder', 'once', { folderOnly: true })
+  assert.equal(b.tools.some(tool => tool.name === 'run_command'), false)
+  assert.match((await b.run('write_file', { path: 'notes.txt', content: 'garden' })).text, /Created/)
+  const outside = path.join(b.home, 'private.txt')
+  writeFileSync(outside, 'orchard')
+  symlinkSync(outside, b.file('link'))
+  for (const file of [outside, '../private.txt', 'link']) {
+    assert.equal((await b.run('read_file', { path: file })).error, true)
+    assert.equal((await b.run('write_file', { path: file, content: 'violets' })).error, true)
+  }
+  assert.equal(readFileSync(outside, 'utf8'), 'orchard')
+  assert.deepEqual(b.asks, [])
+})
+
 describe('files', () => {
   test('reads lines, long files, pictures and nothing else', async (t) => {
     const b = bench(t)

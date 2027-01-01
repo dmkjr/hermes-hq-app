@@ -145,6 +145,29 @@ function fixture(t: TestContext) {
   }
 }
 
+test('a single Bot transfer excludes other chats and shared files, retains attachments and pauses its jobs', async t => {
+  const { source, target, db } = fixture(t)
+  db.prepare('INSERT INTO chats(sid,bot,named_by) VALUES(?,?,?)').run('agent:ivy:main', 'ivy', '')
+  db.prepare('INSERT INTO messages(sid,seq,run,text,data) VALUES(?,?,?,?,?)').run('agent:ivy:main', 1, 'ivy-private', 'Orchids', '{}')
+  db.exec("INSERT INTO hq_jobs(id,bot,config,enabled,next) VALUES('dinner','ivy','{}',1,20)")
+  const order = Number(db.prepare("SELECT ord FROM bots WHERE id='otto'").get()!.ord)
+  await assert.rejects(createHostBackup({ ...source, single: { id: 'otto', order: order + 1 } }), isError('CHANGED'))
+  const saved = await createHostBackup({ ...source, single: { id: 'otto', order } })
+  assert.deepEqual([saved.bots, saved.chats, saved.messages, saved.schedules], [1, 1, 2, 1])
+  assert.deepEqual(await restoreHostBackup(target), saved)
+  const restored = new DatabaseSync(join(target.dir, 'host.db'))
+  try {
+    assert.deepEqual(restored.prepare('SELECT id FROM bots').all().map(r => r.id), ['otto'])
+    assert.deepEqual(restored.prepare('SELECT id,enabled FROM hq_jobs').all().map(r => [r.id, r.enabled]), [['morning', 0]])
+    assert.equal(restored.prepare('SELECT * FROM settings').get(), undefined)
+    assert.equal(restored.prepare("SELECT * FROM messages WHERE text='Orchids'").get(), undefined)
+    assert.deepEqual(fs.readdirSync(target.folders), ['otto'])
+    assert.ok(fs.existsSync(join(target.folders, 'otto', attachment)))
+    assert.ok(!fs.existsSync(join(target.dir, unread)))
+    assert.equal(db.prepare("SELECT enabled FROM hq_jobs WHERE id='morning'").get()?.enabled, 1)
+  } finally { restored.close() }
+})
+
 test('online WAL snapshot restores chats, attachments, job history and managed files into a fresh local schema', async (t) => {
   const { dir, dest, file, db, source, target } = fixture(t)
   assert.ok(fs.statSync(join(dir, 'host.db-wal')).size)

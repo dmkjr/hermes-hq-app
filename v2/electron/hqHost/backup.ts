@@ -32,6 +32,8 @@ export type HostBackupOptions = HostLocations & {
   /** 12–4,096 characters. Whitespace is significant, including at either end. */
   password: string
   schema?: HostBackupSchema
+  /** Export selection, resolved by the main process before the file dialog opens. */
+  single?: { id: string; order: number }
   allowed?(): boolean
 }
 
@@ -65,7 +67,7 @@ const discard = (path: string) => rm(path, { recursive: true, force: true, maxRe
 
 async function writeArchive(path: string, options: HostBackupOptions, copy: DatabaseSync) {
   const { dir, folders, password, schema = {} } = options
-  const { header, managed } = sourceHeader(copy, folders, schema)
+  const { header, managed } = sourceHeader(copy, folders, schema, options.single)
   const handle = await open(path, 'wx', 0o600)
   try {
     const writer = await BackupWriter.start(handle, password)
@@ -76,6 +78,7 @@ async function writeArchive(path: string, options: HostBackupOptions, copy: Data
         { dir: localPath(dir), folders: localPath(folders) },
         header.ids,
         managed,
+        !!options.single,
       )
       const rows = await writeTables(copy, writer, {
         dir,
@@ -83,6 +86,7 @@ async function writeArchive(path: string, options: HostBackupOptions, copy: Data
         header,
         schema,
         attachments: files.attachments,
+        single: options.single,
       })
       await writer.finish()
       return {

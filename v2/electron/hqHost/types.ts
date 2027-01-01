@@ -27,6 +27,8 @@ export type HostMessage = {
   text: string
   /** User rows: the reply that took this message up while it was working. */
   joined?: string
+  /** User rows only. Kept here so edits and deletion remove the associated reports too. */
+  teamWork?: { team: string; tasks: import('../../src/shared/hqTeam').HQAssignment[] }
   /** User rows: the reply read an older chat that holds text from web pages. */
   web?: true
   /** The same for text from a connected app. */
@@ -45,7 +47,7 @@ export type HostMessage = {
   /** Why an assistant row ends early. */
   ended?: 'stopped' | 'failed' | 'interrupted'
 }
-export type HostFile = { name: string; mime: string; path: string; size: number; image: boolean }
+export type HostFile = { name: string; mime: string; path: string; size: number; image: boolean; teamDigest?: string }
 export type HostUsage = { input: number; output: number; cached?: number; reasoning?: number; cost?: number; context?: number }
 
 // ------------------------------------------------------------------- Drivers
@@ -64,7 +66,7 @@ export type ToolResult = { text: string; error?: boolean; images?: { mime: strin
 
 /** What a driver shows the person before an action it runs itself. */
 export type ApprovalAsk = {
-  kind: 'command' | 'files' | 'tool' | 'access'
+  kind: 'command' | 'files' | 'tool' | 'access' | 'control'
   title: string
   /** Everything the decision covers. Shown in full, never shortened. */
   detail: string
@@ -77,8 +79,10 @@ export type ApprovalAsk = {
    * `tool:<name>`. Leave it out when the answer cannot be remembered. The guard keeps the answers.
    */
   remember?: string
-  /** Cannot use a remembered chat answer. Only explicit Bot auto-approval can handle it automatically. */
+  /** Cannot use a remembered chat answer. Control requests also bypass Bot auto-approval. */
   always?: true
+  /** A transfer to another Bot always needs a fresh human decision for both Bots. */
+  specialist?: string
 }
 /**
  * `deny` is a person's no. `expired` means nobody answered in time, and `stopped` that the reply ended or HQ became
@@ -136,12 +140,20 @@ export type DriverFailure = {
   message: string
   /** True when no text or tool ran, so the same message may be sent again. */
   clean?: boolean
+  /** Only an explicit, pre-stream HTTP rejection can send the message to another account. */
+  fallback?: true
 }
 
 /** Where HQ keeps skills, and the folders of those one Bot may read. Nothing in `root` is ever written without a question. */
 export type SkillPlaces = { root: string; folders: string[] }
 
 export type RunInput = {
+  /** Checked after admission and immediately before every fallback request, including summaries. */
+  allowRequest?: () => boolean
+  /** Do not spend a retry on a rejected model when a reviewed alternative is next. */
+  hasFallback?: boolean
+  /** A specialist works from supplied text, without built-in app tools or other agents. */
+  textOnly?: boolean
   /** Direct APIs call this before every paid request, including retries. App drivers are metered per reply. */
   beginRequest?: (signal: AbortSignal) => Promise<(usage?: HostUsage | 'rejected') => void>
   run: string
@@ -210,6 +222,8 @@ export interface DriverRegistry {
 /** Where text may come from. It stays with what a Bot saves and goes along to whoever reads that. */
 export type Origin = { web?: boolean; apps?: boolean }
 export type ToolContext = {
+  /** Only a live, unscheduled reply. Ends on Stop, sleep or completion. */
+  interactive?: { sessionId: string; name: string; signal: AbortSignal }
   bot: string
   sid: string
   run: string
@@ -264,9 +278,15 @@ export type HostDeps = {
   dir: string
   /** Where new Bots get their folder: `~/HQ/Bots`. */
   folders: string
+  folderOnly?: boolean
   version: string
   drivers: DriverRegistry
+  fallbackProviders?: import('./providers').HostProviders
+  recipient?(choice: HQModelChoice): { label: string; address?: string; remote?: boolean }
   tools: ToolFactory
+  notionGrant?(id: string): string | undefined
+  notionRead?(id: string, guard: RunGuard): HostTool | undefined
+  forgetBrowser?(bot: string, sid: string, sessionId: string): void
   /** What one Bot is told about its skills, read again for every message. */
   skills?: (bot: string) => Promise<{ text: string; places: SkillPlaces }>
   /** A Bot was copied. Part of the same save, so a failure leaves no copy. */

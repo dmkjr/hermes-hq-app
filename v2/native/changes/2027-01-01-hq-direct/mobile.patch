@@ -1,0 +1,35 @@
+diff --git a/App/ConnectApps/ConnectAppsViews.swift b/App/ConnectApps/ConnectAppsViews.swift
+--- a/App/ConnectApps/ConnectAppsViews.swift
++++ b/App/ConnectApps/ConnectAppsViews.swift
+@@ -291,6 +291,7 @@
+                     }
+                 }
+                 .id("connect-apps.directory.top")
++                HQMacDirectApps(model: model, query: query)
+                 if popular && !searching { HQMacLocalApps(model: model) }
+                 Section {
+                     ForEach(visibleApps) { app in
+@@ -607,6 +608,7 @@
+         let choice = CatalogChoice(request: request, first: ready ? shown.first : nil)
+         ScrollViewReader { proxy in
+             List {
++                HQMacDirectApps(model: model, query: search)
+                 if browsing {
+                     results(shown, current: current, query: query)
+                         .id("connect-apps.home.top")
+diff --git a/HermesKit/HQMac/HQMacApps.swift b/HermesKit/HQMac/HQMacApps.swift
+--- a/HermesKit/HQMac/HQMacApps.swift
++++ b/HermesKit/HQMac/HQMacApps.swift
+@@ -165,6 +165,12 @@
+         let more = method == "hq.apps.permission" ? params["mode"]?.string != "off" : params["on"]?.bool == true
+         if more { return try await confirmed(method, prove(method), params) }
+         return try await mac.call(method, params, within: .seconds(60))
++    }
++
++    func changeDirect(_ params: [String: JSONValue]) async throws -> JSONValue {
++        let method = "hq.direct.change"
++        guard mac.changes(method) else { throw mac.misread }
++        return try await confirmed(method, prove(method), params)
+     }
+ 
+     // MARK: Saying yes

@@ -1,3 +1,4 @@
+import { fallbackChanged } from '../../../src/shared/hqFallbacks'
 import { randomUUID } from 'node:crypto'
 import { readFile, stat } from 'node:fs/promises'
 import type { HQModel, HQProvider, HQProviderID } from '../../../src/shared/hqHost'
@@ -183,6 +184,17 @@ export function failureOf(problem: ProviderProblem, name: string, local: boolean
   if (status === undefined || status >= 500 || /overloaded|server_error|api_error|timeout/.test(known))
     return fail('provider', `${name} is having trouble right now. Try again in a few minutes.`)
   return fail('provider', `${name} couldn’t use this request. Try another model.`)
+}
+
+// A transport failure, an error in a successful stream, or an account/policy refusal never authorizes a handoff.
+function rejectedModel(problem: ProviderProblem, failure: DriverFailure) {
+  if (problem.kind !== 'http') return false
+  const { status, type, code, detail } = problem.info
+  if (/quota|billing|budget|credit|spend|payment|plan.limit|permission|authenticat|access.denied|policy|moderat|safety/i.test([type, code, detail].join(' '))) return false
+  if (failure.code === 'rateLimit') return status === 429
+  if (failure.code === 'badModel') return status === 404 || (status === 400 && code === 'model_not_found')
+  return failure.code === 'provider' && (status === 503 || status === 529 ||
+    (status === 400 && (code === 'model_unavailable' || type === 'model_unavailable')))
 }
 
 function mayRetry(problem: ProviderProblem): boolean {
@@ -491,6 +503,7 @@ class Run {
   private open = true
   /** Something was shown or run, so sending the message again could repeat it. */
   private touched = false
+  private uncertain = false
   private readonly total: HostUsage = { input: 0, output: 0 }
   private readonly ids = new Set<string>()
   private turns: Turn[] = []
@@ -519,6 +532,8 @@ class Run {
       return await this.loop()
     } catch (error) {
       if (this.signal.aborted) return { reason: 'stopped' }
+      if (error instanceof HostError && error.code === 'CONFLICT')
+        return { reason: 'failed', error: { code: 'badModel', message: fallbackChanged, clean: !this.touched } }
       if (error instanceof HostError && error.code === 'BUDGET')
         return { reason: 'failed', error: { code: 'billing', message: error.message, clean: !this.touched } }
       const { name, kind } = this.shared.options
@@ -526,7 +541,8 @@ class Run {
         error instanceof ProviderProblem
           ? failureOf(error, name, kind === 'local')
           : { code: 'unknown' as const, message: 'Something went wrong while answering. Try again.' }
-      return { reason: 'failed', error: { ...failure, clean: !this.touched } }
+      const fallback = !this.uncertain && !this.touched && error instanceof ProviderProblem && rejectedModel(error, failure)
+      return { reason: 'failed', error: { ...failure, clean: !this.touched, ...(fallback && { fallback: true }) } }
     } finally {
       this.open = false
     }
@@ -555,6 +571,8 @@ class Run {
     for (let step = 0; step < this.limits.steps; step++) {
       const answer = await this.ask()
       if (signal.aborted) return { reason: 'stopped' }
+      // Even a discarded answer proves the server accepted the message.
+      this.uncertain = true
       this.count(answer.usage)
       if (answer.stop === 'refused')
         return {
@@ -683,6 +701,8 @@ class Run {
           finish?.('rejected')
           this.signal.throwIfAborted()
         }
+        // A key can be replaced, or consent withdrawn, while waiting for another Bot's spending slot.
+        if (this.input.allowRequest && !this.input.allowRequest()) throw new HostError('CONFLICT', fallbackChanged)
         const answer = await this.request(() => {
           shown = true
           this.touched = true
@@ -694,8 +714,12 @@ class Run {
       } catch (error) {
         // A refusal before streaming is free. A timeout, server failure or broken stream may still have cost money.
         const status = error instanceof ProviderProblem && error.kind === 'http' ? error.info.status : undefined
-        finish?.(status && status >= 400 && status < 500 && status !== 408 ? 'rejected' : undefined)
+        const rejected = (status && status >= 400 && status < 500 && status !== 408) || (error instanceof HostError && error.code === 'CONFLICT')
+        finish?.(rejected ? 'rejected' : undefined)
         if (this.signal.aborted || !(error instanceof ProviderProblem) || shown) throw error
+        const unavailable = rejectedModel(error, failureOf(error, '', false))
+        if (unavailable && this.input.hasFallback && !this.touched && !this.uncertain) throw error
+        if (!rejected && !unavailable) this.uncertain = true
         if (await this.adjust(error)) continue
         if (!mayRetry(error) || tries >= this.limits.retries) throw error
         const wait = error.info.wait ?? Math.min(20_000, 1000 * 2 ** tries) * (0.75 + Math.random() / 2)

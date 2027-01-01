@@ -143,11 +143,33 @@ extension PhoneDock {
             // Each action identifies its provider before a key or sign-in is requested.
             XCTAssertTrue(all["connect-apps.list"].firstMatch.waitForExistence(timeout: 10))
             XCTAssertFalse(app.secureTextFields["connect-apps.key"].firstMatch.exists)
+            // Popular can be below the visible rows. Search the full directory for both Calendar routes.
+            let gmail = app.buttons["app-manage-nous-gmail"].firstMatch
+            XCTAssertTrue(gmail.waitForExistence(timeout: 6))
+            let search = app.textViews["connect-apps.search.field"].firstMatch
+            tap(search)
+            search.typeText("Google Calendar")
+            // The fixture offers Calendar directly and through Composio. The direct route comes first.
+            let direct = app.buttons["app-connect-hermes-googlecalendar"].firstMatch
+            XCTAssertTrue(direct.waitForExistence(timeout: 6))
+            XCTAssertEqual(direct.label, "Connect Google Calendar via Bot server")
+            XCTAssertGreaterThanOrEqual(direct.frame.height, 28)
+            tap(app.buttons["app-row-hermes-googlecalendar"].firstMatch)
+            let alternate = app.buttons["app-other-composio-googlecalendar"].firstMatch
+            XCTAssertTrue(alternate.waitForExistence(timeout: 6))
+            if !alternate.isHittable { app.swipeUp(velocity: .slow) }
+            tap(alternate)
             let connect = app.buttons["app-connect-composio-googlecalendar"].firstMatch
             XCTAssertTrue(connect.waitForExistence(timeout: 6))
             XCTAssertEqual(connect.label, "Set up Google Calendar via Composio")
-            XCTAssertTrue(app.buttons["app-manage-nous-gmail"].firstMatch.exists)
             XCTAssertGreaterThanOrEqual(connect.frame.height, 28)
+            back()
+            XCTAssertTrue(alternate.waitForExistence(timeout: 6))
+            back()
+            XCTAssertTrue(direct.waitForExistence(timeout: 6))
+            XCTAssertEqual(search.value as? String, "Google Calendar")
+            tap(app.buttons["connect-apps.search.cancel"].firstMatch)
+            XCTAssertTrue(gmail.waitForExistence(timeout: 6))
             tap(app.buttons["connect-apps.options"].firstMatch)
             let servers = app.buttons["Servers and Connectors"].firstMatch
             XCTAssertTrue(servers.waitForExistence(timeout: 6))

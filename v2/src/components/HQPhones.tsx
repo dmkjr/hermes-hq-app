@@ -273,7 +273,7 @@ function AddPhone({ close }: { close: () => void }) {
           <p role="alert">{uiText(words[now])}</p>
         ) : (
           <>
-            <p>{uiText('In HQ on your iPhone or iPad, choose Use Bots from my Mac, then Scan the Code.')}</p>
+            <p>{uiText('In HQ on your iPhone or iPad, choose Use Bots from a Mac or server, then Scan the Code.')}</p>
             <div className="hq-phone-qr">
               {code ? <QRCodeSVG ref={sharp} value={code.code} level="L" marginSize={4} title={uiText('Code for your iPhone or iPad')} /> : <Spinner />}
             </div>

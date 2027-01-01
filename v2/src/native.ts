@@ -30,7 +30,7 @@ export const nativeTools = {
   'plugin-page.hermes-hq-gbrain': Globe,
 }
 export type NativeTool = keyof typeof nativeTools
-export const connectorAliases = 'Apps & Integrations apps and integrations built-in connectors add connectors Notion Slack Gmail calendar'
+export const connectorAliases = 'Apps & Integrations apps and integrations built-in connectors add connectors Notion Slack Gmail calendar Telegram Discord WhatsApp messaging'
 // Search for actions by their names in Workspace. The only value passed to
 // the helper is the owning destination, never a command or the search text.
 export const workspaceAliases: Readonly<Partial<Record<string, string>>> = {

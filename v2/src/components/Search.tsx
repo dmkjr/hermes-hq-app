@@ -267,6 +267,11 @@ export const Search = memo(function Search({ profile }: { profile?: Bot }) {
             icon: <GroupFace bot={active} size={28} />,
             action: () => modal('editFace', active.id),
           })
+        if (hq && matchWords('Check-ins & learning proactive reminders quiet hours automatic skill suggestions ' + uiText('Check-ins & learning'), q))
+          hits.push({
+            section: 'Actions', name: uiText('Check-ins & learning'), detail: active.name,
+            icon: <GroupFace bot={active} size={28} />, action: () => modal('hqAssistance', active.id),
+          })
         if (matchWords('Bot Info manage Bot profile', q))
           hits.push({
             section: 'Actions',
@@ -353,11 +358,12 @@ export const Search = memo(function Search({ profile }: { profile?: Bot }) {
         const { label, icon } = destinations[id]
         const Icon = pinIcon(id, icon)
         const own = hq && (id === 'files' || id === 'memory' || id === 'skills' || id === 'tiles') ? hqWork[id] : undefined
-        const detail = own ? own.detail : openClaw && id === 'projects' ? 'Project repositories'
+        const detail = hq && id === 'jobs' ? uiText('Schedules and workflows')
+          : own ? own.detail : openClaw && id === 'projects' ? 'Project repositories'
           : remote && id === 'files' ? 'Chat attachments' : destinations[id].detail
         // Specific OpenClaw queries such as “Scheduled jobs” still open their
         // named quick view. “Jobs” opens the shared workspace destination.
-        if (matchWords(uiText(label) + ' ' + (hq ? label + ' ' + detail + ' ' + (own?.aliases ?? '') : openClaw ? 'OpenClaw Open Claw ' + label : 'Hermes ' + label + ' ' + detail), q))
+        if (matchWords(uiText(label) + ' ' + (hq ? label + ' ' + detail + ' ' + (own?.aliases ?? (id === 'jobs' ? 'workflows cron webhook routines' : '')) : openClaw ? 'OpenClaw Open Claw ' + label : 'Hermes ' + label + ' ' + detail), q))
           hits.push({
             section: 'Workspace',
             name: label,
@@ -382,7 +388,7 @@ export const Search = memo(function Search({ profile }: { profile?: Bot }) {
         const { label, icon } = railItem(id)
         const section = clawPlaces[id]
         const aliases = section ? clawSearchText(section, host?.clawCatalogs?.skillSearch)
-          : id === 'connect-apps' && isHQ(host) ? connectorAliases : workspaceAliases[id]
+          : id === 'connect-apps' && isHQ(host) ? [connectorAliases, 'MCP servers stdio Streamable HTTP', uiText('MCP servers')].join(' ') : workspaceAliases[id]
         const action = id === 'connect-apps' ? uiText('Add connector') : ''
         if (!matchWords([label, uiText(label), 'Marketplace', heading, aliases, action].join(' '), q)) continue
         const Icon = pinIcon(id, icon)
@@ -470,6 +476,7 @@ export const Search = memo(function Search({ profile }: { profile?: Bot }) {
           ? { section: 'Actions', name: 'New Agent', pinLabel: 'New Bot', aliases: 'New Bot create agent add bot profile', icon: <Plus />,
               action: () => { openAgent('system', 'agentManager', target); set({ startForm: 'agent' }) } }
           : { section: 'Actions', name: 'New Bot', aliases: 'New Agent create bot profile', icon: <Plus />, action: () => modal('new') },
+        ...(hq && !host?.readOnly ? [{ section: 'Actions', name: 'Import from Hermes', aliases: 'migrate profile transfer bot ' + uiText('Import from Hermes'), icon: <Plus />, action: () => modal('importHermes') }] : []),
         ...(!host?.readOnly && railAvailable('board', host) ? [{
           section: 'Actions', name: 'New Kanban Task', aliases: 'new kanban card add task', icon: <Plus />,
           action: () => guardWorkspace(() => {

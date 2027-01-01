@@ -1,0 +1,10 @@
+--- a/App/HQMac/HQMacBotEditor.swift
++++ b/App/HQMac/HQMacBotEditor.swift
+@@ -410,6 +410,7 @@
+                     .foregroundStyle(Color.hqLabel)
+                     .disabled(model.barred)
+                     .accessibilityIdentifier("hq-bot.name")
++                if model.isNew { HQMacBotDescription(model: model) }
+             } header: { HQSectionLabel { Text(hqText("Name")) } }
+             Section {
+                 Button(action: chooseModel) {

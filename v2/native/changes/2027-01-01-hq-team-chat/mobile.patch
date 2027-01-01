@@ -1,0 +1,10 @@
+--- a/App/Chat/Menus/ChatMenus.swift
++++ b/App/Chat/Menus/ChatMenus.swift
+@@ -169,6 +169,7 @@
+                 }
+                 #endif
+                 if hqMac?.viewOnlyReason == nil, let row = modelRow() { out.append(row) }   // [hq-mac]
++                if !isTaskChat, let item = HQTeamPage.action(screen, offline: offline) { out.append(item) }
+             case .tools:
+                 out += toolRows()
+                 if let live, !live.account.isOpenClaw, !(session is ChatRoomSurface) {

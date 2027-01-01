@@ -36,7 +36,11 @@ import type { Bot, Thread } from '../shared/types'
 import { current, editBot, get, loadRoster, modal, openAgent, removeBot, selectBot, setDraft, toast, useHQ } from '../store'
 import { Field } from './GatewaySignIn'
 import { HQBackup, backupSummary } from './HQBackup'
+import { HQBotDescription } from './HQBotDescription'
+import { InstalledAgentRow } from './InstalledAgentRow'
+import { HQFallbackRow } from './HQFallbacks'
 import { HQErase } from './HQErase'
+import { HermesImportPanel, readyToImport, type HermesDraft } from './HermesImport'
 import { ChatStarters } from './ModelReadiness'
 import { Dialog, Feedback, Row, Section, Select, Spinner, Toggle, useResource } from './ui'
 import '../gateways.css'
@@ -784,7 +788,9 @@ function BotFields({
   change,
   providers,
   sharing,
+  creating,
   first,
+  importing,
   disabled,
   fail,
 }: {
@@ -792,7 +798,9 @@ function BotFields({
   change: (next: Partial<Fields>) => void
   providers: HQProvider[]
   sharing: ReactNode
+  creating?: boolean
   first?: boolean
+  importing?: boolean
   disabled?: boolean
   fail: (message: string) => void
 }) {
@@ -839,13 +847,15 @@ function BotFields({
     <div className="hq-bot-fields">
       <Field label={uiText('Name')} value={value.name} change={(name) => change({ name })} maxLength={80}
         placeholder={uiText('My Bot')} disabled={disabled} data-focus />
+      {creating && <HQBotDescription disabled={disabled} replacing={!!value.name || !!value.instructions}
+        apply={(draft) => { change(draft); expand(true) }} />}
       <ModelFields providers={providers} value={value.model} change={(model) => change({ model })} disabled={disabled} />
       {sharing}
-      <AccessChoices value={value} change={change} disabled={disabled} />
+      {!importing && <AccessChoices value={value} change={change} disabled={disabled} />}
       {value.model?.provider === 'codex' && platform && platform !== 'darwin' && value.access !== 'full' && (
         <p className="hint">{uiText('On this computer, Codex can read any file you can read without asking.')}</p>
       )}
-      {first ? (
+      {importing ? null : first ? (
         <details className="gateway-assist" open={showOptions} onToggle={(e) => expand(e.currentTarget.open)}>
           <summary>{uiText('Instructions and folder (optional)')}</summary>
           {options}
@@ -867,12 +877,14 @@ const complete = (fields: Fields) => !!fields.name.trim() && !!fields.model?.pro
  */
 export function HQSetup({
   create = false,
+  importing = false,
   initialError = '',
   cancel,
   close,
 }: {
   /** New Bot in a window that already runs Bots here. */
   create?: boolean
+  importing?: boolean
   initialError?: string
   cancel: () => void
   close: () => void
@@ -887,14 +899,22 @@ export function HQSetup({
   const readOnly = useHQ((s) => create && !!s.host?.readOnly)
   const slot = create ? 'next' : 'first'
   const [fields, edit] = useState<Fields>(() => kept[slot] ?? blank)
+  const [migration, migrate] = useState<HermesDraft | undefined>(importing ? { name: '' } : undefined)
+  const shown = migration ? { ...blank, name: migration.name, model: fields.model } : fields
+  const ready = complete(shown) && (!migration || readyToImport(migration))
   useEffect(() => {
     // Reopening an unfinished draft must never carry forward an unconfirmed opt-in.
     kept[slot] = fields.autoApprove ? { ...fields, access: 'ask', autoApprove: false } : fields
   }, [fields])
   const [error, fail] = useState(initialError)
   const sharing = useModelSharing(result, busy || readOnly, step === 'bot' ? fields.model : undefined)
+  useEffect(() => { sharing.reset() }, [!!migration, migration?.review?.revision])
   const body = useRef<HTMLDivElement>(null)
   const change = (next: Partial<Fields>) => edit((now) => ({ ...now, ...next }))
+  const changeShown = (next: Partial<Fields>) => {
+    if (migration && next.name !== undefined) migrate({ ...migration, name: next.name })
+    else change(next)
+  }
   const started = useRef(false)
   // With something ready, New Bot starts at its name. So does a form that was closed half-way.
   useEffect(() => {
@@ -916,7 +936,7 @@ export function HQSetup({
   useEffect(() => {
     body.current?.scrollTo(0, 0)
     if (step === 'bot') body.current?.querySelector<HTMLElement>('[data-focus]')?.focus()
-  }, [step])
+  }, [step, !!migration])
   useEffect(() => {
     if (error) body.current?.querySelector('[role=alert]')?.scrollIntoView({ block: 'nearest' })
   }, [error])
@@ -931,14 +951,15 @@ export function HQSetup({
     wait(true)
     fail('')
     try {
+      const transfer = migration?.selection ? { hermes: migration.selection } : {}
       if (!create) {
-        await ask({ action: 'start', ...(bot && { bot }) })
-        forget()
+        await ask({ action: 'start', ...(bot && { bot }), ...transfer })
+        if (!migration) forget()
         return close()
       }
-      const { profile } = await ask({ action: 'createBot', bot: bot! })
+      const { profile } = await ask({ action: 'createBot', bot: bot!, ...transfer })
       await loadRoster('refresh')
-      forget()
+      if (!migration) forget()
       close()
       if (!profile) return
       if (section) await editBot(profile, { section }).catch(toast)
@@ -949,13 +970,13 @@ export function HQSetup({
     }
   }
   const save = () => {
-    if (!complete(fields) || !sharing.ready) return
-    const { name, instructions, access, folder, model } = fields
+    if (!ready || !sharing.ready) return
+    const { name, instructions, access, folder, model } = shown
     void submit({
       name: name.trim(),
       model: { ...model!, model: model!.model.trim() },
       access,
-      ...(fields.autoApprove && { autoApprove: true }),
+      ...(shown.autoApprove && { autoApprove: true }),
       ...(instructions.trim() && { instructions: instructions.trim() }),
       ...(folder && { folder }),
     })
@@ -966,7 +987,7 @@ export function HQSetup({
   return (
     <Dialog
       header
-      label={create ? uiText('New Bot') : uiText('Run Bots on this Mac')}
+      label={migration ? uiText('Import from Hermes') : create ? uiText('New Bot') : uiText('Run Bots on this Mac')}
       className="gateways-dialog"
       onClose={dismiss}
       footer={
@@ -994,7 +1015,7 @@ export function HQSetup({
           <>
             <button
               className="secondary"
-              disabled={busy}
+              disabled={busy || migration?.loading}
               onClick={() => {
                 fail('')
                 sharing.reset()
@@ -1003,8 +1024,8 @@ export function HQSetup({
             >
               {uiText('Back')}
             </button>
-            <button className="primary" type="submit" form={form} disabled={busy || readOnly || !complete(fields) || !sharing.ready}>
-              {busy ? <><Spinner /> {uiText('Creating…')}</> : uiText('Create Bot')}
+            <button className="primary" type="submit" form={form} disabled={busy || readOnly || !ready || !sharing.ready}>
+              {busy ? <><Spinner /> {uiText('Creating…')}</> : uiText(migration ? 'Import as new Bot' : 'Create Bot')}
             </button>
           </>
         )
@@ -1053,8 +1074,9 @@ export function HQSetup({
                   <p className="hint">{uiText('You can keep the suggested model and Ask first. In chat, pick a draft and press Send when you’re ready.')}</p>
                 </>
               )}
-              <BotFields value={fields} change={change} providers={status.providers} sharing={sharing.notice}
-                first={!create} disabled={busy || readOnly} fail={fail} />
+              <HermesImportPanel draft={migration} change={migrate} disabled={busy || readOnly} fail={fail} />
+              <BotFields value={shown} change={changeShown} providers={status.providers} sharing={sharing.notice}
+                first={!create} creating={!migration} importing={!!migration} disabled={busy || readOnly || migration?.loading} fail={fail} />
               <p className="hint">{uiText('HQ creates the Bot without sending a message.')}</p>
               <p className="hint">{uiText(scheduleWords)}</p>
             </form>
@@ -1177,6 +1199,8 @@ export function HQBotEditor({ bot }: { bot: Bot }) {
         )}
         {fields && (
           <Section>
+            <HQFallbackRow key={bot.id} profile={bot.id} disabled={busy || readOnly} dirty={dirty} />
+            <InstalledAgentRow profile={bot.id} disabled={busy || readOnly || dirty} />
             <Row icon={Smile} action={busy || dirty ? undefined : () => modal('editFace', bot.id)}
               detail={dirty ? uiText('Save your changes first.') : undefined}>
               {uiText('Face and photo')}

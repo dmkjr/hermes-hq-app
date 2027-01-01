@@ -1,0 +1,107 @@
+--- a/App/HQMac/HQMacBotEditor.swift
++++ b/App/HQMac/HQMacBotEditor.swift
+@@ -43,6 +43,7 @@
+         autoApprove = on
+     }
+     var instructions = ""
++    var hermes = HQMacHermesImport()
+ 
+     var saving = false
+     var problem: String?
+@@ -150,11 +151,12 @@
+ 
+     var hasChanges: Bool {
+         guard isNew else { return loaded != nil && !change.isEmpty }
+-        return !name.isEmpty || !avatar.isEmpty || !instructions.isEmpty || access != .ask
++        return hermes.active || !name.isEmpty || !avatar.isEmpty || !instructions.isEmpty || access != .ask
+     }
+     static let instructionsLimit = 100_000
+     var canSave: Bool {
+-        state == .ready && !saving && !stale && !cleanName.isEmpty && instructions.utf16.count <= Self.instructionsLimit
++        state == .ready && !saving && !stale && !cleanName.isEmpty && !hermes.busy
++            && (hermes.active ? canImportHermes && hermes.ready && !model.isEmpty : instructions.utf16.count <= Self.instructionsLimit)
+             && (isNew ? !mac.client.desk.macReadOnly : !change.isEmpty)
+     }
+     private var raises: Bool { access == .full && loaded?.access != .full }
+@@ -174,6 +176,7 @@
+         problem = nil
+         let change = change
+         do {
++            if hermes.active { return try await hermes.create(self) }
+             var proof: HQMacFullProof?
+             let approving = change.autoApprove == true
+             if raises || approving {
+@@ -190,7 +193,7 @@
+             try await mac.update(loaded, change, proof: proof)
+             return loaded.id
+         } catch {
+-            stale = HQMacBots.isStale(error)
++            stale = !hermes.active && HQMacBots.isStale(error)
+             problem = HQMacWords.reason(error)
+             return nil
+         }
+@@ -261,7 +264,7 @@
+ 
+     var hasChanges: Bool { model.hasChanges }
+     var isSaving: Bool { model.saving }
+-    private var word: String { model.isNew ? "Create" : "Save" }
++    private var word: String { model.hermes.active ? "Import" : model.isNew ? "Create" : "Save" }
+ 
+     func leave() {
+         if let navigationController, navigationController.viewControllers.first !== self { navigationController.popViewController(animated: true) }
+@@ -382,7 +385,12 @@
+ 
+     private var form: some View {
+         Form {
+-            Section { face.frame(maxWidth: .infinity).listRowBackground(Color.clear) }.listSectionSpacing(.compact)
++            if !model.hermes.active {
++                Section { face.frame(maxWidth: .infinity).listRowBackground(Color.clear) }.listSectionSpacing(.compact)
++            }
++            if model.canImportHermes || model.hermes.active {
++                HQMacHermesSection(editor: model, source: model.hermes)
++            }
+             if let problem = model.problem {
+                 Section {
+                     Label(problem, systemImage: "exclamationmark.triangle.fill")
+@@ -410,7 +418,7 @@
+                     .foregroundStyle(Color.hqLabel)
+                     .disabled(model.barred)
+                     .accessibilityIdentifier("hq-bot.name")
+-                if model.isNew { HQMacBotDescription(model: model) }
++                if model.isNew && !model.hermes.active { HQMacBotDescription(model: model) }
+             } header: { HQSectionLabel { Text(hqText("Name")) } }
+             Section {
+                 Button(action: chooseModel) {
+@@ -436,7 +444,7 @@
+                 Text(hqText("For its new chats and any chat without a model of its own."))
+             } }
+             .disabled(model.barred)
+-            Section {
++            if !model.hermes.active { Section {
+                 ForEach(model.choices) { choice in
+                     Button { pickAccess(choice) } label: {
+                         HStack(alignment: .top, spacing: dp(12)) {
+@@ -458,8 +466,8 @@
+                 if model.offersAutoApproval { HQMacBotApprovalRow(model: model) }
+             } header: { HQSectionLabel { Text(hqText("What it may do")) } } footer: { HQSectionFooter {
+                 if model.choices.last != .full, !model.barred { Text(hqText("Full access is given on your Mac.")) }
+-            } }
+-            if model.isNew {
++            } } }
++            if model.isNew && !model.hermes.active {
+                 Section {
+                     TextField(hqText("What should this Bot help with?"), text: $model.instructions, axis: .vertical)
+                         .lineLimit(4...12)
+--- a/App/HQMac/HQMacBotDescription.swift
++++ b/App/HQMac/HQMacBotDescription.swift
+@@ -1,7 +1,9 @@
+ import SwiftUI
+ 
+ extension HQMacBotEditorModel {
+-    var canUseOutline: Bool { isNew && state == .ready && !saving && !stale && mac.canCreate }
++    var canUseOutline: Bool {
++        isNew && !hermes.busy && !hermes.active && state == .ready && !saving && !stale && mac.canCreate
++    }
+ 
+     func useOutline(_ draft: HQMacBotOutline) -> Bool {
+         guard canUseOutline, let fields = draft.reviewed else { return false }

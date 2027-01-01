@@ -1,0 +1,11 @@
+{
+  "for": [
+    "ios",
+    "mac",
+    "windows"
+  ],
+  "kind": "new",
+  "title": "Direct sign-in for Notion and Linear",
+  "detail": "Connect a Bot to Notion or Linear without a Composio project key. Access starts as read only and you choose whether the Bot can make changes.",
+  "test": "Open Connectors, choose a Bot and sign in on the computer. Try a lookup, allow changes, then remove access and check another chat."
+}

@@ -1,0 +1,45 @@
+--- a/App/ConnectApps/ConnectAppsViews.swift
++++ b/App/ConnectApps/ConnectAppsViews.swift
+@@ -293,6 +293,7 @@
+                 .id("connect-apps.directory.top")
+                 HQMacDirectApps(model: model, query: query)
+                 if !searching, let mac = model.mac { HQMacMcpServers(mac: mac) }
++                if let mac = model.mac { HQMessagingRows(mac: mac, query: query) }
+                 if popular && !searching { HQMacLocalApps(model: model) }
+                 Section {
+                     ForEach(visibleApps) { app in
+@@ -610,6 +611,7 @@
+         ScrollViewReader { proxy in
+             List {
+                 HQMacDirectApps(model: model, query: search)
++                if let mac = model.mac { HQMessagingRows(mac: mac, query: search) }
+                 if browsing {
+                     results(shown, current: current, query: query)
+                         .id("connect-apps.home.top")
+--- a/App/HQMac/HQMacConnectors.swift
++++ b/App/HQMac/HQMacConnectors.swift
+@@ -12,7 +12,8 @@
+ 
+     static var keywords: [String] {
+         [title, add, "add connector", "connect apps", "connected apps", "integrations", "Composio",
+-         "API key", "bot access", "calendar", "reminders", "MCP servers", hqText("MCP servers")] + ComposioCatalog.featured.map(\.name)
++         "API key", "bot access", "calendar", "reminders", "MCP servers", hqText("MCP servers"),
++         "messaging", "Telegram", "Discord", "WhatsApp"] + ComposioCatalog.featured.map(\.name)
+     }
+ 
+     static func available(_ mac: HQMacBots?) -> Bool {
+--- a/HermesKit/HQMac/HQMacApps.swift
++++ b/HermesKit/HQMac/HQMacApps.swift
+@@ -199,6 +199,12 @@
+         return try await mac.call(method, params.merging(["confirm": true]) { $1 }, within: .seconds(60))
+     }
+ 
++    func changeMessaging(_ params: [String: JSONValue]) async throws -> JSONValue {
++        let method = "hq.channels.change"
++        guard mac.changes(method) else { throw mac.misread }
++        return try await confirmed(method, prove(method), params)
++    }
++
+     private func take(_ json: JSONValue) throws -> HQMacAppsStatus {
+         guard let next = HQMacAppsStatus(json) else { throw mac.misread }
+         status = next

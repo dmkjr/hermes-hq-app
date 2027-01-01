@@ -289,7 +289,8 @@ export const WorkspaceRail = memo(function WorkspaceRail({ compact }: { compact:
   function toolRow(id: string, detail?: string, words = details[id]) {
     if (!railAvailable(id, host)) return null
     const { label, icon } = railItem(id)
-    const connectorMatch = id === 'connect-apps' && (matches('Add connector') || matches(connectorAliases))
+    const connectorMatch = id === 'connect-apps' && (matches('Add connector') || matches(connectorAliases) ||
+      (isHQ(host) && (matches('MCP servers stdio Streamable HTTP') || matches(uiText('MCP servers')))))
     if (!matches(label) && !connectorMatch) return null
     const Icon = pinIcon(id, icon)
     const pinned = pins.includes(id)

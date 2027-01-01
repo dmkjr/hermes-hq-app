@@ -796,3 +796,11 @@ test('the real Claude Code takes messages, files and a no in the middle of a rep
   assert.deepEqual(end, { reason: 'done' })
   assert.ok(!existsSync(join(bot, 'made.txt')))
 })
+
+test('text-only specialist starts Claude Code without built-in tools or a saved session', async () => {
+  const { start, log } = setup()
+  assert.deepEqual(await start('hello', { textOnly: true }).done, { reason: 'done' })
+  const args: string[] = log()[0].start.args
+  assert.ok(args.includes('--no-session-persistence') && args.includes('--tools'))
+  assert.equal(args[args.indexOf('--tools') + 1], '')
+})

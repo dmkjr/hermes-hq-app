@@ -1,0 +1,7 @@
+{
+  "for": ["ios", "mac", "windows"],
+  "kind": "new",
+  "title": "Check-ins and skill learning for HQ Bots",
+  "detail": "Choose when a Bot checks back on commitments or watches a file for changes. Review skills suggested from repeated work, or let the Bot save them automatically.",
+  "test": "In Bot Info, enable check-ins and skill suggestions. Ask for a reminder to water the plants in two minutes. Review a file twice and inspect the suggested skill."
+}

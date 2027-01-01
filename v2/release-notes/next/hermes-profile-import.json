@@ -1,0 +1,7 @@
+{
+  "for": ["ios", "mac", "windows"],
+  "kind": "new",
+  "title": "Import a Hermes profile",
+  "detail": "Create a new HQ Bot from a Hermes profile and choose whether to include searchable chats. Skills stay off and schedules start paused.",
+  "test": "Import a fictional profile from New Bot. Check the notes, search an old chat and verify that no schedule ran. On iPhone or iPad, choose the folder on the Mac."
+}

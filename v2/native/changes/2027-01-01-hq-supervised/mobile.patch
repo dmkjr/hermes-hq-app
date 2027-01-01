@@ -1,0 +1,31 @@
+--- a/HermesKit/HQMac/HQMacApproval.swift
++++ b/HermesKit/HQMac/HQMacApproval.swift
+@@ -32,6 +32,7 @@
+     var choices: [HQMacAnswer]
+     /// A connected app would send or change something outside HQ: asked every time.
+     var always: Bool
++    var supervised: Bool
+     var created: Double
+     /// By this device's own clock.
+     var expires: Double?
+@@ -54,7 +55,8 @@
+             guard let sentence = note.array?.first?.nonEmptyString else { return nil }
+             return Note(sentence: sentence, name: note.array?.dropFirst().first?.string)
+         }
+-        always = request["always"]?.bool == true
++        supervised = request["supervised"]?.bool == true
++        always = supervised || request["always"]?.bool == true
+         let offered = (row["allowedDecisions"]?.array ?? []).compactMap { $0.string.flatMap(HQMacAnswer.init) }
+         let always = always
+         choices = offered.filter { $0 != .deny && !(always && $0 == .chat) }
+--- a/App/HQMac/HQMacApprovalCard.swift
++++ b/App/HQMac/HQMacApprovalCard.swift
+@@ -188,7 +188,7 @@
+         set(command, line, PromptFonts.mono(category), ChatPalette.label)
+         paper.isHidden = line.isEmpty
+         set(folder, over == nil && !a.folder.isEmpty ? String(format: hqText("In %@"), a.folder) : "", HQFont.preferred(.footnote), ChatPalette.label2)
+-        set(notes, over == nil ? a.notes.map(\.words).joined(separator: "\n") : "", HQFont.preferred(.footnote), ChatPalette.label2)
++        set(notes, over == nil ? a.reviewNotes : "", HQFont.preferred(.footnote), ChatPalette.label2)
+         set(hint, hqText("Read to the end to answer."), HQFont.preferred(.footnote), ChatPalette.label2)
+         let unanswerable = over == nil && a.revision == nil ? hqText("This request cannot be answered here. Use your Mac.") : nil
+         set(words, shown.words ?? unanswerable ?? "", HQFont.preferred(.footnote), ChatPalette.label)

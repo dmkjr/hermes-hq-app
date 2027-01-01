@@ -91,6 +91,10 @@ export class Spending {
     const row = this.db.prepare('SELECT daily, monthly FROM hq_limits WHERE bot=?').get(bot)
     return row ? row as LimitRow : { daily: null, monthly: null }
   }
+  /** Third-party agent programs provide no reliable cost data before running. */
+  allowsUnmetered(agentId: string) {
+    return !limited(this.limits(0)) && !limited(this.limits(this.ordinal(agentId)))
+  }
   private budget(agentId: string, now: Date, limits = this.limits(this.ordinal(agentId))): HQBudget {
     const bot = this.ordinal(agentId)
     const since = periodStart(now, 1)
@@ -132,6 +136,9 @@ export class Spending {
     // Offer prices before the first request, including a new Bot or chat default.
     const include = (model: unknown) => { if (modelOK(model) && !models.has(model)) models.set(model, empty()) }
     for (const row of this.db.prepare("SELECT provider || '/' || model AS id FROM bots UNION SELECT DISTINCT model FROM chats WHERE model<>''").all()) include(row.id)
+    for (const row of this.db.prepare(`SELECT json_extract(choice.value, '$.id') AS id
+      FROM settings s, json_each(s.value, '$.choices') choice
+      WHERE s.name GLOB 'fallbacks.*' AND json_valid(s.value)`).all()) include(row.id)
     const prices = new Map<string, HQPrice>()
     for (const row of this.db.prepare('SELECT * FROM hq_prices').all() as Rate[]) {
       prices.set(row.model, priceOf(row))
@@ -201,13 +208,15 @@ export class Spending {
   }
 
   /** No two requests may spend the last available amount together. Never hold a direct API slot during a tool call. */
-  async begin(agent: string, model: string, signal: AbortSignal): Promise<Receipt> {
+  async begin(agent: string, model: string, signal: AbortSignal, nested = false): Promise<Receipt> {
     for (;;) {
       signal.throwIfAborted()
       const bot = this.ordinal(agent)
       const shared = this.limits(0), own = this.limits(bot)
       const guarded = limited(shared) || limited(own)
       if ((limited(shared) && this.pending.size) || (limited(own) && [...this.pending.values()].includes(bot))) {
+        // An app can hold this very slot until the tool returns. Never wait on a parent or bypass a limit.
+        if (nested) throw stopped('Another reply is using the spending limit. Ask the team again when it finishes.')
         await new Promise<void>((done) => {
           const wake = () => { signal.removeEventListener('abort', wake); this.waiting.delete(wake); done() }
           this.waiting.add(wake)
@@ -253,8 +262,8 @@ export class Spending {
   }
 
   /** App drivers can report several cumulative readings for one reply. Count the last one, never their sum. */
-  async run(driver: Driver, input: RunInput): Promise<DriverRun> {
-    const begin = (signal: AbortSignal) => this.begin(input.bot, driver.id + '/' + input.model, signal)
+  async run(driver: Driver, input: RunInput, nested = false): Promise<DriverRun> {
+    const begin = (signal: AbortSignal) => this.begin(input.bot, driver.id + '/' + input.model, signal, nested)
     if (driver.metersRequests) {
       input.beginRequest = begin
       return driver.run(input)

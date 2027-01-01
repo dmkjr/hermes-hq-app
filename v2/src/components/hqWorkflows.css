@@ -1,0 +1,28 @@
+.hq-workflows .dialog-body {
+  overflow-wrap: anywhere;
+}
+.hq-workflows .wf-text {
+  display: block;
+  white-space: pre-wrap;
+  unicode-bidi: plaintext;
+  user-select: text;
+}
+.hq-workflows .wf-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--gap-compact);
+}
+.hq-workflows .wf-fields {
+  padding: var(--inset-panel);
+}
+.hq-workflows .field {
+  margin-top: var(--gap-compact);
+}
+.hq-workflows .select {
+  min-width: 0;
+  max-width: 100%;
+}
+.hq-workflows .row {
+  flex-wrap: wrap;
+}

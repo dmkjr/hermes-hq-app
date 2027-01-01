@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
-import { constants, type Stats } from 'node:fs'
+import { constants, renameSync, type Stats } from 'node:fs'
 import { chmod, lstat, mkdir, open, readdir, realpath, rename, rm, unlink } from 'node:fs/promises'
 import path from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
@@ -345,7 +345,7 @@ export class HostSkills {
     if ((await this.names(root)).length >= skillLimits.skills) throw invalid(say.many)
   }
   /** Builds a skill beside the others and moves it into place at once, so nobody ever sees half of one. */
-  private async build(root: string, name: string, fill: (folder: string) => Promise<void>) {
+  private async build(root: string, name: string, fill: (folder: string) => Promise<void>, still?: () => void) {
     for (const old of (await readdir(root)).filter((entry) => entry.startsWith(temporary))) {
       const left = path.join(root, old)
       if (Date.now() - (await lstat(left)).mtimeMs > day) await rm(left, { recursive: true, force: true }).catch(() => {})
@@ -358,7 +358,12 @@ export class HostSkills {
       const target = path.join(root, name)
       // A rename would replace an empty folder.
       if (await lstat(target).then(() => true, () => false)) throw new HostError('CONFLICT', say.taken)
-      await rename(temp, target)
+      // A reviewed suggestion may have been cancelled or the phone revoked while the file was written.
+      if (still) {
+        this.checkWritable()
+        still()
+        renameSync(temp, target)
+      } else await rename(temp, target)
     } catch (error) {
       await rm(temp, { recursive: true, force: true }).catch(() => {})
       throw error
@@ -373,7 +378,7 @@ export class HostSkills {
     if (Buffer.byteLength(text) > skillLimits.text) throw invalid(say.long)
     return text
   }
-  create(input: { name: unknown; description: unknown; instructions: unknown; bots: unknown }) {
+  create(input: { name: unknown; description: unknown; instructions: unknown; bots: unknown }, still?: () => void) {
     return this.alone(async () => {
       this.checkWritable()
       const name = typeof input.name === 'string' ? input.name.trim() : ''
@@ -383,7 +388,7 @@ export class HostSkills {
       if (problem) throw invalid(problem)
       const root = (await this.root(true))!
       await this.free(root, name)
-      await this.build(root, name, (folder) => writeNew(path.join(folder, main), this.written('', { name, ...text })))
+      await this.build(root, name, (folder) => writeNew(path.join(folder, main), this.written('', { name, ...text })), still)
       this.keepBots(name, bots)
       return this.get(name)
     })

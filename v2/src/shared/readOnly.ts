@@ -268,9 +268,11 @@ export function allowsRead(key: keyof Ops, payload: unknown) {
   const q = record(payload)
   switch (key) {
     case 'hqHost':
+      if (q.action === 'mcp') return record(q.query).op === 'list'
+      if (q.action === 'workflows') return q.operation === 'list' || q.operation === 'get'
       // A lost phone can always be shut out, and startup can always be revoked.
       if (q.action === 'startAtLogin') return q.on === false
-      return ['startup', 'status', 'models', 'bot', 'notes', 'about', 'skills', 'skill', 'findSkills', 'phones', 'phoneCode', 'cancelPhoneCode', 'removePhone']
+      return ['installedAgent', 'directStatus', 'channelStatus', 'team', 'teamStop', 'startup', 'status', 'models', 'fallbacks', 'bot', 'notes', 'about', 'assistance', 'skills', 'skill', 'findSkills', 'phones', 'phoneCode', 'cancelPhoneCode', 'removePhone']
         .includes(String(q.action)) || ((q.action === 'phonesOn' || q.action === 'remoteAccess') && q.on === false) || (q.action === 'phoneFull' && q.full === false)
     case 'gatewaySessions':
       return q.action === 'list' || q.action === 'open' || q.action === 'close'

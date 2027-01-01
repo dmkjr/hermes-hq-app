@@ -1,0 +1,29 @@
+.hq-team .row + .row,
+.hq-team .hq-assignment + .hq-assignment {
+  border-top: 1px solid var(--line);
+}
+.hq-team .row-body small {
+  white-space: normal;
+}
+.hq-team-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--gap-compact);
+  margin-block-start: var(--gap-compact);
+}
+.hq-team-actions > * {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.hq-team .hq-assignment {
+  padding: var(--inset-row);
+  font-size: var(--type-control);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.hq-team .hq-team-report {
+  white-space: pre-wrap;
+  margin-block-start: var(--gap-compact);
+}

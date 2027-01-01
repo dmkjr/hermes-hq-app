@@ -1,0 +1,7 @@
+{
+  "for": ["ios", "mac", "windows"],
+  "kind": "new",
+  "title": "Automatic replies from your HQ Bots",
+  "detail": "Connect Slack, Telegram, Discord or WhatsApp directly. Choose an HQ Bot and the people it can answer while HQ is running.",
+  "test": "Open Connectors and choose a messaging service. Check that setup requires trusted sender IDs and that you can disconnect the Bot."
+}

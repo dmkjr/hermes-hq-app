@@ -135,7 +135,7 @@ const overrides = JSON.stringify({
   },
 })
 
-function launchArgs(platform: NodeJS.Platform, more: string[]) {
+function launchArgs(platform: NodeJS.Platform, more: string[], textOnly = false) {
   return [
     '-p',
     '--input-format', 'stream-json',
@@ -153,7 +153,7 @@ function launchArgs(platform: NodeJS.Platform, more: string[]) {
     '--mcp-config', '{"mcpServers":{"hq":{"type":"sdk","name":"hq"}}}',
     '--disable-slash-commands',
     '--no-chrome',
-    '--tools', [...tools, ...(platform === 'win32' ? ['PowerShell'] : [])].join(','),
+    '--tools', textOnly ? '' : [...tools, ...(platform === 'win32' ? ['PowerShell'] : [])].join(','),
     ...more,
   ]
 }
@@ -415,6 +415,7 @@ function actionOf(tool: string, input: Fields, cwd: string, rules: Rules): Actio
 
 const allow: Decision = { do: 'allow' }
 function judge(run: RunInput, rules: Rules, tool: string, input: Fields, cwd: string, own: Set<string>, careful: boolean): Judged {
+  if (run.textOnly) return { decision: { do: 'refuse', reason: 'This assignment is text only.' } }
   const access = run.guard.access
   if (tool.startsWith(hq)) return { decision: allow }
   if (harmless.has(tool)) return { decision: allow }
@@ -1172,8 +1173,8 @@ export function createClaudeDriver(deps: ClaudeDeps): Driver {
 
   // --------------------------------------------------------------- Opening one
 
-  function connect(app: FoundApp, args: string[], cwd: string, stray: () => void = () => undefined) {
-    return new Channel(app, launchArgs(platform, args), cwd, { ...deps, platform }, stray)
+  function connect(app: FoundApp, args: string[], cwd: string, stray: () => void = () => undefined, textOnly = false) {
+    return new Channel(app, launchArgs(platform, args, textOnly), cwd, { ...deps, platform }, stray)
   }
   /** Tells the app who the Bot is and that HQ is asked before every action. Nothing is sent to a model. */
   async function greet(channel: Channel, instructions: string): Promise<Fields> {
@@ -1201,7 +1202,7 @@ export function createClaudeDriver(deps: ClaudeDeps): Driver {
     const channel = connect(app, args, folder, () => {
       // Something it left running woke it up. No person asked for that and nobody is there to answer it.
       if (chats.get(input.sid) === chat) void drop(input.sid, chat)
-    })
+    }, input.textOnly)
     channel.tools = input.tools.filter((tool) => tool.group === 'hq')
     const chat: Chat = { channel, plan, session, priced: known?.priced ?? priced, costs }
     costs.set(session, 0)

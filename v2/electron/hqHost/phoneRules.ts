@@ -1,3 +1,4 @@
+import { maxFallbacks } from '../../src/shared/hqFallbacks'
 import { record, string } from '../../src/shared/identity'
 import type { Shown } from './pictures'
 import { HostError, type AnsweredBy, type Fields } from './types'
@@ -164,6 +165,9 @@ const rules: Record<string, Clean> = {
     return { ...message(p), ...(files.length ? { attachments: files.map((one) => file(record(one))) } : {}) }
   },
   'chat.abort': inChat('runId'),
+  'hq.team.get': inChat(),
+  'hq.team.set': (p) => needs(kinds(inChat('revision', 'members')(p), isText, 'revision'), 'revision', 'members'),
+  'hq.team.stop': (p) => needs(inChat('id')(p), 'id'),
   'chat.rewind': inChat('expectedSessionId', 'action', 'targetId', 'message', 'lastSentId', 'idempotencyKey'),
   'sessions.branch': only('key', 'newKey', 'targetId', 'label', 'expectedSessionId'),
   'models.list': only(),
@@ -191,6 +195,10 @@ const rules: Record<string, Clean> = {
   'exec.approval.list': only(),
   'approval.resolve': only('id', 'revision', 'decision'),
   'cron.list': only('agentId', 'query', 'enabled', 'includeDisabled', 'limit', 'offset'),
+  'hq.workflows.list': only(),
+  'hq.workflows.get': only('agentId', 'id', 'runId'),
+  // The same strict definition parser handles both clients. No caller can supply run state or a return address.
+  'hq.workflows.change': only('op', 'agentId', 'id', 'revision', 'runId', 'version', 'definition', 'secret'),
   'cron.get': aSchedule(),
   'cron.runs': aSchedule('runId', 'scope', 'status', 'statuses', 'query', 'sortDir', 'limit', 'offset'),
   'cron.status': only(),
@@ -213,18 +221,48 @@ const rules: Record<string, Clean> = {
   'agents.duplicate': (p) => kinds(only('agentId', 'name')(p), isText, 'name'),
   // The files a Bot made stay on the Mac.
   'agents.delete': only('agentId'),
+  'hq.hermes.choose': only(),
+  'hq.hermes.review': (p) => needs(yesNo(kinds(only('ticket', 'history')(p), isText, 'ticket'), 'history'), 'ticket', 'history'),
+  'hq.hermes.create': (p) => {
+    const flags = ['history', 'instructions', 'notes', 'skills', 'schedules']
+    const text = ['ticket', 'revision', 'name', 'model']
+    return needs(yesNo(kinds(only(...flags, ...text, 'thinkingLevel')(p), isText, ...text, 'thinkingLevel'), ...flags), ...text, ...flags)
+  },
   'hq.bot.get': only('agentId'),
   'hq.bot.approvals': only(),
+  'hq.fallbacks.get': only('agentId'),
+  'hq.fallbacks.save': (p) => {
+    const clean = needs(yesNo(only('agentId', 'confirm', 'revision', 'localOnly', 'choices')(p), 'confirm', 'localOnly'),
+      'agentId', 'revision', 'localOnly', 'choices')
+    if (!Array.isArray(clean.choices) || clean.choices.length > maxFallbacks) throw unreadable()
+    clean.choices = clean.choices.map(one => only('id', 'stamp')(record(one)))
+    return clean
+  },
   'hq.phone.full': (p) => needs(yesNo(only('on', 'confirm')(p), 'on', 'confirm'), 'on'),
   'hq.notes.get': only('agentId'),
   'hq.notes.save': notes('agentId'),
   'hq.about.get': only(),
   'hq.about.save': notes(),
+  'hq.assistance.get': only('agentId'),
+  'hq.assistance.change': (p) => needs(kinds(only('agentId', 'revision', 'field', 'value')(p), isText, 'revision', 'field'), 'agentId', 'revision', 'field', 'value'),
   'hq.skills.list': only('agentId'),
   'hq.skills.set': (p) => needs(kinds(yesNo(only('agentId', 'name', 'on', 'revision')(p), 'on'), isText, 'name', 'revision'), 'name', 'on', 'revision'),
   // A phone knows a file by its id in the chat, never by where it is.
   'hq.files.list': only('sessionKey', 'agentId'),
   'hq.files.read': (p) => yesNo(only('sessionKey', 'id', 'offset', 'revision', 'small')(p), 'small'),
+  'hq.direct.status': (p) => needs(only('agentId')(p), 'agentId'),
+  'hq.direct.change': confirmed(anApp('agentId', 'slug', 'mode')),
+  'hq.mcp.list': only(),
+  'hq.mcp.change': confirmed((p) => {
+    const text = ['op', 'revision', 'id', 'agentId', 'name', 'url', 'token']
+    return needs(kinds(yesNo(only(...text, 'on')(p), 'on'), isText, ...text), 'op', 'revision')
+  }),
+  'hq.channels.list': only(),
+  'hq.channels.change': confirmed((p) => {
+    const fields = ['revision', 'action', 'provider', 'agentId', 'senders', 'room', 'token', 'appToken', 'clientId', 'redirect',
+      'clientSecret', 'callback', 'phoneId', 'appSecret', 'verifyToken']
+    return needs(kinds(only(...fields)(p), isText, ...fields), 'revision', 'action', 'provider', 'agentId')
+  }),
   'hq.apps.status': only(),
   // The key goes in only. No answer has it.
   'hq.apps.setup': confirmed((p) => needs(kinds(only('revision', 'key', 'label')(p), isText, 'revision', 'key', 'label'), 'revision', 'key')),
@@ -266,10 +304,13 @@ export const phoneMethods: Readonly<Record<string, Clean>> = Object.fromEntries(
   Object.entries(rules).map(([name, clean]) => [name, (params) => clean(named(params))]))
 /** Windows on this Mac have no use for these. */
 export const phoneOnly: ReadonlySet<string> = new Set([
+  'hq.hermes.choose', 'hq.hermes.review', 'hq.hermes.create',
   'hq.approval.status', 'hq.phone.info', 'hq.phone.push', 'hq.bot.get', 'hq.bot.approvals', 'hq.phone.full', 'hq.notes.get', 'hq.notes.save', 'hq.about.get', 'hq.about.save',
-  'hq.skills.list', 'hq.skills.set', 'hq.providers.list', 'hq.providers.connect', 'hq.providers.rename', 'hq.providers.disconnect', 'hq.apps.status', 'hq.apps.catalog', 'hq.apps.detail', 'hq.apps.access', 'hq.apps.setup', 'hq.apps.forget', 'hq.apps.connect',
+  'hq.fallbacks.get', 'hq.fallbacks.save', 'hq.assistance.get', 'hq.assistance.change', 'hq.skills.list', 'hq.skills.set', 'hq.providers.list', 'hq.providers.connect', 'hq.providers.rename', 'hq.providers.disconnect', 'hq.apps.status', 'hq.apps.catalog', 'hq.apps.detail', 'hq.apps.access', 'hq.apps.setup', 'hq.apps.forget', 'hq.apps.connect',
   'hq.apps.check', 'hq.apps.cancel', 'hq.apps.identity', 'hq.apps.rename', 'hq.apps.disconnect',
-  'hq.apps.mac', 'hq.apps.macAccess', 'hq.apps.permission',
+  'hq.channels.list', 'hq.channels.change',
+  'hq.apps.mac', 'hq.apps.macAccess', 'hq.apps.permission', 'hq.mcp.list', 'hq.mcp.change',
+  'hq.direct.status', 'hq.direct.change',
 ])
 
 /** `tick` and `hq.phone.info` come from the listener. `hq.access.changed` is for this Mac only: it tells the person there. */

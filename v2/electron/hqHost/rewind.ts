@@ -23,7 +23,7 @@ export type HistoryHost<Shown = unknown> = {
   /** The first row the reply under way answers. */
   answering(sid: string): number | undefined
   /** “Allow in this chat” counts no longer, and whether the chat holds web pages is read again. */
-  forgetAnswers(sid: string): void
+  forgetAnswers(sid: string, before: StoredChat): void
   /** The apps let go of their own sessions of this chat. */
   release(sid: string, providers: string[]): void
   /** Everyone who waits for this message hears that it ended. */
@@ -137,7 +137,7 @@ export class HistoryChanges<Shown> {
         }
         return cut
       })
-      host.forgetAnswers(sid)
+      host.forgetAnswers(sid, chat)
       host.release(sid, providers)
       const dropped = waiting.filter((run) => !store.getRun(run.run))
       for (const run of dropped) host.calledOff(run, chat)

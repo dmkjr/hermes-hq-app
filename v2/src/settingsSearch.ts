@@ -27,6 +27,7 @@ const sections: Record<SettingsTab, Section> = {
       ['My profile', 'local account photo display name avatar'],
       ['Check plugins at launch', 'plugin update reminders startup'],
       ['Show intro at launch','splash screen welcome'],
+      ['Run Bots while you’re away', 'always on dedicated computer Mac Linux server VPS Tailscale headless transfer migrate laptop'],
       ['Start HQ at login', 'start at login launch sign in automatically startup background run Bots close window quit sleep awake schedules'],
       ['Open at launch','startup destination last chat tasks jobs inbox sessions'],
       ['Date language', 'locale date format language and region'],
@@ -335,7 +336,7 @@ export function preferenceResults(query: string, prefs: Preferences, host?: Host
   return matches.filter(({ tab, name }) => {
     // HQ's own Bots take a message at any time, so there is nothing to choose.
     if (['Send while replying', 'Show thinking summaries'].includes(name) && isHQ(host)) return false
-    if ((name === 'Start HQ at login' || name === 'Back up Bots') && (!isHQ(host) || !host?.ownBots)) return false
+    if ((name === 'Start HQ at login' || name === 'Run Bots while you’re away' || name === 'Back up Bots') && (!isHQ(host) || !host?.ownBots)) return false
     if (name === 'Follow gateway theme' && !host?.clawCatalogs?.themes) return false
     if (tab === 'Voice & microphone') {
       if (

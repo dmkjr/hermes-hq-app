@@ -396,6 +396,10 @@ export class HostStore {
       if (!before || before.revision !== revision) return false
       this.do(`UPDATE bots SET ${names.map((name) => name + '=?').join(',')} WHERE id=? AND revision=?`,
         ...Object.values(columns), id, revision)
+      if ((model && (model.provider !== before.model?.provider || model.model !== before.model.model)) ||
+        (rest.access !== undefined && rest.access !== before.access) || (rest.folder !== undefined && rest.folder !== before.folder) ||
+        (autoApprove !== undefined && autoApprove !== !!before.autoApprove))
+        this.do('DELETE FROM settings WHERE name=?', 'fallbacks.' + before.order)
       if ((autoApprove ?? before.autoApprove) && (rest.access ?? before.access) === 'full') this.grantAutoApproval(id)
       else if (before.autoApprove) this.do('DELETE FROM settings WHERE name=?', 'autoApprove.' + before.order)
       return true
@@ -413,7 +417,9 @@ export class HostStore {
   removeBot(id: string, lost: string[] = []) {
     this.tx(() => {
       for (const chat of this.chats({ bot: id })) this.removeChat(chat.sid, lost)
+      this.do(`DELETE FROM settings WHERE name=(SELECT 'fallbacks.' || ord FROM bots WHERE id=?)`, id)
       this.do(`DELETE FROM settings WHERE name=(SELECT 'autoApprove.' || ord FROM bots WHERE id=?)`, id)
+      this.do(`DELETE FROM settings WHERE name=(SELECT 'assistance.' || ord FROM bots WHERE id=?)`, id)
       this.do('DELETE FROM bots WHERE id=?', id)
     })
   }

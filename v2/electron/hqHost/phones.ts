@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto'
+import { isIPv4 } from 'node:net'
 import type { NetworkInterfaceInfo } from 'node:os'
 import type { HQPhone, HQPhoneCode, HQPhoneCodeState, HQPhones } from '../../src/shared/hqHost'
 import { PrivateRecord, type SecureCipher } from '../privateRecord'
@@ -27,6 +28,24 @@ const isHome = (address: number) =>
 /** Tailscale's numbers. Some internet providers hand out the same ones, so they count only on Tailscale's own interface. */
 const isShared = (address: number) => block(address, '100.64.0.0', 10)
 const isTailscale = (name: string, address: number) => /^utun\d+$/.test(name) && isShared(address)
+
+/** A dedicated service has exactly one private bind address or none. Never infer it from a default route. */
+export function dedicatedAddress(interfaces: Interfaces, platform: NodeJS.Platform) {
+  const found = new Set<string>()
+  for (const [name, rows] of Object.entries(interfaces)) {
+    if (!(platform === 'linux' ? name === 'tailscale0' : platform === 'darwin' && /^utun\d+$/.test(name))) continue
+    for (const row of rows ?? []) {
+      const ip = ipv4(row.address)
+      if (row.family === 'IPv4' && !row.internal && isIPv4(row.address) && ip !== undefined && isShared(ip)) found.add(row.address)
+    }
+  }
+  return found.size === 1 ? [...found][0] : undefined
+}
+
+export function dedicatedCaller(remote: string, local: string | undefined, bound: string, interfaces: Interfaces, platform: NodeJS.Platform) {
+  const ip = ipv4(remote)
+  return ip !== undefined && isShared(ip) && !!bound && local === bound && bound === dedicatedAddress(interfaces, platform)
+}
 
 /** Whether a caller may even begin. This lowers exposure only: pairing is what protects the Mac. */
 export function mayCall(remote: string | undefined, local: string | undefined, interfaces: Interfaces) {
@@ -89,6 +108,7 @@ type Code = {
   timer?: NodeJS.Timeout
   device?: string
   phone?: string
+  redeemed?: boolean
 }
 /** What a phone that shows a code hears. */
 export type CodeAnswer =
@@ -283,6 +303,9 @@ export class Phones {
     this.codes.push(code)
     return { id: code.id, code: write(code.secret, code.expires), expires: code.expires }
   }
+  redeemed(id: string) {
+    return this.codes.some(code => code.id === id && code.redeemed && code.state === 'added')
+  }
   codeState(id: string): HQPhoneCodeState {
     const code = this.codes.find((one) => one.id === id)
     if (!code) return { id, state: 'expired' }
@@ -341,6 +364,7 @@ export class Phones {
       if (!this.row(phone)) throw missing()
       // Its first sign-in turns phones on, and not the code: one that nobody used leaves them as they were.
       this.save({ on: true, phones: this.saved.phones.map((row) => (row.id === phone ? { ...row, token: sha(token), seen: this.deps.now() } : row)) })
+      code.redeemed = true
       return { ok: true, phone: code.phone, token }
     }
     if (code.state === 'waiting') {

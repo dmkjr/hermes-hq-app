@@ -6,7 +6,7 @@ import { createSecureContext, TLSSocket, type SecureContext } from 'node:tls'
 import { WebSocketServer, type WebSocket } from 'ws'
 import type { HQHost } from './host'
 import { phoneEvent, phoneEvents } from './phoneRules'
-import { mayCall, type Interfaces, type PhoneKind, type Phones } from './phones'
+import { dedicatedAddress, dedicatedCaller, mayCall, type Interfaces, type PhoneKind, type Phones } from './phones'
 import { HostError, type Fields, type HostDeps, type Principal } from './types'
 
 export const phonePort = 18931
@@ -34,6 +34,7 @@ export type DoorDeps = {
   port: number
   /** Only this Mac itself can call. For a simulator that runs on it. */
   loopback?: boolean
+  dedicated?: { address: string; platform: NodeJS.Platform }
   now(): number
   interfaces(): Interfaces
   /** The `phone` of a hello, as it is now. */
@@ -122,10 +123,14 @@ export class PhoneDoor {
 
   /** Rejects with the system's own error, such as `EADDRINUSE`. */
   async open() {
+    const { dedicated, interfaces, loopback } = this.deps
+    if (dedicated && (!dedicated.address || dedicated.address !== dedicatedAddress(interfaces(), dedicated.platform)))
+      throw new HostError('UNAVAILABLE', 'Turn on Tailscale on this computer and try again.')
+    const host = dedicated ? dedicated.address : loopback ? '127.0.0.1' : '0.0.0.0'
     const server = createServer({ noDelay: true }, (socket) => this.call(socket))
     await new Promise<void>((done, fail) => {
       server.once('error', fail)
-      server.listen({ host: this.deps.loopback ? '127.0.0.1' : '0.0.0.0', port: this.deps.port, exclusive: true }, () => {
+      server.listen({ host, port: this.deps.port, exclusive: true }, () => {
         server.off('error', fail)
         server.on('error', () => this.deps.log('phoneDoor', { ok: false }))
         done()
@@ -135,6 +140,9 @@ export class PhoneDoor {
     this.told = JSON.stringify(this.deps.info())
     this.timer = setInterval(() => this.tick(), this.limits.tickMs)
     this.timer.unref()
+  }
+  get dedicatedAddress() {
+    return this.deps.dedicated?.address
   }
   get port() {
     return (this.server?.address() as AddressInfo | null | undefined)?.port ?? this.deps.port
@@ -186,7 +194,11 @@ export class PhoneDoor {
   private call(raw: Socket) {
     raw.on('error', () => raw.destroy())
     const address = raw.remoteAddress ?? ''
-    if (!mayCall(address, raw.localAddress, this.deps.interfaces())) return void raw.destroy()
+    const { dedicated, interfaces } = this.deps
+    const allowed = dedicated
+      ? dedicatedCaller(address, raw.localAddress, dedicated.address, interfaces(), dedicated.platform)
+      : mayCall(address, raw.localAddress, interfaces())
+    if (!allowed) return void raw.destroy()
     this.accept(raw, address, false)
   }
   /** Only the preconfigured relay can supply a stream. Run the very same pinned

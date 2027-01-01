@@ -1,0 +1,12 @@
+.hq-mcp .dialog-header h2,
+.hq-mcp .hint {
+  overflow-wrap: anywhere;
+}
+.hq-mcp .hint,
+.hq-mcp .section,
+.hq-mcp .dialog-body > .danger {
+  margin-top: var(--gap-standard);
+}
+.hq-mcp .dialog-footer {
+  flex-wrap: wrap;
+}

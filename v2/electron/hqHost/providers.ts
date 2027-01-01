@@ -1,6 +1,8 @@
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { join } from 'node:path'
 import type { HQModel, HQProvider, HQProviderID } from '../../src/shared/hqHost'
+import type { FallbackModel } from '../../src/shared/hqFallbacks'
+import { modelSharing } from '../../src/shared/hqSetup'
 import { isPrivateCleartextHost } from '../../src/shared/privateHost'
 import { PrivateRecord, type SecureCipher } from '../privateRecord'
 import { anthropicAdapter, anthropicHeaders } from './drivers/anthropic'
@@ -24,7 +26,9 @@ import { HostError, type Driver, type DriverRegistry, type Fields } from './type
 
 /** An address is always saved beside its key, so a key can never follow a changed address. */
 type Saved = { key?: string; address?: string; name?: string }
-type Keys = { version: 1; providers: Record<string, Saved> }
+// A random generation identifies the account without storing or sharing a digest of its key.
+// Earlier versions ignore this optional top-level field.
+type Keys = { version: 1; providers: Record<string, Saved>; generations?: Record<string, string> }
 
 const customID = /^custom-[0-9a-f]{8}$/
 const fixed = {
@@ -45,6 +49,8 @@ const appNames: Record<string, string> = { codex: 'Codex', 'claude-code': 'Claud
 
 function validKeys(value: unknown): value is Keys {
   if (!isFields(value) || value.version !== 1 || !isFields(value.providers)) return false
+  if (value.generations !== undefined && (!isFields(value.generations) || Object.entries(value.generations)
+    .some(([id, stamp]) => !Object.hasOwn(value.providers as Fields, id) || typeof stamp !== 'string' || !/^[a-f0-9]{32}$/.test(stamp)))) return false
   return Object.entries(value.providers).every(([id, row]) => {
     if (!(isFixed(id) || isLocal(id) || isCustom(id)) || !isFields(row)) return false
     if (Object.entries(row).some(([key, item]) => !['key', 'address', 'name'].includes(key) || typeof item !== 'string'))
@@ -127,6 +133,7 @@ const rows = (body: unknown, key = 'data'): Fields[] => {
 }
 const strings = (value: unknown) =>
   Array.isArray(value) ? value.filter((one): one is string => typeof one === 'string') : undefined
+const cloudModel = (row: Fields) => row.remote === true || !!str(row.remote_host) || !!str(row.remote_model)
 const looksEmbedding = (id: string) => /embed|(?:^|[/_-])(?:bge|e5|gte|minilm)(?:[-_:.]|$)|rerank/i.test(id)
 
 function anthropicModels(list: Fields[]): ModelInfo[] {
@@ -277,6 +284,7 @@ function compatibleModels(list: Fields[]): ModelInfo[] {
       {
         id,
         name: str(row.display_name) ?? str(row.name) ?? id,
+        ...(cloudModel(row) && { remote: true }),
         ...(row.type === 'vlm' ? { images: true } : row.type === 'llm' ? { images: false } : {}),
         // LM Studio marks the models made for tools. The others may still manage, so they are not ruled out.
         ...(caps?.includes('tool_use') ? { tools: true } : tools === undefined ? {} : { tools }),
@@ -521,9 +529,10 @@ async function ollamaModels(read: Reader, memory: Memory): Promise<ModelInfo[]> 
     const max = num(Object.entries(info).find(([key]) => key.endsWith('.context_length'))?.[1]) ?? num(kind.context_length)
     // Ollama drops the start of a chat that does not fit without saying so, and often gives a model less than its most.
     const set = num(Number(/^\s*num_ctx\s+(\d+)/m.exec(str(show.parameters) ?? '')?.[1]))
-    const now = num(running.find((one) => (str(one.model) ?? one.name) === id)?.context_length)
+    const loaded = running.find((one) => (str(one.model) ?? one.name) === id)
+    const now = num(loaded?.context_length)
     if (now) memory.seen.set(digest, now)
-    const remote = !!(str(row.remote_host) ?? str(row.remote_model)) || /[:-]cloud$/.test(id)
+    const remote = cloudModel(row) || cloudModel(show) || (loaded && cloudModel(loaded)) || /[:-]cloud$/i.test(id)
     // Its most is not what it gets. Until it was loaded once, HQ does not know.
     const real = now ?? set ?? memory.seen.get(digest) ?? (remote ? max : undefined)
     const context = real ? Math.min(real, max ?? real) : undefined
@@ -589,9 +598,9 @@ export class HostProviders implements DriverRegistry {
     return Promise.all(this.drivers().map((driver) => this.statusOf(driver, refresh)))
   }
 
-  async models(refresh = false): Promise<{ provider: HQProvider; models: HQModel[] }[]> {
+  async models(refresh = false, include: (driver: Driver) => boolean = () => true): Promise<{ provider: HQProvider; models: HQModel[] }[]> {
     const all = await Promise.all(
-      this.drivers().map(async (driver) => {
+      this.drivers().filter(include).map(async (driver) => {
         const before = await this.statusOf(driver, refresh)
         if (before.state !== 'ready') return
         const source = this.sources.get(driver.id)
@@ -629,6 +638,38 @@ export class HostProviders implements DriverRegistry {
     const remote = this.source(id)?.models?.find(one => one.id === model)?.remote
     return { id, kind, ...this.about(id), remote }
   }
+  async availableForFallback(id: HQProviderID, model: string, signal: AbortSignal) {
+    const source = this.source(id)
+    if (!source || signal.aborted) return false
+    let stop: () => void
+    const cancelled = new Promise<undefined>(resolve => {
+      stop = () => resolve(undefined)
+      signal.addEventListener('abort', stop, { once: true })
+    })
+    try {
+      const models = await Promise.race([this.patient(source.load(source.near)), cancelled])
+      return !!models && !signal.aborted && !!this.fallbackTarget(id, model)
+    } catch {
+      return false
+    } finally {
+      signal.removeEventListener('abort', stop!)
+    }
+  }
+
+  /** Only the direct model loop can prove that no tools ran. Never infer locality from the provider's name. */
+  fallbackTarget(id: HQProviderID, model: string, listed = true): FallbackModel | undefined {
+    const source = this.source(id)
+    if (!source || (isFixed(id) && !this.saved(id)?.key)) return
+    if (listed && (source.problem || !source.models?.some(one => one.id === model))) return
+    const recipient = this.recipient(id, model)
+    const local = !modelSharing(recipient, model, key => key).label
+    const generation = this.keys?.generations?.[id]
+    const stamp = createHash('sha256').update(JSON.stringify([id, model, generation, recipient, local])).digest('hex')
+    const hint = this.describe(source).hint
+    const address = new URL(source.address).origin
+    return { id: id + '/' + model, stamp, local, recipient: [source.name, address, hint && '••••' + hint].filter(Boolean).join(' · ') }
+  }
+
   /** Only a server the person added has a name of its own. Its replies go on. */
   rename(id: HQProviderID, value: unknown): string {
     const row = this.read().providers[id]
@@ -694,7 +735,9 @@ export class HostProviders implements DriverRegistry {
     if (keys.providers[id]) {
       const providers = { ...keys.providers }
       delete providers[id]
-      this.write({ version: 1, providers })
+      const generations = { ...keys.generations }
+      delete generations[id]
+      this.write({ version: 1, providers, generations })
     }
     await this.drop(id)
   }
@@ -736,7 +779,9 @@ export class HostProviders implements DriverRegistry {
   private save(id: HQProviderID, row: Saved) {
     const keys = this.read()
     const before = keys.providers[id]
-    this.write({ version: 1, providers: { ...keys.providers, [id]: row } })
+    const generations = { ...keys.generations }
+    if (!before || before.key !== row.key || before.address !== row.address) generations[id] = randomBytes(16).toString('hex')
+    this.write({ version: 1, providers: { ...keys.providers, [id]: row }, generations })
     // Running answers go on with a new key or name, but never at an address that was replaced.
     if (before?.address !== row.address) return void this.drop(id)
     const source = this.sources.get(id)

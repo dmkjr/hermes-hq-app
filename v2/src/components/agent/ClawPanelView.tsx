@@ -1,3 +1,4 @@
+import { HQWorkflows } from '../HQWorkflows'
 import { isHQ } from '../../shared/availability'
 import { uiText } from '../../shared/localization'
 import { errorWords } from '../../shared/errorWords'
@@ -852,6 +853,7 @@ export function ClawPanelView({ section, profile, sessionKey, lock, protect, go,
           panel.access !== 'Management access' ? panel.access : paused ? 'Updates paused' : panel.refreshAfter ? 'Updates on its own' : '',
         )}
       >
+        {section === 'schedules' && isHQ(get().host) && !editing && !panel?.back && <HQWorkflows profile={profile} />}
         {panel && !editing && (
           <>
             {panel.refreshAfter && (

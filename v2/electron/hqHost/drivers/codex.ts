@@ -960,6 +960,7 @@ class Run implements DriverRun {
   }
 
   async permissions(params: Fields, signal: AbortSignal): Promise<Fields | undefined> {
+    if (this.input.textOnly) return
     const wanted = Object.fromEntries(Object.entries(fields(params.permissions)).filter(([, value]) => isFields(value)))
     const lines = permissionLines(wanted)
     if (!lines.length) return
@@ -1315,13 +1316,14 @@ export function createCodexDriver(deps: CodexDeps): Driver {
       features: {
         hooks: false, apps: false, plugins: false, goals: false, memories: false, tool_suggest: false, browser_use: false,
         computer_use: false, in_app_browser: false,
+        ...(input.textOnly ? { shell_tool: false, unified_exec: false, apply_patch_freeform: false, multi_agent: false } : {}),
         // Without this an unreachable service is tried for ever, and the person sees nothing.
         unbounded_connection_retries: false,
       },
       // HQ has already put the Bot's instructions together.
       project_doc_max_bytes: 0,
       // Codex doesn't ask before it opens a page, so with connected apps it keeps to what is saved already.
-      web_search: input.guard.access === 'ask' || (input.guard.access === 'folder' && (input.guard.apps?.() || input.tools.some((tool) => appTools.includes(tool.name)))) ? 'cached' : 'live',
+      web_search: input.textOnly ? 'disabled' : input.guard.access === 'ask' || (input.guard.access === 'folder' && (input.guard.apps?.() || input.tools.some((tool) => appTools.includes(tool.name)))) ? 'cached' : 'live',
       // A project can bring a `.codex` folder with programs to start. Codex would run them outside every limit and write
       // down that the person trusts the folder. Nobody said so.
       projects: Object.fromEntries([...new Set([input.folder, realOr(input.folder)])].map((folder) => [folder, { trust_level: 'untrusted' }])),

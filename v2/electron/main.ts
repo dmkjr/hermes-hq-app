@@ -257,11 +257,13 @@ import { gatewayTheme } from './claw/themes'
 import { clawService } from './claw'
 import { clawHost } from './claw/host'
 import { hqOperations, openClawClient, openClawOperations, OpenClawSignIn } from './openClawAccount'
+import { fallbackReview } from '../src/shared/hqFallbacks'
 import { HQHostService, type ConfirmChatModel } from './hqHost/service'
 import { macGoogle } from './macGoogle'
 import { HQStartup, loginFlag, loginItem } from './hqHost/startup'
 import { phonePicture } from './phonePicture'
 import { HQChat } from './hqHost/chat'
+import { supervisedDesktop } from './hqHost/desktop'
 import { hqTasks } from './hqTasks'
 import { offersOwnBots } from './ownBots'
 import { hqTiles } from './hqTiles'
@@ -885,6 +887,17 @@ const confirmPhone = (kind: 'iPhone' | 'iPad', number: string, signal: AbortSign
 const confirmPhoneFull = (name: string, signal?: AbortSignal) => askAboutPhone(
   say('Let “%@” use Bots with full access?', name),
   say('They never ask first. Anyone holding this phone unlocked could read, change and delete anything you can on this Mac.'), signal)
+async function chooseHermes(owner: BrowserWindow | null | undefined, phone?: string) {
+  if (!owner || owner.isDestroyed() || !owner.isVisible()) return
+  const result = await dialog.showOpenDialog(owner, {
+    title: say('Choose a Hermes folder'), buttonLabel: say('Choose'),
+    message: phone ? say('Allow “%@” to import a profile from this folder, including its old chats?', phone)
+      : say('Choose .hermes or a folder inside .hermes/profiles.'),
+    defaultPath: join(testing ? root : homedir(), '.hermes'),
+    properties: ['openDirectory', 'showHiddenFiles', 'noResolveAliases'],
+  })
+  return result.canceled || owner.isDestroyed() ? undefined : result.filePaths[0]
+}
 // Bots that run in HQ itself. One host serves every window, linked chat and alert reader.
 const hqBots = new HQHostService({
   root,
@@ -900,6 +913,24 @@ const hqBots = new HQHostService({
   trash: folder => shell.trashItem(folder),
   showItemInFolder: folder => shell.showItemInFolder(folder),
   openExternal: url => shell.openExternal(url),
+  confirmMcp: async ({ name, target, local, phone, requester }) => {
+    // The main process captured the requester before the first await. Focus can move during setup.
+    const source = /^desktop\/(\d+)$/.exec(requester ?? '')
+    const owner = source ? BrowserWindow.fromId(Number(source[1])) : phone && accounts.hq
+      ? BrowserWindow.getAllWindows().find(item => item.isVisible() && windows.get(accounts.hq!)?.owns(item.webContents)) : undefined
+    if (!owner || owner.isDestroyed() || !owner.isVisible()) return false
+    const { response } = await dialog.showMessageBox(owner, {
+      ...(phone && { signal: AbortSignal.timeout(25_000) }),
+      type: 'warning', message: say('Test and save “%@”?', name),
+      detail: [phone && say('Requested by %@', phone), target, say(local
+        ? 'HQ will run this program with your permissions to test and use its tools. Only allow programs and arguments you trust.'
+        : 'HQ will send any access token you entered to this server. Only allow servers you trust.')].filter(Boolean).join('\n\n'),
+      buttons: [say('Cancel'), say('Test and save')], defaultId: 0, cancelId: 0, noLink: true,
+    })
+    return response === 1 && !owner.isDestroyed() && owner.isVisible() && !hqReadOnly()
+  },
+  controls: testing ? undefined : supervisedDesktop(join(root, 'hq-host'), hqReadOnly,
+    web => !!accounts.hq && !!windows.get(accounts.hq)?.owns(web)),
   macApps: testing ? undefined : nativeMacAccess(),
   macGoogle: !testing && mac && app.isPackaged ? macGoogle(homedir(), () => BrowserWindow.getFocusedWindow(), dialog) : undefined,
   // The person's own skills are not a test's business, wherever their settings say they are.
@@ -910,6 +941,7 @@ const hqBots = new HQHostService({
   events: (event, payload) => hqAlerts.receive(event, payload),
   phones: {
     confirm: confirmPhone, confirmFull: confirmPhoneFull,
+    chooseHermes: name => chooseHermes(BrowserWindow.getFocusedWindow(), name),
     remoteDomain: !testing && typeof HQ_PHONE_RELAY === 'string' ? HQ_PHONE_RELAY : undefined,
     // A test never opens this Mac to its network, takes the real number or shows what this Mac is called.
     ...(testing ? { port: 0, loopback: true, interfaces: () => ({}), macName: () => 'Studio Mac', localName: () => '' } : {}),
@@ -3189,6 +3221,13 @@ function desktop(id: string) {
     },
     hqHost: async q => {
       if (!ownBots()) throw Error('This version of HQ can’t run Bots by itself yet.')
+      if (['installedAgent', 'setInstalledAgent', 'team', 'teamMembers', 'teamStop', 'assistance', 'changeAssistance'].includes(q.action) &&
+          (!hq || id !== accounts.hq)) throw Error('Choose your HQ Bots first.')
+      if ((q.action === 'directStatus' || q.action === 'directChange') && (!hq || id !== accounts.hq)) throw Error('Choose your HQ Bots first.')
+      if (q.action === 'mcp' && (!hq || id !== accounts.hq)) throw Error('Choose a saved gateway.')
+      if ((q.action === 'channelStatus' || q.action === 'channelChange') && (!hq || id !== accounts.hq)) throw Error('Choose a saved gateway.')
+      if ((q.action === 'fallbacks' || q.action === 'saveFallbacks') && (!hq || id !== accounts.hq)) throw Error('Choose a saved gateway.')
+      if (q.action === 'workflows' && (!hq || id !== accounts.hq)) throw Error('Choose a saved gateway.')
       if (q.action === 'startup') return { startup: botStartup.status(id) }
       if (q.action === 'startAtLogin') {
         const owner = askingWindow()
@@ -3201,11 +3240,23 @@ function desktop(id: string) {
       if (q.action === 'addPhone' || q.action === 'phoneFull') phonesWindow = askingWindow() ?? undefined
       // Stopping the disconnected host is asynchronous. Capture the requesting window before that first await.
       const eraseOwner = q.action === 'erase' ? askingWindow() : undefined
+      const requester = askingWindow()
       const starting = q.action === 'start'
       if (starting && !hq && !releaseTools()) throw Error('Gateway change cancelled.')
       const reply = await hqBots.request(q, async () => {
         const owner = askingWindow()
         if (!owner || owner.isDestroyed()) return
+        if (q.action === 'chooseHermes') return chooseHermes(requester)
+        if (q.action === 'setInstalledAgent') {
+          if (!owner.isVisible() || owner !== requester || id !== accounts.hq) return
+          const result = await dialog.showOpenDialog(owner, {
+            title: say('Choose a trusted ACP executable'), properties: ['openFile', 'showHiddenFiles'],
+            buttonLabel: say('Use this program'),
+          })
+          if (!result.canceled && !owner.isDestroyed() && owner.isVisible() && id === accounts.hq &&
+              !readOnly && !deviceReadOnly && !hqReadOnly()) return result.filePaths[0]
+          return
+        }
         if (q.action === 'backupBots' || q.action === 'restoreBots') {
           if (!owner.isVisible()) return
           const filters = [{ name: say('Encrypted Bot backup'), extensions: ['hqbackup'] }]
@@ -3254,7 +3305,19 @@ function desktop(id: string) {
           buttons: [say('Cancel'), say('Delete Bot Data')], defaultId: 0, cancelId: 0, noLink: true,
         })
         return response === 1 && allowed()
-      })
+      }, async (bot, models) => {
+        const owner = askingWindow()
+        const allowed = () => !!owner && !owner.isDestroyed() && owner.isVisible() && !readOnly && !deviceReadOnly &&
+          id === accounts.hq && !hqReadOnly() && !quitConfirmed && !sessionEnding
+        if (!owner || !allowed()) return false
+        const { response } = await dialog.showMessageBox(owner, {
+          type: 'warning', message: say('Allow automatic fallback for “%@”?', bot),
+          detail: [say(fallbackReview), ...models.map((model, i) => String(i + 1) + '. ' + model.id + '\n' + model.recipient +
+            (model.local ? '' : ' · ' + say('Remote')))].join('\n\n'),
+          buttons: [say('Cancel'), say('Agree and Save')], defaultId: 0, cancelId: 0, noLink: true,
+        })
+        return response === 1 && allowed()
+      }, 'desktop/' + requester?.id)
       if (starting && reply.gateway) {
         gatewayTabs.accountsChanged()
         if (win && !win.isDestroyed()) openDesktop(reply.gateway)

@@ -1,0 +1,20 @@
+--- a/HermesKit/HQMac/HQMacUnlock.swift
++++ b/HermesKit/HQMac/HQMacUnlock.swift
+@@ -33,6 +33,7 @@
+         /// Where the Bots' models come from: a saved key or address changes or goes, or a server someone names is added.
+         case provider(String)
++        case fallbacks(String, String, Bool, [String])
+         /// One change to the apps the Bots can use, named by its call.
+         case apps(String)
+     }
+     private let actions: Set<Action>
+--- a/App/HQMac/HQMacBotEditor.swift
++++ b/App/HQMac/HQMacBotEditor.swift
+@@ -431,6 +431,7 @@
+                     }
+                     .accessibilityIdentifier("hq-bot.thinking")
+                 }
++                HQMacFallbackRow(model: model)
+             } footer: { HQSectionFooter {
+                 Text(hqText("For its new chats and any chat without a model of its own."))
+             } }

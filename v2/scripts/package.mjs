@@ -215,7 +215,7 @@ async function main() {
         // A chat suggested by Siri opens in HQ.
         NSUserActivityTypes: ['INSendMessageIntent'],
         CFBundleURLTypes: [{ CFBundleURLName: bundleID + '.connect', CFBundleURLSchemes: ['hermes'] }],
-        NSAppleEventsUsageDescription: 'Read the Gmail inbox you select in Mail for a Bot, open a draft for review or control Music with your Device Access choices.',
+        NSAppleEventsUsageDescription: 'Read the selected Gmail inbox in Mail, open a draft for review, control Music or arrange an app window when you approve.',
         NSContactsUsageDescription: 'Look up contacts for Bots using only the fields enabled in Device Access.',
         NSLocationUsageDescription: 'Share this Mac’s location with Bots at the precision chosen in Device Access.',
         NSLocationWhenInUseUsageDescription: 'Share this Mac’s location when enabled in Device Access.',

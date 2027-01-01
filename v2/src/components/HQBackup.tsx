@@ -5,7 +5,7 @@ import type { HQHostReply } from '../shared/hqHost'
 import { uiText } from '../shared/localization'
 import { useHQ } from '../store'
 import { Field } from './GatewaySignIn'
-import { Row, Section, Spinner } from './ui'
+import { Row, Section, Select, Spinner } from './ui'
 
 type Summary = NonNullable<HQHostReply['backup']>
 export function backupSummary(backup: Summary) {
@@ -17,6 +17,8 @@ type Restore = { busy: boolean; wait(value: boolean): void; done(backup: Summary
 /** The password exists only for this interaction. File paths never reach the window. */
 export function HQBackup({ restore }: { restore?: Restore }) {
   const locked = useHQ(s => !!s.host?.readOnly)
+  const bots = useHQ(s => s.bots).filter(bot => !bot.members && bot.id !== 'all' && !bot.hidden)
+  const [profile, select] = useState('')
   const [open, expand] = useState(false)
   const [password, enter] = useState('')
   const [again, repeat] = useState('')
@@ -25,8 +27,9 @@ export function HQBackup({ restore }: { restore?: Restore }) {
   const [result, show] = useState('')
   const title = uiText(restore ? 'Restore Bots' : 'Back up Bots')
   const busy = saving || !!restore?.busy
-  const ready = !busy && !locked && password.trim().length >= 12 && (restore || password === again)
+  const ready = !busy && !locked && (!profile || bots.some(bot => bot.id === profile)) && password.trim().length >= 12 && (restore || password === again)
   function reset() {
+    select('')
     enter('')
     repeat('')
     expand(false)
@@ -38,7 +41,7 @@ export function HQBackup({ restore }: { restore?: Restore }) {
     restore?.wait(true)
     fail('')
     try {
-      const { backup } = await window.hq.call('hqHost', { action: restore ? 'restoreBots' : 'backupBots', password })
+      const { backup } = await window.hq.call('hqHost', { action: restore ? 'restoreBots' : 'backupBots', password, ...(!restore && profile && { profile }) })
       if (!backup) return
       reset()
       if (restore) restore.done(backup)
@@ -62,6 +65,9 @@ export function HQBackup({ restore }: { restore?: Restore }) {
         <p className="hint">{uiText(restore
           ? 'Use only a backup you trust. HQ won’t replace existing files or Bots.'
           : 'Use at least 12 characters. HQ can’t recover this password. Keep it separate from the backup.')}</p>
+        {!restore && !!bots.length && <Row right={<Select label={uiText('Include in backup')} value={profile} change={select} disabled={busy}
+          options={[[ '', uiText('All Bots') ], ...bots.map(bot => [bot.id, bot.name] as [string, string])]} />}>{uiText('Include in backup')}</Row>}
+        {!!profile && <p className="hint">{uiText('Only this Bot, its chats, managed folder, spending limits and paused schedules travel. Review the files first. Shared boards and sign-ins stay here.')}</p>}
         <Field label={uiText('Backup password')} value={password} change={enter} type="password" reveal maxLength={4096} disabled={busy} />
         {!restore && <Field label={uiText('Repeat password')} value={again} change={repeat} type="password" maxLength={4096} disabled={busy} />}
         {!restore && again && password !== again && <p className="hint">{uiText('Passwords don’t match.')}</p>}

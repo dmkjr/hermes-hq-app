@@ -1,0 +1,44 @@
+--- a/App/HQMac/HQMacConnectors.swift
++++ b/App/HQMac/HQMacConnectors.swift
+@@ -12,7 +12,7 @@
+ 
+     static var keywords: [String] {
+         [title, add, "add connector", "connect apps", "connected apps", "integrations", "Composio",
+-         "API key", "bot access", "calendar", "reminders"] + ComposioCatalog.featured.map(\.name)
++         "API key", "bot access", "calendar", "reminders", "MCP servers", hqText("MCP servers")] + ComposioCatalog.featured.map(\.name)
+     }
+ 
+     static func available(_ mac: HQMacBots?) -> Bool {
+--- a/HermesKit/HQMac/HQMacApps.swift
++++ b/HermesKit/HQMac/HQMacApps.swift
+@@ -173,6 +173,12 @@
+         return try await confirmed(method, prove(method), params)
+     }
+ 
++    func changeMcp(_ params: [String: JSONValue]) async throws -> JSONValue {
++        let method = "hq.mcp.change"
++        guard mac.changes(method) else { throw mac.misread }
++        return try await confirmed(method, prove(method), params)
++    }
++
+     // MARK: Saying yes
+ 
+     /// Thrown when the person cancelled the check: nothing was sent, and there is nothing to say.
+--- a/App/ConnectApps/ConnectAppsViews.swift
++++ b/App/ConnectApps/ConnectAppsViews.swift
+@@ -292,6 +292,7 @@
+                 }
+                 .id("connect-apps.directory.top")
+                 HQMacDirectApps(model: model, query: query)
++                if !searching, let mac = model.mac { HQMacMcpServers(mac: mac) }
+                 if popular && !searching { HQMacLocalApps(model: model) }
+                 Section {
+                     ForEach(visibleApps) { app in
+@@ -630,6 +631,7 @@
+                         else { Text("Each enabled bot can use every app you connect.") }
+                     } }
+                     .id("connect-apps.home.top")
++                    if let mac = model.mac { HQMacMcpServers(mac: mac) }
+                     HQMacLocalApps(model: model)
+                     if let words = model.macBarred { Section { Text(words).foregroundStyle(Color.hqLabel2).accessibilityIdentifier("hq-mac.apps.barred") } }   // [hq-mac]
+                     if let error = model.connectedError {

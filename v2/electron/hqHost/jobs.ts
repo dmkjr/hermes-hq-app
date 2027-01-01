@@ -310,7 +310,7 @@ function checkedPayload(value: unknown, main: boolean): Payload {
   }
   return { kind: 'agentTurn', message: text, ...(model ? { model } : {}) }
 }
-function checkedConfig(c: Fields): Config {
+export function checkedConfig(c: Fields): Config {
   const target = c.sessionTarget ?? 'isolated'
   if (target !== 'isolated' && target !== 'main')
     throw invalid('Choose Isolated or Main session for where this runs.')
@@ -597,6 +597,13 @@ export class HostJobs {
     )
     return paged('entries', entries, total, offset, limit)
   }
+  /** No prompts, identifiers or error details in operational reports. */
+  summary() {
+    const [row] = this.rows<{ active: number; failed: number }>(
+      "SELECT count(CASE WHEN enabled THEN 1 END) AS active, count(CASE WHEN last_status IN ('error','interrupted') THEN 1 END) AS failed FROM hq_jobs",
+    )
+    return { ...this.status(), ...row }
+  }
   private status() {
     const [{ jobs, next }] = this.rows<{ jobs: number; next: number | null }>(
       'SELECT count(*) AS jobs, min(CASE WHEN enabled THEN next END) AS next FROM hq_jobs',
@@ -654,7 +661,12 @@ export class HostJobs {
     if (n >= jobLimit) throw invalid('HQ can keep ' + jobLimit + ' schedules. Delete one you no longer need.')
     return { bot, config, enabled, next }
   }
-  private add(params: Fields, by?: JobCaller) {
+  /** The importing Bot and its schedules commit together. Announce only after the enclosing transaction commits. */
+  importPaused(agentId: string, config: Config) {
+    const added = this.add({ ...config, agentId, enabled: false }, undefined, true)
+    return () => this.after('added', { jobId: added.id, agentId })
+  }
+  private add(params: Fields, by?: JobCaller, defer = false): Fields {
     const { bot, config, enabled } = this.check(params)
     // Also when it is off: whoever turns it on later goes by what stands there.
     by?.check(bot)
@@ -671,7 +683,7 @@ export class HostJobs {
       now,
       enabled ? this.plan(config.schedule, id, now) : null,
     )
-    this.after('added', { jobId: id, agentId: bot })
+    if (!defer) this.after('added', { jobId: id, agentId: bot })
     return this.reply(this.row(id))
   }
   private update(params: Fields, by?: JobCaller) {

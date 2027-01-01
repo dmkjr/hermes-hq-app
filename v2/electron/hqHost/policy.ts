@@ -260,7 +260,7 @@ export function namesOwnData(command: string, rules: Rules) {
 }
 
 /** The tools whose answers come from a connected app. A chat that used one holds text a stranger may have written. */
-export const appTools = ['find_app_tools', 'read_app_tool', 'use_app_tool', 'read_mac_calendar', 'read_mac_reminders', 'read_mac_gmail', 'read_mac_google_drive']
+export const appTools = ['find_app_tools', 'read_app_tool', 'use_app_tool', 'read_mac_calendar', 'read_mac_reminders', 'read_mac_gmail', 'read_mac_google_drive', 'direct_notion', 'direct_linear', 'find_mcp_tools', 'use_mcp_tool', 'browser_control', 'computer_control', 'delegate_task', 'ask_installed_agent']
 export const appsNote = 'This chat holds text from a connected app. Opening a page can send some of it to that site.'
 const folderNote = 'The Bot can change files in its folder at any time. This runs whatever they hold at that moment.'
 

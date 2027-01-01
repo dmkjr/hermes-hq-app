@@ -108,6 +108,7 @@ def seed_sessions(profiles):
 
 connections = os.getenv('HQ_SIM_CONNECTIONS') == '1'
 connector_catalog = connections or os.getenv('HQ_SIM_MORE') == '1'
+connector_presets = ['linear', 'notion', 'slack', 'googlecalendar', 'googledrive', 'stripe_mcp', 'figma']
 questions = os.getenv('HQ_SIM_QUESTIONS') == '1'
 live_question = "How many samples?"
 if connections:
@@ -501,6 +502,8 @@ def rpc(method, params):
                                     cwd='/fixture/studio', uptime_seconds=92,
                                     output_tail='\n'.join(f'Lighting sample {i} ready' for i in range(1, 17)))])
     if connector_catalog:
+        if method == 'mcp.catalog':
+            return dict(servers=[dict(name=app, transport='http', auth_type='oauth') for app in connector_presets])
         if method == 'connectors.list':
             return dict(available=True, connectors=[dict(connector='gmail', enabled=True, connected=True,
                                                          connection_status='active')])
@@ -670,7 +673,7 @@ def handler(gateway):
                 ]))
             if connector_catalog and path == '/api/mcp/catalog' and self.authed(path):
                 return self.reply(200, dict(entries=[dict(name=app, transport='http', auth_type='oauth')
-                    for app in ['linear', 'notion', 'slack', 'googlecalendar', 'googledrive', 'stripe_mcp', 'figma']]))
+                    for app in connector_presets]))
             if os.getenv('HQ_SIM_TILES') == '1' and path == '/api/analytics/usage' and self.authed(path):
                 return self.reply(200, dict(period_days=7, totals=dict(total_input=2500,total_output=700,total_sessions=5),
                     daily=[dict(day="2026-12-01",input_tokens=500),dict(day="2026-12-02",input_tokens=2000)]))

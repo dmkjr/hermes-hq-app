@@ -1,0 +1,7 @@
+{
+  "for": ["ios", "mac", "windows"],
+  "kind": "new",
+  "title": "Browse with a Bot you run in HQ",
+  "detail": "Sign in privately on your computer. Review each browser step or supported window change in chat, including on a paired iPhone or iPad.",
+  "test": "Ask a Bot to open a site, share controls and decline a click. Take over, then stop the reply. Check that the browser closes."
+}

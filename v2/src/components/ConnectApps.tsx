@@ -1,3 +1,4 @@
+import { HQDirectApps, directMatches } from './HQDirectApps'
 import { computerText, computerWords } from '../computerText'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
@@ -8,6 +9,9 @@ import { errorWords } from '../shared/errorWords'
 import { errorText } from '../shared/identity'
 import { isHQ } from '../shared/availability'
 import { modal, openAgent, set, settings, startDraft, useHQ } from '../store'
+import { useMcpDirectory } from './HQMcp'
+import type { Channel } from '../shared/hqChannels'
+import { ChannelCards, ChannelSetup, channelMatches } from './HQChannels'
 import { AppMark } from './AppMark'
 import { Face } from './Face'
 import { appApprovalDetail, HQAppAccess, HQMacApps } from './HQAppAccess'
@@ -117,7 +121,7 @@ function useApps(id: string) {
   }
 }
 type Data = ReturnType<typeof useApps>
-type Place = { page: 'app' | 'setup'; id: string; app?: AppEntry } | { page: 'key' }
+type Place = { page: 'channel'; id: string; provider: Channel; app?: never } | { page: 'app' | 'setup'; id: string; app?: AppEntry } | { page: 'key' }
 
 /** Connectors other people made, from the public list. Typing settles before it asks. */
 function useCommunity(query: string, limit: number) {
@@ -174,13 +178,15 @@ function Apps({ bot, picker }: { bot: Bot; picker: ReactNode }) {
   const [query, type] = useState('')
   const [category, pick] = useState('')
   const [browse, all] = useState(false)
+  const mcp = useMcpDirectory(own, locked, query)
   const [shown, more] = useState(pageStep)
   const [place, go] = useState<Place>()
+  const [refreshDirect, refreshConnections] = useState(0)
   const [fresh, celebrate] = useState('')
   const list = useRef<HTMLDivElement>(null)
   const search = useRef<HTMLInputElement>(null)
   const header = useRef<HTMLDivElement>(null)
-  const openFirst = useFirstMatch(list, place ? '' : query, '[data-app]')
+  const openFirst = useFirstMatch(list, place ? '' : query, '[data-app], .mcp-servers button.row')
   const previous = useRef<{ id: string; top: number } | undefined>(undefined)
   const selected = place && 'id' in place ? apps.find((app) => app.id === place.id) ?? place.app : undefined
   const open = !!place
@@ -312,9 +318,11 @@ function Apps({ bot, picker }: { bot: Bot; picker: ReactNode }) {
         {place && <Button plain icon={ArrowLeft} label={uiText('Back to apps')} onClick={back} />}
         <div className="apps-title">{!place && <h2 className="ellipsis">{uiText('Connect Apps')}</h2>}</div>
         {!place && picker}
-        {!place && <Button plain icon={RefreshCw} data-page-refresh label={uiText('Refresh apps')} size={16} onClick={data.refresh} />}
+        {!place && <Button plain icon={RefreshCw} data-page-refresh label={uiText('Refresh apps')} size={16} onClick={() => { data.refresh(); mcp.reload(); refreshConnections(n => n + 1) }} />}
       </div>
-      {place?.page === 'key' || (place?.page === 'setup' && selected) ? (
+      {place?.page === 'channel' ? (
+        <ChannelSetup bot={bot} provider={place.provider} locked={locked} />
+      ) : place?.page === 'key' || (place?.page === 'setup' && selected) ? (
         <Setup key={place.page} bot={bot} app={place.page === 'setup' ? selected : undefined} project={data.project}
           refresh={data.refresh}
           ready={(app) => {
@@ -359,12 +367,16 @@ function Apps({ bot, picker }: { bot: Bot; picker: ReactNode }) {
             {own && !filtering && !locked && (
               <div className="box">
                 <Row icon={Plus} label={uiText('Add connector')}
-                  detail={uiText(data.project?.linked ? 'Connect Notion, Slack and more.' : 'Connect Notion, Slack and more with a Composio project key.')}
+                  detail={uiText('Browse apps or sign in directly below.')}
                   action={() => narrow(() => { all(true); search.current?.focus() })}>
                   {uiText('Add connector')}
                 </Row>
               </div>
             )}
+            {own && !category && <HQDirectApps refresh={refreshDirect} key={bot.id} bot={bot} locked={locked} query={query} />}
+            {own && !category && mcp.section}
+            {own && !category && <ChannelCards agentId={bot.id} query={query}
+              open={provider => show({ page: 'channel', id: 'messaging-' + provider, provider })} />}
             {own && !category && !browse && <HQMacApps bot={bot} locked={locked} query={query} />}
             {locked && <p className="hint">{own ? computerText('HQ is read-only on this Mac. You can browse apps here.') : uiText('This gateway is read-only. You can browse apps here.')}</p>}
             {filtering ? (
@@ -389,7 +401,7 @@ function Apps({ bot, picker }: { bot: Bot; picker: ReactNode }) {
                     </button>
                   </section>
                 )}
-                {!results.length && !others.length && !data.loading && !community.waiting && (
+                {!(own && !category && (directMatches(query) || channelMatches(query).length)) && !results.length && !others.length && (!mcp.visible || category) && !data.loading && !community.waiting && (
                   <div className="search-empty">
                     {uiText('No matching apps')}
                     <button className="link" onClick={() => narrow(() => { type(''); pick('') })}>{uiText('Clear search')}</button>

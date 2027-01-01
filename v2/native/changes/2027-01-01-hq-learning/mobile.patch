@@ -1,0 +1,12 @@
+--- a/App/HQMac/HQMacBotPages.swift
++++ b/App/HQMac/HQMacBotPages.swift
+@@ -433,6 +433,9 @@
+                 row(hqText("Instructions"), "text.alignleft", "soul") { model.openMacText(.instructions(model.botId)) }
+                 if mac.offers("hq.notes.get") { row(hqText("Notes"), "note.text", "notes") { model.openMacText(.notes(model.botId)) } }
+                 if mac.offers("hq.files.list") { row(hqText("Files"), "folder", "files") { model.openMacFiles() } }
++                if mac.offers("hq.assistance.get") {
++                    row(hqText("Check-ins & learning"), "alarm", "assistance") { model.openMacAssistance() }
++                }
+                 if mac.offers("hq.skills.list") { row(hqText("Skills"), "square.grid.2x2", "skills") { model.openMacSkills() } }
+                 if HQMacConnectors.available(mac) { row(hqText(HQMacConnectors.title), "powerplug.fill", "apps") { model.openMacApps() } }
+             } footer: { HQSectionFooter { Text(hqText("Notes are what this Bot remembers. You can read, change and delete them.")) } }

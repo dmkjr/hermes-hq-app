@@ -30,6 +30,15 @@ export class HostAlerts {
   constructor(private readonly deps: HostAlertsDeps) {}
 
   receive(event: string, payload: Fields) {
+    if (event === 'chat' && payload.checkIn === true && payload.state === 'final') {
+      const sid = string(payload.sessionKey)
+      const profile = owner(sid)
+      if (!profile || this.deps.followed(profile, sid) || (sid.endsWith(':main') && this.deps.watched())) return
+      if (this.deps.preferences()?.projectNotify?.some((p) => p.profile === profile && p.session === sid)) return
+      // No personal commitment or filename in a background banner.
+      return this.send({ profile, sid, eventId: 'reply:' + sid + ':' + String(record(payload.message).timestamp),
+        title: '', category: 'replies', detail: uiText('New check-in') })
+    }
     if (event === 'hq.access.changed') return this.gave(payload)
     if (event === 'cron.changed') return payload.action === 'finished' ? this.ran(payload) : undefined
     const ask = askedEvent(event, payload)
@@ -75,6 +84,10 @@ export class HostAlerts {
     if (p.kind === 'provider') return this.provider(p, phone)
     if (p.kind === 'app') return this.app(p, phone)
     const bot = notificationPreview(string(p.name)) || string(p.agentId)
+    if (p.kind === 'fallbacks') {
+      const detail = uiText('{phone} changed fallback models for {Bot}.').replace(/\{(phone|Bot)\}/g, (_, field) => field === 'phone' ? phone : bot)
+      return this.deps.tell(uiText('Fallback models'), detail)
+    }
     const named = notificationPreview(string(p.renamed))
     const words = uiText(
       p.kind !== 'bot' ? '{phone} can now use Bots with Full access.'

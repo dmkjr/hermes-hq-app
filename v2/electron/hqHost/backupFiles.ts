@@ -192,6 +192,7 @@ export async function writeFiles(
   roots: HostLocations,
   ids: string[],
   managed: Set<string>,
+  single = false,
 ) {
   const contents = new Contents(ids)
   async function visit(dir: string, prefix: string, before: BigIntStats) {
@@ -239,7 +240,8 @@ export async function writeFiles(
       await visit(dir, 'bots/' + id, info)
     }
   }
-  for (const name of ['unread-files', 'task-files']) {
+  // These directories are shared by the whole installation, outside a Bot's managed folder.
+  for (const name of single ? [] : ['unread-files', 'task-files']) {
     const dir = join(roots.dir, name)
     const info = await statIfPresent(dir)
     if (info) {

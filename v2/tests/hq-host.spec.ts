@@ -356,3 +356,78 @@ test('an app that signs people in itself gets guidance, never a sign-in', async 
   await expect(codex.getByRole('button', { name: /^Sign in/ })).toHaveCount(0)
   await expect(codex.getByRole('textbox')).toHaveCount(0)
 })
+
+test('HQ Jobs opens workflows from More, the pin and search while keeping the draft', async ({ hq }) => {
+  const model = await modelServer()
+  try {
+    const chat = await firstBot(hq, model.address)
+    await chat.locator('#composer').fill('Keep the garden draft')
+    const rail = chat.locator('.place-bar')
+    for (const route of ['more', 'pin', 'search']) {
+      if (route === 'more') {
+        await rail.getByRole('button', { name: 'More', exact: true }).click()
+        await chat.getByRole('group', { name: 'More destinations' }).getByRole('button', { name: 'Jobs', exact: true }).click()
+      } else if (route === 'pin') await rail.getByRole('button', { name: 'Jobs', exact: true }).click()
+      else {
+        await chat.getByRole('button', { name: 'Search', exact: true }).click()
+        const search = chat.getByRole('dialog', { name: 'Search' }).getByRole('combobox')
+        await search.fill('workflows')
+        await expect(chat.getByRole('option').first().locator('strong')).toHaveText('Jobs')
+        await search.press('Enter')
+      }
+      await button(chat, /^Workflows$/).click()
+      const sheet = chat.locator('dialog.hq-workflows')
+      if (route === 'more') {
+        await sheet.getByRole('button', { name: 'New workflow' }).click()
+        await sheet.getByLabel('Workflow name').fill('Garden notes')
+        await sheet.getByLabel('Instructions').fill('Describe the beans')
+        await sheet.getByRole('button', { name: 'Add step' }).click()
+        await sheet.getByLabel('Instructions').last().fill('Check the plan')
+        await sheet.getByRole('switch', { name: 'Ask before this step' }).last().click()
+        await sheet.getByRole('button', { name: 'Save' }).click()
+        await expect(sheet.getByRole('button', { name: 'Run now' })).toBeVisible()
+        await sheet.getByRole('button', { name: 'Back', exact: true }).click()
+      }
+      await expect(sheet.getByRole('button', { name: /^Garden notes/ })).toBeVisible()
+      await chat.keyboard.press('Escape')
+      await expect(sheet).toHaveCount(0)
+      await chat.keyboard.press('Escape')
+      await expect(chat.locator('#composer')).toHaveValue('Keep the garden draft')
+    }
+    expect(model.prompts()).toHaveLength(0)
+  } finally { await model.close() }
+})
+
+test('Check-ins & learning opens for the chat Bot from Bot Info and search, with a draft intact', async ({ hq }) => {
+  const model = await modelServer()
+  try {
+    const chat = await firstBot(hq, model.address)
+    const editor = chat.locator('#composer')
+    await editor.fill('Unsent garden plan')
+    await chat.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' })
+    await button(chat, 'Chat actions').press('Enter')
+    await chat.getByRole('menuitem', { name: 'Bot Info' }).press('Enter')
+    const title = 'Check-ins & learning'
+    await button(chat, title).click()
+    const panel = chat.getByRole('dialog', { name: title })
+    const checkIns = panel.getByRole('switch', { name: 'Check in with me' })
+    await expect(checkIns).not.toBeChecked()
+    await expect(panel.getByRole('switch', { name: 'Suggest skills' })).not.toBeChecked()
+    await checkIns.press('Space')
+    await expect(panel.getByRole('combobox', { name: 'Maximum per 24 hours' })).toHaveValue('3')
+    await chat.keyboard.press('Escape')
+    await expect(chat.getByRole('main', { name: 'Bot Info' })).toBeVisible()
+    await chat.keyboard.press('Escape')
+    await expect(editor).toHaveValue('Unsent garden plan')
+    await chat.emulateMedia({ colorScheme: 'light', reducedMotion: 'reduce' })
+    await chat.getByRole('button', { name: 'Search', exact: true }).click()
+    await chat.getByRole('dialog', { name: 'Search' }).getByRole('combobox').fill('proactive')
+    await chat.getByRole('option').filter({ hasText: title }).click()
+    await expect(checkIns).toBeChecked()
+    await chat.keyboard.press('Escape')
+    await expect(editor).toHaveValue('Unsent garden plan')
+    expect(model.prompts()).toHaveLength(0)
+  } finally {
+    await model.close()
+  }
+})

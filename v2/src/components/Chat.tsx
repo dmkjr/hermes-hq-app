@@ -6,6 +6,7 @@ import { openSide, get } from '../store'
 import { ChatAnnouncements } from './ChatAnnouncements'
 import { memo, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type DragEvent } from 'react'
 import {
+  Users,
   Volume2,
   VolumeX,
   ArrowDown,
@@ -41,6 +42,8 @@ import {
 } from '../store'
 import type { Bot, Thread } from '../shared/types'
 import { isHQ, isRemote } from '../shared/availability'
+import { canHaveTeam } from '../shared/hqTeam'
+import { HQTeamChat } from './HQTeamChat'
 import { HQFirstChat } from './HQSetup'
 import { branchChat } from '../sessionActions'
 import { headerModel } from '../shared/header-model'
@@ -199,6 +202,9 @@ export function ChatPane({ bot, t, showInfo, covered }: { bot: Bot; t: Thread; s
       reflectReactions(t.profile,t.sid,reactionEnabled)
   },[reactionTouched,reactionEnabled,canConnect,t.sid,t.profile,t.cachedAt,t.loading,t.error,t.readonly])
   const [at, menu] = useState<MenuPoint>()
+  const [teamChat, showTeam] = useState<string>()
+  const teamSid = hq && !bot.members && t.sid && canHaveTeam(t.sid) ? t.sid : undefined
+  useEffect(() => showTeam(undefined), [key, teamSid])
   const clawCan=useClawSessionInfo(undefined,claw&&!!at)?.can
   const reads=useHQ(s=>readsAloud(s.prefs))
   const [readMenu, showReadMenu] = useState<MenuPoint>()
@@ -681,6 +687,7 @@ export function ChatPane({ bot, t, showInfo, covered }: { bot: Bot; t: Thread; s
       {!starting&&!bot.members&&prefs.sessionStrip&&!find&&<ChatTabs bot={bot} sid={t.sid}/>}
       {readMenu && <Menu at={readMenu} close={()=>showReadMenu(undefined)}
         items={[{label:uiText("Stop Reading Replies Aloud"),icon:VolumeX,action:()=>setReadReplies(false)}]}/>}
+      {teamSid && teamSid === teamChat && <HQTeamChat key={key} sid={teamSid} chatKey={key} close={() => showTeam(undefined)} />}
       {at && botActions && (
         <Menu
           at={at}
@@ -691,6 +698,7 @@ export function ChatPane({ bot, t, showInfo, covered }: { bot: Bot; t: Thread; s
           ]}
           items={menuGroups([
             ...botActions.slice(1),
+            ...(teamSid ? [{ label: uiText('Team chat'), icon: Users, disabled: !online, action: () => showTeam(teamSid) }] : []),
             ...(t.next || t.rows.length > 30 ? [{ label: uiText("Go to first message"), icon: ArrowUpToLine, hint: '⌘ Home', disabled: !!t.next && !online, action: () => void toStart() }] : []),
             ...(claw && !hq && t.sid ? [{ label: uiText("Side Chat"), hint: '/btw', disabled: !online, action: () => openSide(key) }] : []),
             ...(claw ? clawParentActions(t) : []),

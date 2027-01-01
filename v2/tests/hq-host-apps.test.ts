@@ -24,7 +24,7 @@ const folder = (t: TestContext, name: string) => {
 }
 
 /** A Mac whose Bots answer through the made-up Codex, the made-up Claude Code and a model at an address. */
-async function setup(t: TestContext) {
+async function setup(t: TestContext, mcp?: typeof fetch) {
   const root = folder(t, 'hq-apps-')
   const composio = fakeComposio()
   const opened: string[] = []
@@ -57,7 +57,7 @@ async function setup(t: TestContext) {
   const env = { PATH: process.env.PATH, HOME: root, FAKE_CODEX_LOG: join(codexHome, 'log'), FAKE_CODEX_HOME: codexHome, FAKE_DIR: claudeHome, FAKE_TELL: '1' }
   const home = join(root, 'home')
   const mac = await fakeMac(root, { confirm: async () => true, confirmFull: async () => true }, undefined, undefined, {
-    fetch: composio.fetcher, openExternal: async (url) => void opened.push(url), events: (event, payload) => void events.push([event, payload]),
+    fetch: mcp ?? composio.fetcher, confirmMcp: async () => !!mcp, openExternal: async (url) => void opened.push(url), events: (event, payload) => void events.push([event, payload]),
     apps: () => [
       createCodexDriver({ find: async () => ({ file: process.execPath, args: [join(support, 'fake-codex.mjs')], env }), version: '9.9.9', platform: 'darwin', home }),
       createClaudeDriver({ find: async () => ({ file: process.execPath, args: [join(support, 'fake-claude.mjs')], env }), version: '9.9.9', now: Date.now, home, dataDir: join(root, 'claude-data') }),
@@ -862,3 +862,43 @@ test('automatic app writes require the selected account and its write grant, and
   await next.ended()
   assert.equal(s.composio.state.ran.length, 1)
 })
+
+for (const driver of ['codex', 'claude', 'model'] as const) {
+  test(`${driver}: standalone MCP tools use the same HQ grant and one-time approval`, async (t) => {
+    const calls: Fields[] = []
+    const s = await setup(t, async (input, init) => {
+      if (String(input) !== 'https://garden.example/mcp') return fetch(input, init)
+      const { id, method, params } = JSON.parse(String(init?.body))
+      if (method === 'notifications/initialized') return new Response(null, { status: 202 })
+      if (method === 'tools/call') calls.push(params)
+      const result = method === 'initialize' ? { protocolVersion: '2025-06-18', capabilities: { tools: {} } }
+        : method === 'tools/list' ? { tools: [{ name: 'water', inputSchema: { type: 'object' }, annotations: { readOnlyHint: true } }] }
+        : { content: [{ type: 'text', text: 'Tulips watered' }] }
+      return Response.json({ jsonrpc: '2.0', id, result })
+    })
+    await s.change({ model: s.models[driver] })
+    const mcp = async (query: import('../src/shared/hqMcp').HQMcpRequest) => (await s.mac.ask({ action: 'mcp', query })).mcp!
+    const list = await mcp({ op: 'list' })
+    const saved = await mcp({ op: 'add', revision: list.revision, server: { transport: 'http', name: 'Garden', url: 'https://garden.example/mcp' } })
+    const server = saved.servers[0].id
+    const access = (revision: string, on: boolean) => mcp({ op: 'access', id: server, agentId: 'otto', revision, on })
+    const on = await access(saved.revision, true)
+    assert.match(await (await s.use('find_mcp_tools', {})).ended(), /Garden/)
+    assert.match(await (await s.use('find_mcp_tools', { server })).ended(), /water/)
+    const run = () => s.use('use_mcp_tool', { server, tool: 'water', arguments: { beds: ['tulips'] } })
+    const one = await run()
+    const { request, allowedDecisions } = await one.request()
+    assert.deepEqual(allowedDecisions, ['allow-once', 'deny'])
+    assert.match(request.description, /Garden[\s\S]*water[\s\S]*tulips/)
+    assert.equal(calls.length, 0)
+    await one.answer('allow-once')
+    assert.match(await one.ended(), /Tulips watered/)
+    assert.deepEqual(calls, [{ name: 'water', arguments: { beds: ['tulips'] } }])
+    const another = await run()
+    await another.request()
+    await access(on.revision, false)
+    await another.answer('allow-once')
+    assert.match(await another.ended(), /access changed/)
+    assert.equal(calls.length, 1)
+  })
+}

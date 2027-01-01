@@ -1,0 +1,7 @@
+{
+  "for": ["mac", "windows", "ios"],
+  "kind": "new",
+  "title": "Connect your own MCP servers",
+  "detail": "Test an MCP server and choose which Bots can use its tools. Connect over HTTPS from a paired device or add a trusted local program on your computer.",
+  "test": "Add a test server, allow one Bot, approve a tool call and revoke access while another call is waiting."
+}

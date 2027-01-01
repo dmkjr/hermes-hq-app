@@ -1,0 +1,7 @@
+{
+  "for": ["ios", "mac", "windows"],
+  "kind": "new",
+  "title": "Workflows in Jobs",
+  "detail": "Link steps across Bots you run in HQ. Start on a schedule, from a message or by webhook, review results and retry a failed step.",
+  "test": "Create a two-Bot workflow in Jobs, require approval before the second step, then approve on a paired device and check the result chat."
+}

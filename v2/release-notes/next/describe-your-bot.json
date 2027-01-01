@@ -1,0 +1,7 @@
+{
+  "for": ["ios", "mac", "windows"],
+  "kind": "new",
+  "title": "Describe your Bot",
+  "detail": "Tell HQ what you want a new Bot to do. HQ drafts a name, purpose and instructions on your device for you to review and edit before creating the Bot.",
+  "test": "Describe a Bot for meeting notes, change its name and use the draft. Check that Ask first stays selected and no message is sent when you create it."
+}

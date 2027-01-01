@@ -1,0 +1,7 @@
+{
+  "for": ["ios", "mac", "windows"],
+  "kind": "new",
+  "title": "Team chats with your HQ Bots",
+  "detail": "Invite up to four specialists to an HQ chat. Ask one by name or ask the whole team, review what they receive and see each report in the same conversation.",
+  "test": "Open Team chat from a chat’s menu, add two Bots and send @team a question. Approve one task, stop the next and reassign it."
+}

@@ -1,5 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { ArrowLeft, BookOpen, Brain, FolderOpen, FolderSearch, MessageCircle, PenLine, Plus, RefreshCw, Search, Settings2, Trash2, UserRound, X } from 'lucide-react'
+import { AlarmClock, ArrowLeft, BookOpen, Brain, FolderOpen, FolderSearch, MessageCircle, PenLine, Plus, RefreshCw, Search, Settings2, Trash2, UserRound, X } from 'lucide-react'
 import { matchWords } from '../shared/agent'
 import { displayName } from '../shared/displayName'
 import { errorWords } from '../shared/errorWords'
@@ -935,8 +935,9 @@ export function HQKnowledgeRows({ bot, memory, skills }: { bot: Bot; memory?: ()
   const open = useHQ((s) => !!s.modal || !!s.workspace)
   const data = useResource(async () => {
     if (open) return
-    const [notes, all] = await Promise.all([ask({ action: 'notes', profile: bot.id }), ask({ action: 'skills' })])
-    return { notes: readNotes(notes.notes?.text ?? '').length, skills: (all.skills ?? []).filter((skill) => has(skill, bot.id) && !skill.problem) }
+    const [notes, all, help] = await Promise.all([ask({ action: 'notes', profile: bot.id }), ask({ action: 'skills' }),
+      ask({ action: 'assistance', profile: bot.id }).catch(() => undefined)])
+    return { help: help?.assistance, notes: readNotes(notes.notes?.text ?? '').length, skills: (all.skills ?? []).filter((skill) => has(skill, bot.id) && !skill.problem) }
   }, [bot.id, open], true)
   const { value } = data
   const names = value?.skills.map((skill) => displayName(skill.name)) ?? []
@@ -946,6 +947,12 @@ export function HQKnowledgeRows({ bot, memory, skills }: { bot: Bot; memory?: ()
         <Row icon={BookOpen} action={memory}
           detail={value && (value.notes === 1 ? uiText('1 note') : value.notes ? fill('%@ notes', String(value.notes)) : uiText('No notes yet'))}>
           {uiText('Memory')}
+        </Row>
+      )}
+      {!bot.members && (
+        <Row icon={AlarmClock} action={() => modal('hqAssistance', bot.id)}
+          detail={value?.help?.suggestions.length ? uiText('Suggested skill') : undefined}>
+          {uiText('Check-ins & learning')}
         </Row>
       )}
       {skills && (

@@ -29,6 +29,8 @@
 .gateways-dialog .row-body small {
   user-select: text;
 }
+.gateways-dialog.hq-fallbacks .row-body > span,
+.gateways-dialog.hq-fallbacks .row-body small,
 .gateways-dialog .gateway-description .row-body small {
   overflow: visible;
   white-space: normal;

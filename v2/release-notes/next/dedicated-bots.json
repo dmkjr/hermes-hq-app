@@ -1,0 +1,7 @@
+{
+  "for": ["ios", "mac", "windows"],
+  "kind": "new",
+  "title": "Keep Bots running while you’re away",
+  "detail": "Run HQ on a dedicated Mac or Linux server. Pair an iPhone or iPad over Tailscale to chat and manage schedules while your laptop is off.",
+  "test": "Pair with the private code, confirm the six digits, send a chat and check a scheduled reply after restarting HQ on the dedicated computer."
+}

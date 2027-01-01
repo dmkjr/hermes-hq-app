@@ -137,7 +137,7 @@ test('a phone is added with a yes on the Mac, renamed, trusted further and remov
     await expect(page.getByRole('button', { name: 'Turn Off' })).toHaveCount(0)
     await page.getByRole('button', { name: 'Add a Phone' }).click()
     const sheet = chat.getByRole('dialog', { name: 'Add a Phone' })
-    await expect(sheet.getByText('In HQ on your iPhone or iPad, choose Use Bots from my Mac, then Scan the Code.')).toBeVisible()
+    await expect(sheet.getByText('In HQ on your iPhone or iPad, choose Use Bots from a Mac or server, then Scan the Code.')).toBeVisible()
     await expect(sheet.locator('.hq-phone-qr svg')).toBeVisible()
     await looks(app, chat, '.hq-phone-code', (name) => info.outputPath('sheet-' + name + '.png'))
     // Every square of the code is four pixels wide, so a camera can read it on a plain screen as well.

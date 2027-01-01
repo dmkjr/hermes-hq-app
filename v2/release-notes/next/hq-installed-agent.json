@@ -1,0 +1,10 @@
+{
+  "for": [
+    "mac",
+    "windows"
+  ],
+  "kind": "new",
+  "title": "Consult an installed agent",
+  "detail": "Choose a trusted ACP program for a Bot with Full access. Review the exact brief each time and get the report back in chat.",
+  "test": "Open Edit Bot → Installed agent. Choose a program, review a request in chat and disconnect it. Bots with spending limits cannot start a handoff."
+}
