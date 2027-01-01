@@ -207,6 +207,7 @@ if [[ "$action" == "uninstall" ]]; then
   rm -f "${HOME}/.local/bin/hq-bot"
   rm -f "$APPS/hq-bot.desktop"
   rm -f "$APPS/com.hqbot.linux.desktop"
+  rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/com.hqbot.linux.bots.desktop"
   rm -f "$ICONS/512x512/apps/hq-bot.png"
   for size in 256x256 128x128 64x64 32x32; do
     rm -f "$ICONS/${size}/apps/hq-bot.png"

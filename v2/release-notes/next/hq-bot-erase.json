@@ -1,0 +1,7 @@
+{
+  "for": ["mac", "windows"],
+  "kind": "new",
+  "title": "Delete saved Bot data after disconnecting",
+  "detail": "Remove saved Bots, chats, credentials and phone pairings from this computer. Choose separately whether to move default Bot folders and HQ skills to the Trash.",
+  "test": "Remove your local gateway, open Run Bots again, review deletion and cancel. Check that your Bots still open."
+}

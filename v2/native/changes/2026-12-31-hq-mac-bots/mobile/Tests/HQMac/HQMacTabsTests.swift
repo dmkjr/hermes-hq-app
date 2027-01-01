@@ -26,8 +26,13 @@ extension HQMacTests { @MainActor @Suite("Tabs under a chat on your Mac", .seria
 
     private func barIsThere(_ phone: TalkingMac.Phone, lit tab: HQTab, _ step: String) {
         let bar = phone.tabs.desktopTabBar
-        #expect(bar.superview === phone.tabs.view && !bar.isHidden && bar.alpha == 1, "\(step): one bar, on screen")
-        #expect(phone.tabs.isTabBarHidden, "\(step): the system's bar never shows beside it")
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            // iPad keeps the system's tabs, which an open chat may cover.
+            #expect(bar.superview == nil, "\(step): HQ's own bar never shows beside the system's")
+        } else {
+            #expect(bar.superview === phone.tabs.view && !bar.isHidden && bar.alpha == 1, "\(step): one bar, on screen")
+            #expect(phone.tabs.isTabBarHidden, "\(step): the system's bar never shows beside it")
+        }
         #expect(phone.tabs.shownTab == tab, "\(step)")
     }
 

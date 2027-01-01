@@ -370,11 +370,22 @@ class Run implements DriverRun {
 
   // ------------------------------------------------------------ Start and end
 
-  async start(prepare: (input: RunInput) => Promise<{ server: Server; config: Fields; key: string }>) {
+  async start(platform: NodeJS.Platform, prepare: (input: RunInput) => Promise<{ server: Server; config: Fields; key: string }>) {
     const { input } = this
     let asked = false
     try {
       if (input.signal.aborted) return this.end({ reason: 'stopped' })
+      // Workspace-write on Windows and Linux limits writes but cannot contain reads.
+      // Ask for this reply only, before opening a thread or disclosing any history.
+      if (platform !== 'darwin' && input.guard.access !== 'full') {
+        const decision = await input.guard.approve({
+          kind: 'access', always: true,
+          title: 'Allow Codex to read outside this Bot’s folder?',
+          detail: 'On this computer, Codex can read files you can access and share their contents with its provider. Allow this for one reply?',
+        }, input.signal)
+        if (input.signal.aborted || decision === 'stopped') return this.end({ reason: 'stopped' })
+        if (!allowed(decision)) return this.end(this.fail({ code: 'refused', message: 'Codex did not receive the message. Choose another model to keep reads inside the Bot’s folder.' }))
+      }
       const { server, config, key } = await prepare(input)
       this.server = server
       if (input.signal.aborted) return this.end({ reason: 'stopped' })
@@ -1420,7 +1431,7 @@ export function createCodexDriver(deps: CodexDeps): Driver {
         if (end.reason === 'failed' && end.error.code === 'signIn') known = undefined
         rest()
       })
-      void run.start(prepare)
+      void run.start(platform, prepare)
       return run
     },
 

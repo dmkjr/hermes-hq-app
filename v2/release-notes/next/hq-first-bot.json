@@ -1,0 +1,7 @@
+{
+  "for": ["mac", "windows"],
+  "kind": "new",
+  "title": "Set up your first Bot in HQ",
+  "detail": "Run a Bot on your computer, see where its messages go and try an editable first task. You can still connect to Hermes or OpenClaw.",
+  "test": "Start from Welcome, check the model and access choices and select a suggested first task. Confirm that it stays a draft until you send it."
+}

@@ -1,0 +1,7 @@
+{
+  "for": ["mac", "windows"],
+  "kind": "improved",
+  "title": "Review model changes in a Bot chat",
+  "detail": "Before switching an existing HQ Bot chat to another remote model, see who may receive the conversation and whether charges apply.",
+  "test": "Choose another remote model in an existing Bot chat. Cancel the confirmation and check that the original model is still selected."
+}

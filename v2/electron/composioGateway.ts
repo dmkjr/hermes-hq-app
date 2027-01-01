@@ -39,6 +39,8 @@ export type Grant = {
   profile: string
   state: 'on' | 'off' | 'disabled' | 'conflict' | 'unavailable'
   revision: string
+  /** An HQ Bot can have access to selected accounts only. */
+  selected?: boolean
 }
 /** Where a project is shared and Bots get access to it. */
 export type ComposioPlace = Pick<ComposioGateway, 'token' | 'gateway' | 'write' | 'access' | 'importKey' | 'replaceKey' | 'apply'>

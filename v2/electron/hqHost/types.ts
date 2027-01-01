@@ -141,6 +141,8 @@ export type DriverFailure = {
 export type SkillPlaces = { root: string; folders: string[] }
 
 export type RunInput = {
+  /** Direct APIs call this before every paid request, including retries. App drivers are metered per reply. */
+  beginRequest?: (signal: AbortSignal) => Promise<(usage?: HostUsage | 'rejected') => void>
   run: string
   bot: string
   sid: string
@@ -175,6 +177,7 @@ export type DriverRun = {
 
 /** One way to answer: an API, a local server, or an app on this computer. */
 export interface Driver {
+  readonly metersRequests?: boolean
   readonly id: HQProviderID
   status(refresh?: boolean): Promise<HQProvider>
   models(refresh?: boolean): Promise<HQModel[]>

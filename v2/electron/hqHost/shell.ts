@@ -262,6 +262,15 @@ export async function runShell(input: ShellInput): Promise<ShellResult> {
       const { SSH_AUTH_SOCK: _agent, ...rest } = env
       // Start-up files can hold keys, and this command's output goes to a model. ZDOTDIR points zsh at an empty folder.
       env = { ...rest, TMPDIR: temp + '/', TMP: temp, TEMP: temp, TMPPREFIX: path.join(temp, 'zsh'), ZDOTDIR: temp, XDG_CACHE_HOME: path.join(temp, 'cache'), npm_config_cache: path.join(temp, 'npm'), PYTHONDONTWRITEBYTECODE: '1' }
+      // The /usr/bin developer shims ask Xcode to write a global lookup cache outside
+      // the sandbox. Use the selected toolchain directly, preserving PATH precedence.
+      if (process.platform === 'darwin') {
+        try {
+          const bin = realpathSync.native('/var/db/xcode_select_link/usr/bin')
+          if (/^\/(Applications\/[^/]+\.app\/Contents\/Developer|Library\/Developer\/CommandLineTools)\/usr\/bin$/.test(bin))
+            env.PATH = env.PATH?.split(':').flatMap(dir => dir === '/usr/bin' ? [bin, dir] : [dir]).join(':')
+        } catch { /* No selected developer tools. */ }
+      }
       const { profile, args } = sandboxProfile(rules, temp)
       command = 'exec ' + [sandboxExec, '-p', profile, ...args, shell, ...(path.basename(shell) === 'zsh' ? ['-o', 'nobgnice'] : []), '-c', input.command].map(quote).join(' ')
       runner = '/bin/sh'

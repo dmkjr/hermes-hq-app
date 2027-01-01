@@ -1,0 +1,7 @@
+{
+  "for": ["ios", "mac", "windows"],
+  "kind": "new",
+  "title": "Spending limits for your Bots",
+  "detail": "See reported charges and estimates even after deleting chats. Set model prices and daily or monthly limits on your computer for one Bot or all of them.",
+  "test": "Set a low limit and run a Bot. Check that the next request pauses and that deleting the chat leaves spending intact."
+}

@@ -60,7 +60,7 @@ test('only a build with Bots from the Mac switched on names the Mac when it asks
     const root = mkdtempSync(resolve('release/own-bots-test-'))
     try {
       for (const folder of ['App/HQMac', 'App/Resources', 'HermesKit', 'Shared']) mkdirSync(join(root, folder), { recursive: true })
-      const starts = choice === '1' ? 'false' : 'true'
+      const starts = choice === '0' ? 'true' : 'false'
       writeFileSync(join(root, 'App/HQMac/HQOwnBots.swift'), `static let on = ${starts}\n`)
       writeFileSync(join(root, 'App/Info.plist'), keys.map((key) => `<key>${key}</key><string>Usual</string>\n`).join(''))
       const code = `import sys;from pathlib import Path;sys.path.insert(0,'scripts');import workspace as w;r=Path(sys.argv[1]);w.own_bots(r);w.write_strings(r)`
@@ -69,7 +69,7 @@ test('only a build with Bots from the Mac switched on names the Mac when it asks
       const read = (name: string) => readFileSync(join(root, name), 'utf8')
       assert.equal(read('App/HQMac/HQOwnBots.swift'), `static let on = ${choice === '0' ? 'false' : 'true'}\n`)
       for (const key of keys) {
-        const said = choice === '1' ? texts[key] : ['Usual', ...usual[key]]
+        const said = choice !== '0' ? texts[key] : ['Usual', ...usual[key]]
         assert.ok(read('App/Info.plist').includes(`<key>${key}</key><string>${said[0]}</string>`))
         for (const [index, locale] of ['zh-Hans', 'zh-Hant'].entries())
           assert.ok(read(`App/Resources/${locale}.lproj/InfoPlist.strings`).includes(`"${key}" = "${said[index + 1]}";`))

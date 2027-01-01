@@ -293,7 +293,7 @@ function Access({
   const [review, confirm] = useState(false)
   const [all, include] = useState(state.all)
   const action = useAction()
-  const canAll = grants.every((g) => g.state === 'off' || g.state === 'on')
+  const canAll = grants.every((g) => !g.selected && (g.state === 'off' || g.state === 'on'))
   const changed = grants.filter(
     (g) => Object.hasOwn(draft, g.profile) && draft[g.profile] !== ['on', 'disabled'].includes(g.state),
   )
@@ -341,7 +341,7 @@ function Access({
         return (
           <Row
             key={g.profile}
-            detail={review ? (value ? 'Grant access' : 'Revoke access') : reason}
+            detail={review ? (value ? 'Grant access' : 'Revoke access') : g.selected ? uiText('Selected accounts only') : reason}
             right={
               !review ? (
                 <Toggle
@@ -362,7 +362,7 @@ function Access({
       })}
       <p>
         {own
-          ? uiText('Bots you turn on can use every app in your Composio project.') + ' ' + uiText('Bots can look things up in these apps. Sending, changing, buying and deleting there always asks you first, also with Full access.')
+          ? uiText('Turning a Bot on here allows all Composio apps. To allow just one account, open the app in Connect Apps.') + ' ' + uiText('Bots can look things up in these apps. Sending, changing, buying and deleting there always asks you first, also with Full access.')
           : 'Granting access saves the project key in the Bot’s environment and adds a Composio server. The Bot can use all apps in the session. Revoking removes the server and its matching key.'}
       </p>
       {all && !own && (
@@ -654,7 +654,7 @@ function Toolkit({
     })
   }
   const grants = state.grants
-    .filter((g) => g.state === 'on')
+    .filter((g) => g.state === 'on' && (!g.selected || details?.permissions?.some((p) => p.agentId === g.profile && p.accounts.some((a) => a.mode !== 'off'))))
     .map((g) => called(g.profile))
     .join(', ')
   if (!details)

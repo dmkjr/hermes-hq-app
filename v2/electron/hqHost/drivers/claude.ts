@@ -106,7 +106,7 @@ const efforts = new Set(['low', 'medium', 'high', 'xhigh', 'max'])
 /** Flags without which HQ could not hold Claude Code to a Bot's access. */
 const needed = [
   '--safe-mode', '--strict-mcp-config', '--setting-sources', '--settings', '--permission-mode', '--include-partial-messages',
-  '--tools', '--session-id', '--disable-slash-commands', '--no-chrome',
+  '--tools', '--no-session-persistence', '--session-id', '--disable-slash-commands', '--no-chrome',
 ]
 
 // These win over the person's own settings, for this process only. Sign-in, gateway and model settings are left alone.
@@ -184,11 +184,11 @@ function unseen(history: HostMessage[], run: string) {
 }
 
 class Problem extends Error {
-  constructor(readonly failure: DriverFailure, readonly lost = false) {
+  constructor(readonly failure: DriverFailure) {
     super(failure.message)
   }
 }
-const problem = (code: DriverFailure['code'], message: string, lost = false) => new Problem({ code, message }, lost)
+const problem = (code: DriverFailure['code'], message: string) => new Problem({ code, message })
 
 // ---------------------------------------------------------------- One process
 
@@ -496,10 +496,8 @@ function failureFrom(q: { kind: string; status: number; text: string; reason: st
   return fail('unknown', say.unknown)
 }
 
-function startupProblem(startup: { reason: string; text: string }, resumed: boolean): Problem {
-  const { reason, text } = startup
-  if (resumed && (reason === 'resume_target_not_found' || reason === 'session_held_by_background' || /no conversation found|resum/i.test(text)))
-    return problem('unknown', say.unknown, true)
+function startupProblem(startup: { reason: string }): Problem {
+  const { reason } = startup
   if (reason === 'cli_version_too_old') return problem('missingApp', say.update)
   if (/^org_|signin|terms|provider_not_allowed/.test(reason))
     return problem('signIn', 'Claude Code needs your attention before it can start. Open it in Terminal to see why.')
@@ -680,7 +678,7 @@ class Turn implements Listener {
     this.stopping = true
     this.broken = true
     this.over.abort()
-    // Asks first, so the session on disk ends cleanly and can be opened again.
+    // Allow running tools to stop before closing the channel.
     void this.chat.channel.request({ subtype: 'interrupt' }, ms).catch(() => undefined)
     const timer = setTimeout(() => this.end({ reason: 'stopped' }), ms)
     await this.done
@@ -754,7 +752,7 @@ class Turn implements Listener {
       }
   }
 
-  /** From here on the session is on disk and can be opened again. */
+  /** Only a live process can use this marker. Never reopen a CLI transcript. */
   private mark() {
     if (this.emitted) return
     this.emitted = true
@@ -1099,6 +1097,7 @@ export function createClaudeDriver(deps: ClaudeDeps): Driver {
     if (chats.get(sid) === chat) chats.delete(sid)
     clearTimeout(chat.idle)
     await chat.channel.process.stop()
+    costs.delete(chat.session)
   }
 
   // ------------------------------------------------------------- Looking at it
@@ -1194,9 +1193,9 @@ export function createClaudeDriver(deps: ClaudeDeps): Driver {
     return reply
   }
 
-  async function open(input: RunInput, app: FoundApp, folder: string, plan: string, resume?: string): Promise<Chat> {
-    const session = resume ?? randomUUID()
-    const args = [...(resume ? ['--resume', resume] : ['--session-id', session])]
+  async function open(input: RunInput, app: FoundApp, folder: string, plan: string): Promise<Chat> {
+    const session = randomUUID()
+    const args = ['--no-session-persistence', '--session-id', session]
     if (input.model && input.model !== 'default') args.push('--model', input.model)
     if (input.effort && efforts.has(input.effort)) args.push('--effort', input.effort)
     const channel = connect(app, args, folder, () => {
@@ -1205,17 +1204,17 @@ export function createClaudeDriver(deps: ClaudeDeps): Driver {
     })
     channel.tools = input.tools.filter((tool) => tool.group === 'hq')
     const chat: Chat = { channel, plan, session, priced: known?.priced ?? priced, costs }
-    if (!resume) costs.set(session, 0)
+    costs.set(session, 0)
     chats.set(input.sid, chat)
     const stop = () => void drop(input.sid, chat)
     input.signal.addEventListener('abort', stop, { once: true })
     try {
       await greet(channel, input.instructions)
-      if (channel.startup) throw startupProblem(channel.startup, !!resume)
+      if (channel.startup) throw startupProblem(channel.startup)
       return chat
     } catch (error) {
       await drop(input.sid, chat)
-      if (channel.startup) throw startupProblem(channel.startup, !!resume)
+      if (channel.startup) throw startupProblem(channel.startup)
       throw error
     } finally {
       input.signal.removeEventListener('abort', stop)
@@ -1244,7 +1243,10 @@ export function createClaudeDriver(deps: ClaudeDeps): Driver {
       const app = await deps.find().catch(() => undefined)
       if (!app) throw problem('missingApp', say.missing)
       if (input.signal.aborted) return { reason: 'stopped' }
-      chat = await open(input, app, rules.folder, plan, resume?.session)
+      // The only persistent conversation is HQ's. Rebuild from its history after a
+      // restart, access or model change, idle timeout, or a legacy disk session.
+      resume = undefined
+      chat = await open(input, app, rules.folder, plan)
     }
     const own = new Set<string>()
     for (const file of [...input.message.files, ...input.history.flatMap((row) => row.files ?? [])]) {
@@ -1287,19 +1289,20 @@ export function createClaudeDriver(deps: ClaudeDeps): Driver {
   async function answer(input: RunInput, hold: (turn: Turn) => void): Promise<DriverEnd> {
     if (closing || input.signal.aborted) return { reason: 'stopped' }
     const token = readToken(input.resume)
-    const once = async (resume: typeof token): Promise<DriverEnd & { lost?: boolean }> => {
+    const turnWasLive = !!token && chats.get(input.sid)?.token === input.resume
+    const once = async (resume: typeof token): Promise<DriverEnd> => {
       try {
         return await attempt(input, resume, hold)
       } catch (error) {
         if (input.signal.aborted || closing) return { reason: 'stopped' }
-        if (error instanceof Problem) return { reason: 'failed', error: { ...error.failure, clean: true }, lost: error.lost }
+        if (error instanceof Problem) return { reason: 'failed', error: { ...error.failure, clean: true } }
         return { reason: 'failed', error: { code: 'unknown', message: say.unknown, clean: true } }
       }
     }
     let end = await once(token)
-    // The session is gone, or its saved history is no longer accepted. HQ's own copy of the chat starts a new one.
-    const spoiled = end.reason === 'failed' && end.error.clean && (end.lost || end.error.code === 'context' || end.error.message === say.unusable)
-    if (token && spoiled && !input.signal.aborted) end = await once(undefined)
+    // The live conversation no longer fits. HQ's own copy of the chat starts a new one.
+    const spoiled = end.reason === 'failed' && end.error.clean && (end.error.code === 'context' || end.error.message === say.unusable)
+    if (token && turnWasLive && spoiled && !input.signal.aborted) end = await once(undefined)
     if (end.reason === 'failed' && end.error.code === 'signIn') known = undefined
     return end.reason === 'failed' ? { reason: 'failed', error: end.error } : { reason: end.reason }
   }
@@ -1319,7 +1322,7 @@ export function createClaudeDriver(deps: ClaudeDeps): Driver {
           return models?.list ?? found
         } catch (error) {
           if (error instanceof HostError) throw error
-          const why = channel.startup ? startupProblem(channel.startup, false) : error
+          const why = channel.startup ? startupProblem(channel.startup) : error
           throw new HostError('UNAVAILABLE', why instanceof Problem ? why.failure.message : say.slow)
         } finally {
           await channel.process.stop()

@@ -1,0 +1,7 @@
+{
+  "for": ["mac", "windows"],
+  "kind": "new",
+  "title": "Take your Bots to a new computer",
+  "detail": "Save an encrypted copy in Settings → Backup & recovery. Restore it from setup on an empty computer. Reconnect your accounts and review paused schedules before continuing.",
+  "test": "Try a wrong password, then restore on a fresh profile. Check chats, projects, files and limits. Phones should stay disconnected and schedules paused."
+}

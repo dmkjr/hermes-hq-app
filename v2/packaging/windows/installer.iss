@@ -119,4 +119,13 @@ begin
      RegQueryStringValue(HKCU, 'Software\Classes\hermes\shell\open\command', '', Command) and
      (Pos(Lowercase(ExpandConstant('{app}\{#Exe}')), Lowercase(Command)) > 0) then
     RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\hermes');
+  { Remove only this installation's optional login command, never another copy's. }
+  if (Step = usPostUninstall) and
+     RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'com.hqbot.preview2.windows', Command) and
+     (Pos(Lowercase(ExpandConstant('{app}\{#Exe}')), Lowercase(Command)) > 0) and
+     (Pos('--hq-bots-at-login', Command) > 0) then
+  begin
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'com.hqbot.preview2.windows');
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run', 'com.hqbot.preview2.windows');
+  end;
 end;

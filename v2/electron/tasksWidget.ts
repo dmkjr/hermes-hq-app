@@ -234,6 +234,16 @@ export class TasksWidget {
     this.round = setInterval(() => void this.look(), often)
     this.round.unref?.()
     void this.drain()
+    // macOS can coalesce the first write while the file watcher is starting.
+    // Recheck pending ticks once without waiting for the next five-minute refresh.
+    const initial = setTimeout(() => {
+      this.watchTimers.delete(initial)
+      void this.drain()
+    }, 1000)
+    initial.unref?.()
+    this.watchTimers.add(initial)
+    // Removal while HQ was closed leaves no file event for this watcher.
+    await this.clearIfRemoved()
   }
   stop() {
     this.stopped = true
@@ -254,11 +264,14 @@ export class TasksWidget {
         if ((await this.ticks(account)).length) await this.pass(account)
       }).catch(() => {})
   }
+  private async clearIfRemoved() {
+    if (await this.wanted().catch(() => true)) return false
+    await this.serial(() => this.publish(false, undefined, undefined, true)).catch(() => {})
+    return true
+  }
   /** Reads every gateway again while a Tasks widget is on the desktop. */
   private async look() {
-    if (this.stopped) return
-    if (!(await this.wanted().catch(() => true)))
-      return void (await this.serial(() => this.publish(false, undefined, undefined, true)).catch(() => {}))
+    if (this.stopped || (await this.clearIfRemoved())) return
     for (const account of (await this.serial(() => this.open())).keys())
       void this.each(account, () => this.pass(account)).catch(() => {})
   }

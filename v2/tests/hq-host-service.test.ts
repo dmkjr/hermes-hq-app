@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
@@ -111,6 +112,7 @@ async function window(s: Setup, service = s.service) {
 test('Looking at the status creates nothing', async (t) => {
   const s = setup(t)
   s.service.launch()
+  assert.equal(s.service.running, false)
   const { status } = await s.ask({ action: 'status' })
   assert.equal(status?.gateway, undefined)
   assert.equal(status?.bots, 0)
@@ -190,12 +192,17 @@ test('Bots and their account come back after HQ is reopened', async (t) => {
   const { gateway } = await s.ask({ action: 'start', bot: otto })
   await s.service.close()
   await assert.rejects(s.service.request({ action: 'status' }, async () => undefined), /stopping/)
+  assert.equal(s.service.running, false)
   const next = s.again()
+  assert.equal(next.running, false)
   next.launch()
+  assert.equal(next.running, true)
   assert.equal((await window(s, next)).bot.name, 'Otto')
 
   // Removed and turned on again: the same Bots, a new account.
-  await next.stop()
+  const stopping = next.stop()
+  assert.equal(next.running, false)
+  await stopping
   s.accounts.remove(gateway!)
   // The caller's own check comes first, so a removed account wakes nothing.
   await assert.rejects(next.client(() => {}, undefined, () => { throw Error('Choose a saved gateway.') }).roster({}), /Choose a saved/)
@@ -603,4 +610,75 @@ test('Notes and the text about the person are read and saved by a window', async
   await assert.rejects(s.ask({ action: 'saveAbout', revision: about.revision, text: '' }), /read-only/)
   assert.equal((await s.ask({ action: 'about' })).notes?.text, 'I live by the sea.')
   assert.equal((await s.ask({ action: 'notes', profile: 'otto' })).notes?.text, '- Likes tea')
+})
+
+test('An encrypted move preserves real Bot data and requires an explicit reopen, with no inherited access', async t => {
+  const from = setup(t), to = setup(t)
+  await from.ask({ action: 'start', bot: { ...otto, access: 'folder' } })
+  const live = await window(from)
+  await live.say('Fixture chat for migration')
+  await live.ended()
+  const fixture = new DatabaseSync(join(from.data, 'hq-host', 'host.db'))
+  const id = live.bot.id
+  const owned = join(from.folders, id, 'weather.md')
+  writeFileSync(owned, 'Rain')
+  const taskFile = 'f'.repeat(32)
+  mkdirSync(join(from.data, 'hq-host', 'task-files'), { recursive: true })
+  writeFileSync(join(from.data, 'hq-host', 'task-files', taskFile + '.txt'), 'Mail')
+  try {
+    fixture.exec(`
+      INSERT INTO projects VALUES('p1','Garden',1,1);
+      UPDATE chats SET project='p1', hidden=1;
+      INSERT OR REPLACE INTO documents VALUES('tasks',1,'{"sections":[]}',1),('pins',1,'{}',1),('apps.google.otto',2,'{"secret":"old grant"}',1);
+      INSERT INTO hq_limits VALUES(0,1000,10000);
+      INSERT INTO hq_prices VALUES('codex/writer',1,2,NULL);
+      INSERT INTO app_bots VALUES('otto');
+    `)
+    fixture.prepare("INSERT INTO tile_files VALUES('t1',?,?,1,'')").run(id, owned)
+    fixture.prepare("INSERT INTO tasks VALUES('task1',1,?,'','',?,1,1)").run(id, JSON.stringify({
+      id: 'task1', kept: { phones: ['old phone'] }, made: [{ kind: 'file', id: taskFile, by: 'you', ref: 'note.txt' }],
+    }))
+    fixture.prepare("INSERT INTO task_files VALUES(?,'task1','note.txt','text/plain',4,'',1)").run(taskFile)
+  } finally { fixture.close() }
+  const file = join(from.root, 'move.hqbackup')
+  const password = 'A fictional password'
+  const save = { action: 'backupBots' as const, password }
+  const restore = { action: 'restoreBots' as const, password }
+  assert.deepEqual(await from.ask(save, async () => undefined), {})
+  from.flags.readOnly = true
+  await assert.rejects(from.ask(save), /read-only/)
+  from.flags.readOnly = false
+  const saved = await from.ask(save, async () => file)
+  assert.equal(saved.backup?.bots, 1)
+  assert.ok(saved.backup?.chats)
+  await assert.rejects(from.ask(restore), /unused destination/)
+  await to.ask({ action: 'status' })
+  await assert.rejects(to.ask({ ...restore, password: 'wrong password' }, async () => file), /password/)
+  assert.equal(to.accounts.hq, undefined)
+  const restored = await to.ask(restore, async () => {
+    await assert.rejects(to.ask({ action: 'start', bot: otto }), /transfer/)
+    return file
+  })
+  assert.equal(restored.backup?.bots, 1)
+  const copy = new DatabaseSync(join(to.data, 'hq-host', 'host.db'), { readOnly: true })
+  try {
+    assert.equal(copy.prepare('SELECT name FROM projects').get()?.name, 'Garden')
+    assert.equal(copy.prepare('SELECT project FROM chats WHERE hidden=1').get()?.project, 'p1')
+    assert.deepEqual(copy.prepare('SELECT name FROM documents ORDER BY name').all().map(r => r.name), ['pins', 'tasks'])
+    assert.equal(copy.prepare('SELECT * FROM app_bots').get(), undefined)
+    assert.equal(copy.prepare('SELECT path FROM tile_files').get()?.path, join(to.folders, id, 'weather.md'))
+    assert.equal(copy.prepare('SELECT daily FROM hq_limits').get()?.daily, 1000)
+    assert.equal(copy.prepare('SELECT output FROM hq_prices').get()?.output, 2)
+    assert.doesNotMatch(String(copy.prepare('SELECT value FROM tasks').get()?.value), /old phone/)
+    assert.equal(readFileSync(join(to.data, 'hq-host', 'task-files', taskFile + '.txt'), 'utf8'), 'Mail')
+  } finally { copy.close() }
+  assert.equal(to.service.running, false)
+  assert.equal(to.accounts.hq, undefined)
+  assert.equal((await to.ask({ action: 'status' })).status?.bots, 1)
+  await to.ask({ action: 'start' })
+  const bot = (await to.ask({ action: 'bot', profile: live.bot.id })).bot!
+  assert.equal(bot.access, 'ask')
+  assert.equal(bot.folder, join(to.folders, live.bot.id))
+  assert.equal(to.model.runs.length, 0)
+  assert.ok(!JSON.stringify([...from.logs, ...to.logs]).includes(password))
 })

@@ -1,0 +1,255 @@
+diff --git a/App/AppModel.swift b/App/AppModel.swift
+--- a/App/AppModel.swift
++++ b/App/AppModel.swift
+@@ -1301,6 +1301,7 @@
+     }
+ 
+     func appDidBecomeActive(returned: Bool = true) {
++        HQMacPush.refresh(self)
+         if returned {
+             offlineHub.becameActive()                 // [offline] before the socket's own return, so a paused reconnect stays quiet
+             client?.appDidBecomeActive()
+@@ -1517,6 +1518,7 @@
+             liveStatus?.reconnected()
+             LogUploader.shared.hold(until: Date().addingTimeInterval(15))
+             DispatchQueue.main.asyncAfter(deadline: .now() + 16) { LogUploader.shared.kick("ready") }   // just after the hold
++            HQMacPush.refresh(self)
+             if notificationsReadySince == nil { notificationsReadySince = Date() }   // [notifications]
+             readResumePreference()                    // [restore]
+             reattachUnheardTurns()
+diff --git a/App/Notifications/PushRegistrar.swift b/App/Notifications/PushRegistrar.swift
+--- a/App/Notifications/PushRegistrar.swift
++++ b/App/Notifications/PushRegistrar.swift
+@@ -488,7 +488,7 @@
+     }
+ 
+     static var deviceID: String { UIDevice.current.identifierForVendor?.uuidString ?? "unknown-device" }
+-    private var environment: String {
++    var environment: String {
+         #if DEBUG
+         return "sandbox"
+         #else
+@@ -499,7 +499,9 @@
+     // MARK: APNs token
+ 
+     func received(token data: Data) {
++        let old = token
+         token = data.map { String(format: "%02x", $0) }.joined()
++        if self === Self.shared, old != nil, old != token { HQMacPush.rotated() }
+         AppLog.note("push", "apns token")
+         finishTokenWait()
+         for worker in registrations.values { worker.received(token: data) }
+@@ -519,7 +521,7 @@
+         waiters.forEach { $0.resume(returning: token) }
+     }
+ 
+-    private func deviceToken() async -> String? {
++    func deviceToken() async -> String? {
+         if let token { return token }
+         #if DEBUG && targetEnvironment(simulator)
+         // A simulator build without the push entitlement gets no APNs token; fixtures never send to Apple.
+@@ -542,7 +544,7 @@
+     func sync() {
+         if !NotificationPrefs.load(defaults).enabled {
+             epoch = UUID()
+-            if let owner { PushSealKeys.remove(owner) }
++            if let owner, HQMacPush.selection(owner) == nil { PushSealKeys.remove(owner) }
+         }
+         if !registrations.isEmpty {
+             for worker in registrations.values where worker.call != nil { worker.sync() }
+diff --git a/App/Notifications/AppModel+Notifications.swift b/App/Notifications/AppModel+Notifications.swift
+--- a/App/Notifications/AppModel+Notifications.swift
++++ b/App/Notifications/AppModel+Notifications.swift
+@@ -40,6 +40,7 @@
+     func verify(timeout: TimeInterval) async -> IntentsSessionOpen {
+         guard !Task.isCancelled, timeout > 0, !profile.isEmpty,
+               NotificationRules.valid(stored) || (client.account.isOpenClaw && ShareRules.openClawSession(stored, profile: profile))
++                || (client.account.isHQ && HQMacPush.valid(stored, profile: profile))
+         else { return .failed }
+         let request = HistoryRequest(storedSessionId: stored, profile: profile, limit: 1, inlineImages: false)
+         let (path, query) = request.core()
+@@ -381,6 +382,7 @@
+         let push = PushRegistrar.shared
+         let stored = departingStored ?? account.flatMap { signIn.store.stored($0) }
+         guard let leaving = departingOwner ?? stored.map({ PushPolicy.owner(url: $0.url, username: $0.username) }) else { return }
++        if stored?.isHQ == true { await HQMacPush.leave(leaving, mac: account?.id == stored?.gatewayAccount?.id ? HQMacBots(client) : nil) }
+         let call = stored.map { Self.pushCall($0, vault: signIn.store.vault, persisted: false) }
+         let work = retirement ?? Self.retireNotificationOwner(leaving, accountId: stored?.gatewayAccount?.id ?? "", call: call)
+         if let id = stored?.gatewayAccount?.id {
+@@ -442,6 +444,7 @@
+         let clear = viewingBeat.retire(account: account.id)
+         let owner = PushPolicy.owner(url: stored?.url ?? account.baseURL.absoluteString, username: stored?.username ?? account.username ?? "")
+         let call = stored.map { Self.pushCall($0, vault: signIn.store.vault, persisted: false) }
++        if account.isHQ { await HQMacPush.leave(owner, mac: HQMacBots(gatewayPool.context(for: account.id)?.client)) }
+         await Self.retireNotificationOwner(owner, accountId: account.id, call: call, incarnation: stored?.sessionIncarnation ?? "legacy").value
+         await clear.value
+         notificationsReconcileOwners()
+@@ -752,7 +755,7 @@
+         }
+     }
+ 
+-    /// [hq-mac] Nothing tells this phone about a reply on your Mac yet (`HQMacWords.noAlerts`), so it is not offered there.
++    /// Paired Macs have a separate explicit opt-in. Never offer the Hermes add-on for one.
+     static func sendsAlerts(_ account: GatewayAccount?) -> Bool { account?.isHQ != true }
+ 
+     static let askedKey = "dispatch.notifications.asked"
+@@ -849,7 +852,9 @@
+                 return
+             }
+             // A share's OpenClaw key is valid only for its exact, currently listed Bot.
+-            if !NotificationRules.valid(stored) {
++            if client.account.isHQ {
++                guard let requested, HQMacPush.valid(stored, profile: requested) else { cancelPendingAlert(); return }
++            } else if !NotificationRules.valid(stored) {
+                 guard client.account.isOpenClaw, let requested, ShareRules.openClawSession(stored, profile: requested),
+                       routeBots.contains(where: { $0.id == requested && $0.canonicalSessionId == stored && !$0.hidden })
+                 else { cancelPendingAlert(); return }
+diff --git a/App/Notifications/NotificationHub.swift b/App/Notifications/NotificationHub.swift
+--- a/App/Notifications/NotificationHub.swift
++++ b/App/Notifications/NotificationHub.swift
+@@ -577,6 +577,9 @@
+         if scopedEntry?.owner == nil { scopedEntry?.owner = PushRegistrar.shared.owner }
+         let postingAccount = scopedEntry?.accountId ?? directoryClient?.account.id
+         let postingOwner = scopedEntry?.owner ?? PushRegistrar.shared.owner
++        // This paired Mac owns these alerts even with an open socket. A second local copy could reveal a preview.
++        if let postingOwner, HQMacPush.selection(postingOwner) != nil,
++           HQMacPush.kinds.contains(NotificationPrefs.preference(kind)) { return false }
+         let postingGeneration = postingOwner.flatMap { PushRegistrar.shared.loginGeneration($0) }
+         let prefs = NotificationPrefs.load()
+         guard kind == "test" || prefs.allows(NotificationPrefs.preference(kind)) else {
+@@ -794,8 +797,8 @@
+     /// Match canonical threads and payload-qualified legacy alerts. Never remove by
+     /// raw session alone: another gateway can have exactly the same session id.
+     func withdrawDeliveredNow(thread: String, owner: String? = nil, profile: String? = nil, accountId: String? = nil) async {
+-        guard NotificationRules.valid(thread), let owner = owner ?? PushRegistrar.shared.owner,
+-              let profile = profile ?? directory[thread]?.profile else { return }
++        guard let owner = owner ?? PushRegistrar.shared.owner, let profile = profile ?? directory[thread]?.profile,
++              NotificationRules.valid(thread) || HQMacPush.valid(thread, profile: profile) else { return }
+         cancelFallback(owner: owner, profile: profile, stored: thread)
+         let expectedAccount = accountId ?? accountIdForOwner?(owner)
+         let keys = PushSealKeys.owned()
+@@ -847,7 +850,7 @@
+         if !isPush, content.userInfo[PhoneAlerts.alertKey] is String { return [.banner, .list, .sound] }
+         let info = PushSeal.trustedOpened(content.userInfo, ownedKeys: ownedKeys, locked: locked)
+         guard !info.isEmpty else { return [] }
+-        if isPush, !NotificationPrefs.load().enabled || info["dispatch"] == nil { return [] }
++        if isPush, !HQMacPush.accepts(info) { return [] }
+         let kind: String
+         let muteKind: String
+         var reply: (owner: String, profile: String, stored: String, duplicate: Bool)?
+@@ -890,7 +893,7 @@
+             muteKind = kind
+         }
+         // Resolve ownership below before applying viewing or mute rules; focus is not ownership.
+-        let target = NotificationRules.target(info)
++        let target = HQMacPush.target(info) ?? NotificationRules.target(info)
+         let session = target?.session ?? ""
+         // Only local notifications carry a trusted gateway id. Remote taps use the push owner check.
+         let resolvedAccountId = NotificationRules.account(info).flatMap { accountIdForOwner?($0) }
+@@ -988,7 +991,7 @@
+         let info = PushSeal.trustedOpened(delivered, ownedKeys: PushSealKeys.owned(), locked: PushSealKeys.locked())
+         let action = response.actionIdentifier
+         let remote = info["dispatch"] as? [String: Any]
+-        if response.notification.request.trigger is UNPushNotificationTrigger, !NotificationPrefs.load().enabled || remote == nil { return }
++        if response.notification.request.trigger is UNPushNotificationTrigger, !HQMacPush.accepts(info) { return }
+         let actionSession = (remote?["session"] as? String) ?? (info["kind"] != nil ? NotificationRules.target(info)?.session : nil)
+         AppLog.note("notify", "response \(action == UNNotificationDefaultActionIdentifier ? "open" : action) \(AppLog.tag(actionSession))")
+         if action == "approve" || action == "deny" {
+@@ -1008,7 +1011,7 @@
+         }
+         // UX study #262: an alert from a gateway this phone switched away from would open a chat id this gateway
+         // doesn't have; it says where it came from instead.
+-        let target = NotificationRules.target(info)
++        let target = HQMacPush.target(info) ?? NotificationRules.target(info)
+         // [all-gateways] A local alert from a pooled secondary gateway routes straight to that gateway + chat.
+         if action == UNNotificationDefaultActionIdentifier,
+            !(response.notification.request.trigger is UNPushNotificationTrigger), remote == nil,
+diff --git a/App/Settings/SettingsDirectory.swift b/App/Settings/SettingsDirectory.swift
+--- a/App/Settings/SettingsDirectory.swift
++++ b/App/Settings/SettingsDirectory.swift
+@@ -59,12 +59,12 @@
+     init(services: any AppServices, moreRows: [MoreRow] = []) {
+         let all = SettingsDirectory(openClaw: services.account?.isOpenClaw == true, connected: (services as? AppModel)?.gateway != nil && services.account?.isHQ != true,
+                   hasConfig: (services as? GatewaySettingsServices)?.configStore != nil, hasAccount: services.account != nil,
+-                  moreIDs: moreRows.map(\.id), onMac: services.account?.isHQ == true)
++                  moreIDs: moreRows.map(\.id), onMac: services.account?.isHQ == true, alertsFromMac: HQMacPush.offered(services))
+         groups = HQMacPages.settingsGroups(all.groups, services)   // [hq-mac]
+     }
+ 
+-    init(openClaw: Bool, connected: Bool, hasConfig: Bool, hasAccount: Bool = false, moreIDs: [String] = [], onMac: Bool = false) {
+-        var groups = [Group("App preferences", openClaw ? [.appearance, .chat, .sounds] + (onMac ? [.config("voice")] : [])   // [hq-mac] this device's own voice
++    init(openClaw: Bool, connected: Bool, hasConfig: Bool, hasAccount: Bool = false, moreIDs: [String] = [], onMac: Bool = false, alertsFromMac: Bool = false) {
++        var groups = [Group("App preferences", openClaw ? [.appearance, .chat, .sounds] + (onMac ? (alertsFromMac ? [.notifications, .config("voice")] : [.config("voice")]) : [])   // [hq-mac] this device's own voice
+                                            : [.appearance, .chat, .notifications, .sounds, .deviceAccess])]
+         if !DeviceWord.isMac {
+             for (title, ids) in [("Bots & Channels", Self.phoneChannels), ("Connections", Self.phoneConnections)] {
+diff --git a/App/Settings/SettingsNavigator.swift b/App/Settings/SettingsNavigator.swift
+--- a/App/Settings/SettingsNavigator.swift
++++ b/App/Settings/SettingsNavigator.swift
+@@ -74,7 +74,10 @@
+             // [Mac AAA 2026-11-16] In two columns as the card opens it: a link on another page (a toolset's setup)
+             // pushed it over that category's page, Back named the category and the column marked it, not the card.
+             if let open = router.openGateway { open() } else { router.push(GatewayPageController(services: services, router: router)) }
+-        case "notifications": router.push(NotificationsSettingsController(app: services as? AppModel))
++        case "notifications":
++            if services.account?.isHQ == true {
++                if let model = services as? AppModel, let page = HQMacPushPage.make(model) { router.push(page) }
++            } else { router.push(NotificationsSettingsController(app: services as? AppModel)) }
+         case "device-access": router.push(DeviceAccessSettingsController())   // [macpass-settings2]
+         case "proactivity-beta": router.push(ProactivityBetaPage.make(router: router))   // [proactivity-beta]
+         case let id where ProactivitySubpage.from(rootID: id) != nil:
+diff --git a/App/Settings/SettingsRootView.swift b/App/Settings/SettingsRootView.swift
+--- a/App/Settings/SettingsRootView.swift
++++ b/App/Settings/SettingsRootView.swift
+@@ -449,6 +449,12 @@
+     /// The Notifications row's value: what this app's switch, iOS and the gateway's add-on say.
+     func refreshNotifications() async {
+         let status = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
++        if services.account?.isHQ == true {
++            let owner = (services as? AppModel).flatMap { HQMacPush.owner($0) }
++            let enabled = owner.flatMap { HQMacPush.selection($0) }?.isEmpty == false
++            notificationsSummary = enabled && status != .denied ? hqText("On") : hqText("Off")
++            return
++        }
+         let plugin: PushPolicy.PluginState? = PushRegistrar.available ? PushRegistrar.shared.lastPluginState : nil
+         notificationsSummary = SettingsWords.notificationsSummary(enabled: NotificationPrefs.load().enabled, denied: status == .denied,
+                                                                   undetermined: status == .notDetermined, plugin: plugin)
+diff --git a/App/HQMac/HQMacPages.swift b/App/HQMac/HQMacPages.swift
+--- a/App/HQMac/HQMacPages.swift
++++ b/App/HQMac/HQMacPages.swift
+@@ -38,7 +38,9 @@
+         return groups
+     }
+     static func searchEntries(_ services: any AppServices) -> [SettingsSearchEntry] {
+-        offersProviders(services) ? SettingsSearch.rootPages.filter { $0.target == .root("providers") } : []
++        guard services.account?.isHQ == true else { return [] }
++        let alerts = HQMacPush.offered(services)
++        return SettingsSearch.rootPages.filter { ($0.target == .root("notifications") && alerts) || ($0.target == .root("providers") && offersProviders(services)) }
+     }
+     private static func offersProviders(_ services: any AppServices) -> Bool {
+         HQMacBots((services as? AppModel)?.client)?.hasProviders == true
+diff --git a/App/Sessions/ProjectSettingsPage.swift b/App/Sessions/ProjectSettingsPage.swift
+--- a/App/Sessions/ProjectSettingsPage.swift
++++ b/App/Sessions/ProjectSettingsPage.swift
+@@ -214,8 +214,8 @@
+ 
+     private var notifications: some View {
+         Section {
+-            if store.account.isHQ {   // [hq-mac] no alerts from there yet
+-                Text(HQMacWords.noAlerts).foregroundStyle(Color.hqLabel2).accessibilityIdentifier("sessions.projectSettings.noAlerts")
++            if store.account.isHQ, HQMacBots(store.client)?.offers(HQMacPush.method) != true {
++                Text(HQMacOlder.words).foregroundStyle(Color.hqLabel2).accessibilityIdentifier("sessions.projectSettings.noAlerts")
+             } else {
+             Picker("Notifications", selection: bound({ store.projectNotify(project) }) { store.setProjectNotify(project, $0) }) {
+                 ForEach(ProjectNotify.allCases, id: \.self) { Text($0.title).tag($0) }
+diff --git a/HermesKit/HQMac/HQMacWords.swift b/HermesKit/HQMac/HQMacWords.swift
+--- a/HermesKit/HQMac/HQMacWords.swift
++++ b/HermesKit/HQMac/HQMacWords.swift
+@@ -71,7 +71,6 @@
+     static var connection: String {
+         hqText("Your Bots work on that Mac. This connection works on the same Wi-Fi, and anywhere with Tailscale on both.")
+     }
+-    static var noAlerts: String { hqText("HQ can’t send alerts from your Mac yet. Open HQ to see what your Bots need.") }
+     static var reconnecting: String { hqText("Reconnecting to your Mac…") }
+     static func deleteBot(_ name: String) -> String {
+         fill("%@’s notes, schedules and chats are deleted from your Mac. The files it made stay on your Mac. This can’t be undone.", name)

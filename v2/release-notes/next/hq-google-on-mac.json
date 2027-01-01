@@ -1,0 +1,7 @@
+{
+  "for": ["mac"],
+  "kind": "new",
+  "title": "Read Gmail and Google Drive on your Mac",
+  "detail": "In Connect Apps, let one Bot read a Gmail inbox in Apple Mail or text files in a Google Drive for desktop folder. No API key needed.",
+  "test": "Open Connect Apps with a Bot running in HQ. Choose a Drive folder, ask the Bot to read a text file and turn access off again."
+}

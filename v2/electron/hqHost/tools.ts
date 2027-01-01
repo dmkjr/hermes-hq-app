@@ -67,7 +67,7 @@ const moved = () => new Refusal('This file or folder moved while HQ was opening 
 const same = (a: Stats, b: Stats) => a.dev === b.dev && a.ino === b.ino
 
 /** Opens the real path a decision was made about, and proves that it still is that place. */
-async function openChecked(target: string): Promise<{ file: FileHandle; info: Stats }> {
+export async function openChecked(target: string): Promise<{ file: FileHandle; info: Stats }> {
   let file: FileHandle
   try {
     // Without waiting, or opening a pipe would hang for ever.

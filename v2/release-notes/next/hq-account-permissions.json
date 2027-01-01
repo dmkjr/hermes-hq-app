@@ -1,0 +1,7 @@
+{
+  "for": ["ios", "mac", "windows"],
+  "kind": "new",
+  "title": "Choose accounts for each Bot",
+  "detail": "Give a Bot in HQ read-only access to one connected account or let it ask before making changes. On a Mac, you can also share Calendar or Reminders without a Composio key.",
+  "test": "Open Connect Apps, choose an account and give just one Bot read-only access. Check that the Bot can read but cannot send."
+}

@@ -111,6 +111,8 @@ import { Backup } from './Backup'
 import { GatewayBackup } from './GatewayBackup'
 import { HQImport } from './HQImport'
 import { HQPhones } from './HQPhones'
+import { HQBackup } from './HQBackup'
+import { HQStartup } from './HQStartup'
 import { WhatsNew } from './WhatsNew'
 import { BuildNotes } from './BuildNotes'
 import { buildNotes } from '../buildNotes'
@@ -265,6 +267,7 @@ function General({ leave, bot, go }: PageProps) {
         </Row>
       </Section>
       <Section title={uiText('Startup')}>
+        {isHQ(host) && host?.ownBots && <HQStartup />}
         <Row
           detail={uiText('An unfinished new chat opens first.')}
           right={
@@ -1537,6 +1540,7 @@ function NotificationsTab(props: PageProps) {
 }
 
 export function SettingsContent(props: PageProps) {
+  const own = useHQ(s => isHQ(s.host) && !!s.host?.ownBots)
   const { tab, leave } = props
   const claw = useHQ((s) => isOpenClaw(s.host))
   const macAppearance = useHQ((s) => s.host?.platform === 'darwin')
@@ -1577,6 +1581,7 @@ export function SettingsContent(props: PageProps) {
               {uiText('Unconfirmed messages')}
             </Row>
           </Section>
+          {own && <HQBackup />}
           {!claw && (
             <>
               <Section title="Hermes">

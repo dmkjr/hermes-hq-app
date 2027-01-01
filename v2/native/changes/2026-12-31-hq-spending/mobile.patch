@@ -1,0 +1,44 @@
+--- a/HermesKit/HQMac/HQMacUsage.swift
++++ b/HermesKit/HQMac/HQMacUsage.swift
+@@ -20,6 +20,7 @@
+     var tokens: Int
+     var messages: Int
+     var chats: Int
++    var spending: HQMacSpending?
+     var isEmpty: Bool { messages == 0 && tokens == 0 }
+
+     init?(_ json: JSONValue, asked: Int) {
+@@ -43,6 +44,7 @@
+         tokens = count(total, "input") + count(total, "output")
+         messages = count(total, "messages")
+         chats = count(total, "chats")
++        spending = HQMacSpending(json["spending"])
+     }
+ }
+
+--- a/App/HQMac/HQMacUsagePage.swift
++++ b/App/HQMac/HQMacUsagePage.swift
+@@ -1,4 +1,4 @@
+-// More › Usage and ⋯ › Usage for Bots on the person's own Mac: the Hermes page without prices, which HQ does not know.
++// More › Usage and ⋯ › Usage for Bots on the person's own Mac: saved replies and spending.
+
+ import SwiftUI
+ import UIKit
+@@ -90,14 +90,15 @@
+                 }
+             }
+             if let usage = model.usage {
+-                if usage.isEmpty {
++                if let spending = usage.spending { HQMacSpendingSection(spending: spending, single: named == nil) }
++                if usage.isEmpty, (usage.spending?.priced ?? 0) == 0, (usage.spending?.unknown ?? 0) == 0 {
+                     Section {
+                         HQEmptyStateView(symbol: "chart.bar", title: hqText("No Usage Yet"), text: hqText("Usage shows here after your Bots have replied."), placement: .inline)
+                             .padding(.vertical, dp(24))
+                             .listRowBackground(Color.clear)
+                             .accessibilityIdentifier("hq-mac.usage.empty")
+                     }
+-                } else { numbers(usage) }
++                } else if !usage.isEmpty { numbers(usage) }
+             }
+         }
+         .listStyle(.insetGrouped)

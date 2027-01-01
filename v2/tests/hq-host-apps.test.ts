@@ -562,3 +562,268 @@ test('a window signs in through this computer’s browser and never gets the add
   assert.equal((await s.apps({ action: 'check', ticket: flow!.ticket, revision })).message, 'Account connected.')
   for (const q of [{ action: 'unlink' }, { action: 'setup', profile: 'otto', label: 'x' }]) await assert.rejects(s.apps({ ...q, revision }), /isn’t available/)
 })
+
+/** Uses only the opaque IDs a real window or phone gets. */
+async function selection(s: Setup, slug = 'gmail', alias = 'home') {
+  const revision = await s.revision()
+  const { details } = await s.apps({ action: 'detail', revision, slug })
+  const id = details!.app.noAuth ? '@app' : details!.accounts.find((a) => a.alias === alias)!.id
+  const request = { revision, before: details!.revision, slug, id }
+  const save = (mode: string) => s.apps({ action: 'appPermission', ...request, profile: 'otto', mode })
+  return { request, details: details!, save }
+}
+
+test('a selected account is bound to its actual id, never the alias, app name or a blanket grant', async (t) => {
+  const s = await setup(t)
+  await s.ready()
+  await s.change({ model: s.models.model, access: 'full' })
+  const home = s.composio.add('gmail', 'home')
+  s.composio.add('gmail', 'work')
+  const first = await selection(s)
+  await first.save('read')
+  await assert.rejects(first.save('ask'))
+  assert.equal(s.mac.host().store.db.prepare('SELECT count(*) AS n FROM app_bots').get()!.n, 0)
+  await assert.rejects(s.grant({ wren: true }, true), /selected accounts/)
+  await assert.rejects(s.grant({ otto: true }))
+  await s.mac.again()
+  assert.deepEqual(names(s, 'wren'), [])
+  assert.equal(names(s, 'otto').length, 3)
+  const found = await (await s.use('find_app_tools', { task: 'mail' })).ended()
+  assert.match(found, /GMAIL_FETCH_EMAILS/)
+  assert.doesNotMatch(found, /GMAIL_SEND_EMAIL|HACKERNEWS_GET_TOP/)
+  const info = await (await s.use('read_app_tool', { tool: 'GMAIL_FETCH_EMAILS' })).ended()
+  assert.match(info, /Accounts: home/)
+  assert.doesNotMatch(info, /work/)
+  const use = async (tool: string, account = '') => (await s.use('use_app_tool', { tool, arguments: {}, account })).ended()
+  assert.match(await use('GMAIL_FETCH_EMAILS'), /Lunch on Friday/)
+  assert.equal(s.composio.state.ran[0].account, home.id)
+  assert.match(await use('GMAIL_FETCH_EMAILS', 'work'), /no such account/)
+  assert.match(await use('GMAIL_SEND_EMAIL'), /do not have permission/)
+  assert.match(await use('HACKERNEWS_GET_TOP'), /do not have permission/)
+  assert.equal(s.composio.state.ran.length, 1)
+  await (await selection(s, 'hackernews')).save('read')
+  await use('HACKERNEWS_GET_TOP')
+  assert.equal(s.composio.state.ran.length, 2)
+  home.alias = 'old'
+  s.composio.add('gmail', 'home')
+  assert.match(await use('GMAIL_FETCH_EMAILS', 'home'), /no such account/)
+  await s.grant({ otto: false })
+  assert.deepEqual(names(s, 'otto'), [])
+  await s.grant({ otto: true })
+  await assert.rejects((await selection(s)).save('read'), /Turn off access/)
+})
+
+test('a phone grants a single account after confirmation and can revoke a pending action', async (t) => {
+  const s = await setup(t)
+  await s.ready()
+  await s.change({ model: s.models.model })
+  s.composio.add('gmail', 'home')
+  const { line } = await s.pair()
+  const { request } = await selection(s)
+  const grant = { ...request, agentId: 'otto', mode: 'ask' }
+  await assert.rejects(line.request('hq.apps.permission', grant), refused('CONFIRM_REQUIRED'))
+  await assert.rejects(line.request('hq.apps.permission', { ...grant, confirm: true, mode: 'unknown' }))
+  await line.request('hq.apps.permission', { ...grant, confirm: true })
+  await assert.rejects(line.request('hq.apps.permission', { ...grant, confirm: true }), refused('CONFLICT'))
+  const pending = await s.use('use_app_tool', { tool: 'GMAIL_SEND_EMAIL', arguments: send })
+  await pending.request()
+  await (await selection(s)).save('read')
+  await (await selection(s)).save('ask')
+  await pending.answer('allow-once')
+  assert.match(await pending.ended(), /changed while the person decided/)
+  assert.equal(s.composio.state.ran.length, 0)
+  const last = await selection(s)
+  await line.request('hq.apps.permission', { ...last.request, agentId: 'otto', mode: 'off' })
+  assert.deepEqual(names(s, 'otto'), [])
+  line.close()
+})
+
+test('keyless Mac reads require OS, Bot and phone permission and drop an answer after revocation', async (t) => {
+  const calls: Fields[] = []
+  let authorized = false
+  let complete: ((value: Fields) => void) | undefined
+  const mac = await fakeMac(folder(t, 'hq-keyless-'), { confirm: async () => true, confirmFull: async () => true }, undefined, undefined, {
+    macApps: async (request) => {
+      calls.push(request)
+      if (request.action === 'authorize') return { permission: authorized ? 'allowed' : 'denied' }
+      return new Promise<Fields>((done) => { complete = done })
+    },
+  })
+  t.after(() => mac.service.close())
+  const { phoneCode } = await mac.ask({ action: 'addPhone' })
+  const line = await new FakePhone().pair(phoneCode!.code)
+  const status = () => line.request<Fields>('hq.apps.mac')
+  const request = { revision: (await status()).revision, agentId: 'otto', kind: 'calendar', on: true }
+  const change = (data: Fields) => line.request<Fields>('hq.apps.macAccess', data)
+  await assert.rejects(change(request), refused('CONFIRM_REQUIRED'))
+  assert.equal(calls.length, 0)
+  await assert.rejects(change({ ...request, confirm: true, kind: 'contacts' }))
+  await assert.rejects(change({ ...request, confirm: true }))
+  const tools = (bot: string) => mac.service['core']!.apps.tools({ bot, guard: {} as never })
+  assert.deepEqual(tools('otto'), [])
+  authorized = true
+  const accepted = await change({ ...request, confirm: true })
+  await assert.rejects(change({ ...request, confirm: true }), refused('CONFLICT'))
+  assert.deepEqual(tools('wren'), [])
+  const [read] = tools('otto')
+  assert.equal(read.name, 'read_mac_calendar')
+  const call = { signal: new AbortController().signal, id: 'c', progress: () => {} }
+  assert.ok((await read.run({ op: 'calendar.create' }, call)).error)
+  const reading = read.run({ search: 'Garden' }, call)
+  assert.equal(calls.at(-1)!.op, 'calendar.list')
+  assert.deepEqual(calls.at(-1)!.scopes, ['read'])
+  await change({ ...request, revision: accepted.revision, on: false })
+  complete!({ status: 'done', result: { title: 'Garden meeting' } })
+  const answer = await reading
+  assert.ok(answer.error)
+  assert.doesNotMatch(answer.text, /Garden/)
+  assert.deepEqual(tools('otto'), [])
+  line.close()
+})
+
+test('Mail shares only one chosen Gmail inbox and discards an answer when access changes', async (t) => {
+  let accepted = false
+  const seen: string[] = []
+  let finish!: (data: unknown) => void
+  const root = folder(t, 'hq-gmail-')
+  const mac = await fakeMac(root, { confirm: async () => true, confirmFull: async () => true }, undefined, undefined, {
+    macGoogle: {
+      cloud: join(root, 'cloud'),
+      accounts: async () => [{ id: 'first', email: 'home@example.com' }, { id: 'second', email: 'work@example.com' }],
+      pick: async () => assert.fail(),
+      confirm: async (_name, kind, options) => {
+        assert.equal(kind, 'gmail')
+        assert.deepEqual(options, ['home@example.com', 'work@example.com'])
+        return accepted ? 1 : undefined
+      },
+      inbox: async (account, message) => {
+        seen.push(account.id)
+        assert.equal(account.email, 'work@example.com')
+        if (message) return new Promise((resolve) => { finish = resolve })
+        return [{ id: '42', subject: 'Lunch' }]
+      },
+    },
+  })
+  t.after(() => mac.service.close())
+  const status = async () => (await mac.service.composio({ action: 'macApps', profile: 'otto' })).google!
+  const change = (revision: string, on: boolean) => mac.service.composio({ action: 'googleAccess', profile: 'otto', kind: 'gmail', revision, on })
+  const initial = await status()
+  await change(initial.revision, true)
+  assert.deepEqual(await status(), initial)
+  accepted = true
+  await change(initial.revision, true)
+  await assert.rejects(change(initial.revision, false))
+  await mac.again()
+  const grant = await status()
+  assert.equal(grant.gmail, 'work@example.com')
+  assert.equal(JSON.stringify(grant).includes('second'), false)
+  const tools = (bot: string) => mac.service['core']!.apps.tools({ bot, guard: {} as never })
+  assert.deepEqual(tools('wren'), [])
+  const [read] = tools('otto')
+  assert.equal(read.name, 'read_mac_gmail')
+  const call = { signal: new AbortController().signal, id: 'c', progress: () => {} }
+  assert.ok((await read.run({ account: 'first' }, call)).error)
+  assert.ok((await read.run({ message: '42; bogus' }, call)).error)
+  assert.deepEqual(seen, [])
+  assert.match((await read.run({}, call)).text, /Lunch/)
+  const delayed = read.run({ message: '42' }, call)
+  await change(grant.revision, false)
+  await change((await status()).revision, true)
+  finish({ text: 'Private message' })
+  const result = await delayed
+  assert.ok(result.error)
+  assert.doesNotMatch(result.text, /Private message/)
+  assert.ok((await read.run({}, call)).error)
+  assert.deepEqual(seen, ['second', 'second'])
+})
+
+test('Drive pins a chosen folder and rejects links, traversal, file replacement and stale grants', async (t) => {
+  const { linkSync, renameSync, symlinkSync, writeFileSync } = await import('node:fs')
+  const root = folder(t, 'hq-drive-')
+  const cloud = join(root, 'cloud')
+  const selected = join(cloud, 'GoogleDrive-home@example.com', 'My Drive', 'Garden')
+  mkdirSync(join(selected, 'Notes'), { recursive: true })
+  const hidden = join(root, 'secret.txt')
+  writeFileSync(hidden, 'secret')
+  writeFileSync(join(selected, 'Notes', 'herbs.md'), 'Grow mint')
+  writeFileSync(join(selected, '.env.txt'), 'hidden')
+  symlinkSync(hidden, join(selected, 'link.txt'))
+  symlinkSync(root, join(selected, 'outside'))
+  linkSync(hidden, join(selected, 'hard.txt'))
+  let picked = root
+  const mac = await fakeMac(root, { confirm: async () => true, confirmFull: async () => true }, undefined, undefined, {
+    macGoogle: {
+      cloud, pick: async () => picked, accounts: async () => assert.fail(), inbox: async () => assert.fail(),
+      confirm: async (_name, kind, choices) => {
+        assert.equal(kind, 'drive')
+        assert.deepEqual(choices, ['GoogleDrive-home@example.com/My Drive/Garden'])
+        return 0
+      },
+    },
+  })
+  t.after(() => mac.service.close())
+  const status = async () => (await mac.service.composio({ action: 'macApps', profile: 'otto' })).google!
+  const change = (revision: string, on: boolean) => mac.service.composio({ action: 'googleAccess', profile: 'otto', kind: 'drive', revision, on })
+  const { revision } = await status()
+  await assert.rejects(change(revision, true), /Choose a folder/)
+  picked = selected
+  await change(revision, true)
+  const grant = await status()
+  assert.ok(grant.drive?.endsWith('/Garden'))
+  assert.ok(!JSON.stringify(grant).includes(root))
+  const tools = (bot: string) => mac.service['core']!.apps.tools({ bot, guard: {} as never })
+  assert.deepEqual(tools('wren'), [])
+  const [read] = tools('otto')
+  assert.equal(read.name, 'read_mac_google_drive')
+  const run = (path: string) => read.run({ path }, { signal: new AbortController().signal, id: 'c', progress: () => {} })
+  assert.match((await run('')).text, /Notes/)
+  assert.match((await run('Notes/herbs.md')).text, /Grow mint/)
+  for (const path of ['.env.txt', hidden, '../secret.txt', 'link.txt', 'outside/secret.txt', 'hard.txt']) {
+    const answer = await run(path)
+    assert.ok(answer.error, path)
+    assert.doesNotMatch(answer.text, /secret/)
+  }
+  renameSync(selected, selected + '-moved')
+  mkdirSync(selected)
+  writeFileSync(join(selected, 'notes.txt'), 'replacement')
+  assert.ok((await run('notes.txt')).error)
+  await change(grant.revision, false)
+  assert.deepEqual(tools('otto'), [])
+})
+
+test('Mail script reads only Google accounts and only opens a message explicitly selected in that inbox', async () => {
+  const { runInNewContext } = await import('node:vm')
+  const { gmailReader } = await import('../electron/macGoogle')
+  const opened: string[] = []
+  const account = (id: string, server = 'imap.gmail.com') => {
+    const ref = { id: () => id }
+    const box = { name: () => 'INBOX', account: () => ref }
+    return {
+      ...ref, enabled: () => true, emailAddresses: () => [id + '@example.com'], serverName: () => server,
+      mailboxes: () => [{
+        ...box,
+        messages: Array.from({ length: 52 }, (_, index) => ({
+          id: () => index + 1, mailbox: () => box, sender: () => 'Wren', subject: () => id + ' lunch',
+          dateReceived: () => 'Friday', content: () => { opened.push(id); return 'Pasta' },
+        })),
+      }],
+    }
+  }
+  const accounts = [account('home'), account('other', 'imap.example.com'), account('work')]
+  const read = (choice: unknown) => JSON.parse(runInNewContext(gmailReader, {
+    Application: () => ({ accounts: () => accounts }),
+    ObjC: { import: () => {}, unwrap: (s: string) => s },
+    $: {
+      NSFileHandle: { fileHandleWithStandardInput: { readDataToEndOfFile: JSON.stringify(choice) } },
+      NSString: { alloc: { initWithDataEncoding: (s: string) => s } },
+    },
+  }))
+  const options = read(null)
+  assert.deepEqual(options.map((a: Fields) => a.id), ['home', 'work'])
+  assert.equal(read(options[1]).length, 50)
+  assert.equal(read({ ...options[1], message: '52' }), null)
+  assert.equal(read({ ...options[1], email: 'changed@example.com', message: '1' }), null)
+  assert.deepEqual(opened, [])
+  assert.equal(read({ ...options[1], message: '1' }).text, 'Pasta')
+  assert.deepEqual(opened, ['work'])
+})

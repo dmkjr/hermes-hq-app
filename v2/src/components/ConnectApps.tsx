@@ -10,6 +10,7 @@ import { isHQ } from '../shared/availability'
 import { modal, openAgent, set, settings, startDraft, useHQ } from '../store'
 import { AppMark } from './AppMark'
 import { Face } from './Face'
+import { HQAppAccess, HQMacApps } from './HQAppAccess'
 import { NousAccounts, type AccountTask } from './NousAccounts'
 import { onReturn, useFirstMatch } from './useFirstMatch'
 import { PageActionField } from './PageActionField'
@@ -40,7 +41,7 @@ const pageStep = 60
 const useOwn = () => useHQ((s) => isHQ(s.host))
 const alwaysAsks = 'Bots can look things up in these apps. Sending, changing, buying and deleting there always asks you first, also with Full access.'
 function explanation({ source, by, host, setup }: AppEntry, bot: string, own: boolean) {
-  if (own) return uiText(setup ? 'Composio is a separate service. Bots you turn on can use every app in your Composio project.' : 'Bots you turn on can use every app in your Composio project.')
+  if (own) return uiText('Choose which Bots can use each account. A Bot with access to all Composio apps can use every account.')
   if (by === 'community')
     return uiText('%@ runs this connector, and nobody at HQ has reviewed it. It sees whatever %@ sends it, so connect it only if you trust that site.')
       .replace('%@', () => host ?? '').replace('%@', () => bot)
@@ -352,6 +353,7 @@ function Apps({ bot, picker }: { bot: Bot; picker: ReactNode }) {
             </div>
           </div>
           <div className="app-list" ref={list}>
+            {own && !category && <HQMacApps bot={bot} locked={locked} query={query} />}
             {locked && <p className="hint">{own ? computerText('HQ is read-only on this Mac. You can browse apps here.') : uiText('This gateway is read-only. You can browse apps here.')}</p>}
             {filtering ? (
               <>
@@ -490,7 +492,7 @@ function AppPage(props: PageProps) {
       )}
       {app.source === 'nous' && app.state !== 'available' && <NousDetails {...props} report={report} />}
       {app.source === 'hermes' && app.state !== 'available' && <ServerDetails {...props} />}
-      {app.source === 'composio' && !app.setup && app.state !== 'available' && <ComposioDetails {...props} report={report} />}
+      {app.source === 'composio' && !app.setup && (own || app.state !== 'available') && <ComposioDetails {...props} report={report} />}
       {others.length > 0 && !waiting && (
         <Section title={uiText('Other ways to connect')}>
           {others.map((row) => (
@@ -619,6 +621,7 @@ function useGatewayBots() {
 }
 
 function ComposioDetails({ bot, app, data, fresh, locked, waiting, report }: PageProps & Report) {
+  const own = useOwn()
   const { project } = data
   const revision = project?.revision ?? ''
   const bots = useGatewayBots()
@@ -661,7 +664,11 @@ function ComposioDetails({ bot, app, data, fresh, locked, waiting, report }: Pag
   return (
     <>
       {action.feedback}
-      <Section title={uiText('Which Bots can use your Composio apps?')}>
+      {own ? details && <HQAppAccess details={details} bots={shared} disabled={busy || waiting || entry.loading || !!entry.error}
+        name={name} revoke={(profile) => access({ [profile]: false }, false)}
+        change={(profile, id, mode) => void action.run(async () => {
+          await composio({ action: 'appPermission', revision, slug: app.slug, before: details.revision, id, profile, mode })
+        }).finally(data.refresh)} /> : <Section title={uiText('Which Bots can use your Composio apps?')}>
         <BotToggles bots={shared} all={!!project?.all} on={(id) => state(id) === 'on'}
           disabled={(id) => busy || state(id) === 'conflict' || state(id) === 'unavailable'}
           change={(id, value) => access({ [id]: value }, value ? !!project?.all : false)}
@@ -670,7 +677,7 @@ function ComposioDetails({ bot, app, data, fresh, locked, waiting, report }: Pag
         {blocked.length > 0 && (
           <Row action={() => modal('composio', bot.id)} detail={blocked.map((b) => b.name).join(', ')}>{uiText('Some Bots need a closer look')}</Row>
         )}
-      </Section>
+      </Section>}
       <Section title={uiText('Account')}>
         {entry.error && <Feedback {...entry} />}
         {accounts.map((a) => removing === a.id ? (
@@ -748,7 +755,7 @@ function Setup({ bot, app, project, refresh, ready }: {
       const { state: now } = await composio({ action: 'status' })
       if (!now) throw Error('Try again.')
       await composio({ action: 'setup', revision: now.revision, label: now.label || 'Composio', ...(source ? { profile: source } : { key }) })
-      if (app) {
+      if (app && !own) {
         say(uiText('Setting up your Bots…'))
         const { state: next } = await composio({ action: 'status' })
         const grants = next?.grants.filter((g) => bots.some((b) => b.id === g.profile)) ?? []
@@ -796,9 +803,9 @@ function Setup({ bot, app, project, refresh, ready }: {
             </Step>
           </>
         )}
-        {app && (
+        {app && !own && (
           <Step n={source ? 2 : 3} title={uiText('Choose your Bots')}>
-            <p>{uiText(own ? 'Bots you turn on can use every app you connect through Composio. No Bot ever gets the key.' : 'Bots you turn on get this key, so they can use every app you connect through Composio.')}</p>
+            <p>{uiText('Bots you turn on get this key, so they can use every app you connect through Composio.')}</p>
             <div className="box">
               <BotToggles bots={bots} all={all} on={on} disabled={(id) => !!step || granted(id)}
                 change={(id, value) => { choose({ ...picked, [id]: value }); if (!value) include(false) }}
@@ -806,7 +813,7 @@ function Setup({ bot, app, project, refresh, ready }: {
             </div>
           </Step>
         )}
-        <Step n={app ? (source ? 3 : 4) : 3} title={app ? fill('Sign in to %@', name) : uiText('Save it')}>
+        <Step n={app && !own ? (source ? 3 : 4) : 3} title={app ? fill('Sign in to %@', name) : uiText('Save it')}>
           {app && <p>{uiText('HQ opens the sign-in page as soon as your key checks out.')}</p>}
           {error && <p role="alert" className="danger">{errorWords(error)}</p>}
           <button className="primary" disabled={!!step || (!source && !filled)}>{app ? fill('Continue to %@', name) : uiText('Update key')}</button>

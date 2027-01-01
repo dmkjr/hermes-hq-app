@@ -782,7 +782,7 @@ export function ChatPane({ bot, t, showInfo, covered }: { bot: Bot; t: Thread; s
               <h1>{bot.name}</h1>
               <p>{bot.description || uiText("What can I help you with?")}</p>
               {canDraft && !bot.members && !t.readonly && !t.cachedAt &&
-                (hq && !t.sid && !t.requested && key === keyFor(bot.id)
+                (hq && !t.requested && key === keyFor(bot.id)
                   ? <HQFirstChat key={key} bot={bot} thread={t} />
                   : canConnect && !t.sid && !t.requested && !t.modelOverride && key === keyFor(bot.id)
                   ? <FirstChat key={key} bot={bot} thread={t} />

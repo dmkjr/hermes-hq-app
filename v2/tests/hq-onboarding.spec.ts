@@ -1,0 +1,232 @@
+import type { ElectronApplication, Page } from '@playwright/test'
+import type { HQHostRequest, HQProvider } from '../src/shared/hqHost'
+import { expect, test } from './support/fixture'
+
+test.use({ gatewayOffline: true, withAgent: true })
+
+type Activity = { writes: HQHostRequest[]; sends: number }
+const activity = (app: ElectronApplication) => app.evaluate(() => (globalThis as unknown as { onboarding: Activity }).onboarding)
+const run = (page: Page) => page.getByRole('button', { name: /^Run Bots on this/ })
+
+/** Only the fixture's Bot records are real. Never contact a model or use an installed app's sign-in. */
+async function setup({ app, page }: { app: ElectronApplication; page: Page }, existing = false) {
+  await app.evaluate(({ ipcMain }, existing) => {
+    type Call = (event: unknown, method: string, request: HQHostRequest) => unknown
+    const handlers = (ipcMain as unknown as { _invokeHandlers: Map<string, Call> })._invokeHandlers
+    const real = handlers.get('hq:call')!
+    const log: Activity = { writes: [], sends: 0 }
+    ;(globalThis as unknown as { onboarding: Activity }).onboarding = log
+    const providers: HQProvider[] = [
+      { id: 'codex', name: 'Codex', kind: 'app', state: 'ready' },
+      { id: 'openai', name: 'OpenAI', kind: 'key', state: 'ready' },
+      { id: 'openrouter', name: 'OpenRouter', kind: 'key', state: 'ready' },
+      { id: 'ollama', name: 'Ollama', kind: 'local', state: 'ready', address: 'http://127.0.0.1:11434/v1' },
+      { id: 'lmstudio', name: 'LM Studio', kind: 'local', state: 'ready', address: 'https://models.example.com/v1' },
+      { id: 'custom-1234abcd', name: 'Studio', kind: 'custom', state: 'ready', address: 'https://localhost.example.com/v1' },
+      { id: 'custom-5678abcd', name: 'Garden', kind: 'custom', state: 'ready', address: 'http://[::1]:8080/v1' },
+    ]
+    handlers.set('hq:call', (event, method, request) => {
+      if (method === 'send') {
+        log.sends++
+        throw Error('Unexpected send during setup')
+      }
+      if (method === 'hqHost') {
+        if (request.action === 'backupBots' || request.action === 'restoreBots') {
+          if (request.password !== 'a fictional password') throw Error('Wrong backup password')
+          return { backup: { bots: 2, chats: 3, files: 4, skipped: 0, externalFolders: 1, schedules: 2 } }
+        }
+        if (request.action === 'status') return { status: { providers, storage: true, bots: existing ? 1 : 0 } }
+        if (request.action === 'models') return { models: [
+          { id: 'garden', name: 'Garden', isDefault: true },
+          { id: 'orchard:cloud', name: 'Orchard' },
+        ] }
+        if (request.action === 'start' || request.action === 'createBot' || request.action === 'saveBot') {
+          log.writes.push(request)
+          if (existing) return {}
+        }
+      }
+      return real(event, method, request)
+    })
+  }, existing)
+  await run(page).click()
+  return page.getByRole('dialog', { name: /^Run Bots on this/ })
+}
+
+test('sharing is specific to the selected service and model, even on return to a draft', async ({ hq }) => {
+  const { app, page, resize } = hq
+  await resize(520, 500)
+  const dialog = await setup(hq)
+  await expect(dialog.getByText(/Step 1 of 2/)).toBeVisible()
+  await expect(dialog.getByText(/while HQ is open and this (Mac|computer) is awake/)).toBeVisible()
+  await dialog.getByRole('button', { name: /^Codex/ }).press('Enter')
+  await expect(dialog.getByText(/Step 2 of 2/)).toBeVisible()
+  const name = dialog.getByLabel('Name', { exact: true })
+  await expect(name).toBeFocused()
+  await name.fill('Otto')
+  await expect(dialog.getByRole('radio', { name: 'Ask first' })).toBeChecked()
+  await expect(dialog.getByText(/Even with Full access/)).toContainText('sending messages, buying or deleting')
+  const consent = dialog.getByRole('checkbox')
+  const create = dialog.getByRole('button', { name: 'Create Bot' })
+  const provider = dialog.getByLabel('Runs with', { exact: true })
+  const model = dialog.getByLabel('Model', { exact: true })
+  await expect(consent).toHaveAccessibleName(/share data with .*Codex/)
+  await expect(consent).toHaveAccessibleDescription(/chat history.*file contents.*connected apps.*limits and charges/)
+  await expect(consent).not.toBeChecked()
+  await expect(create).toBeDisabled()
+  // Exercise the submit handler itself, independently of the disabled button and native validation.
+  await dialog.locator('form').dispatchEvent('submit')
+  expect(await activity(app)).toEqual({ writes: [], sends: 0 })
+  await consent.press('Space')
+  await expect(create).toBeEnabled()
+  await model.selectOption('orchard:cloud')
+  await expect(consent).not.toBeChecked()
+  await expect(create).toBeDisabled()
+  await consent.check()
+  await provider.selectOption('openai')
+  await expect(consent).toHaveAccessibleName(/share data with OpenAI/)
+  await expect(consent).toHaveAccessibleDescription(/API use may cost extra/)
+  await expect(consent).not.toBeChecked()
+  await consent.check()
+  await dialog.getByRole('button', { name: 'Back' }).click()
+  await dialog.getByRole('button', { name: /^OpenAI/ }).click()
+  await expect(consent).not.toBeChecked()
+  await consent.check()
+  await page.keyboard.press('Escape')
+  await run(page).click()
+  await expect(name).toHaveValue('Otto')
+  await expect(consent).not.toBeChecked()
+  await provider.selectOption('openrouter')
+  await expect(consent).toHaveAccessibleName(/OpenRouter and its model provider/)
+  await provider.selectOption('lmstudio')
+  await expect(consent).toHaveAccessibleName(/LM Studio .*models\.example\.com/)
+  await provider.selectOption('custom-1234abcd')
+  await expect(consent).toHaveAccessibleName(/Studio .*localhost\.example\.com/)
+  await expect(create).toBeDisabled()
+  expect(await dialog.locator('.dialog-body').evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+  await provider.selectOption('custom-5678abcd')
+  await expect(create).toBeEnabled()
+  await expect(consent).toHaveCount(0)
+  await provider.selectOption('ollama')
+  await expect(dialog.getByText(/no per-reply fee/)).toBeVisible()
+  await expect(create).toBeEnabled()
+  await model.selectOption('orchard:cloud')
+  await expect(consent).toHaveAccessibleName(/Ollama/)
+  await expect(create).toBeDisabled()
+  expect(await activity(app)).toEqual({ writes: [], sends: 0 })
+})
+
+test('the first task is an editable draft, and a change of model needs its own consent', async ({ hq }) => {
+  const dialog = await setup(hq)
+  await dialog.getByRole('button', { name: /^OpenAI/ }).click()
+  await dialog.getByLabel('Name', { exact: true }).fill('Otto')
+  await dialog.getByRole('checkbox').check()
+  const opening = hq.app.waitForEvent('window')
+  await dialog.getByRole('button', { name: 'Create Bot' }).click()
+  const chat = await opening
+  const starter = chat.getByRole('button', { name: 'Draft a weekend packing list' })
+  const composer = chat.locator('#composer')
+  await expect(starter).toBeVisible()
+  await expect(composer).toHaveValue('')
+  await composer.fill('My unsent message')
+  await expect(starter).toHaveCount(0)
+  await composer.clear()
+  await starter.click()
+  await expect(composer).toBeFocused()
+  await expect(composer).toHaveValue(/^Make a short packing list for a rainy weekend/)
+  await expect(starter).toHaveCount(0)
+  await composer.fill('My edited list')
+  expect(await activity(hq.app)).toEqual({ sends: 0, writes: [
+    { action: 'start', bot: { name: 'Otto', access: 'ask', model: { provider: 'openai', model: 'garden' } } },
+  ] })
+
+  await chat.locator('.bot-button', { hasText: 'Otto' }).click({ button: 'right' })
+  await chat.getByRole('menuitem', { name: 'Edit Bot', exact: true }).click()
+  const edit = chat.getByRole('dialog', { name: 'Edit Bot' })
+  const save = edit.getByRole('button', { name: 'Save', exact: true })
+  await edit.getByLabel('Instructions (optional)').fill('Keep it short.')
+  await expect(save).toBeEnabled()
+  await expect(edit.getByRole('checkbox')).toHaveCount(0)
+  await edit.getByLabel('Model', { exact: true }).selectOption('orchard:cloud')
+  await expect(save).toBeDisabled()
+  await edit.locator('form').dispatchEvent('submit')
+  expect((await activity(hq.app)).writes).toHaveLength(1)
+  await edit.getByRole('checkbox', { name: /OpenAI/ }).check()
+  await save.click()
+  await expect(edit).toHaveCount(0)
+  await expect(composer).toHaveValue('My edited list')
+  await chat.getByRole('button', { name: 'New Bot' }).first().click()
+  const create = chat.getByRole('dialog', { name: 'New Bot' })
+  await create.getByLabel('Name', { exact: true }).fill('Wren')
+  await expect(create.getByRole('checkbox', { name: /Codex/ })).not.toBeChecked()
+  await expect(create.getByRole('button', { name: 'Create Bot' })).toBeDisabled()
+  await create.getByRole('button', { name: 'Close dialog' }).click()
+  await expect(composer).toHaveValue('My edited list')
+  const log = await activity(hq.app)
+  expect(log.sends).toBe(0)
+  expect(log.writes).toHaveLength(2)
+  expect(log.writes[1]).toMatchObject({ action: 'saveBot', change: { model: { provider: 'openai', model: 'orchard:cloud' } } })
+})
+
+test('opening existing Bots skips setup and does not create a Bot or send anything', async ({ hq }) => {
+  const dialog = await setup(hq, true)
+  await expect(dialog.getByRole('button', { name: /^Restore Bots/ })).toHaveCount(0)
+  await expect(dialog.getByText(/Step 1 of 2/)).toHaveCount(0)
+  await expect(dialog.getByRole('checkbox')).toHaveCount(0)
+  await dialog.getByRole('button', { name: 'Open', exact: true }).click()
+  await expect(dialog).toHaveCount(0)
+  expect(await activity(hq.app)).toEqual({ writes: [{ action: 'start' }], sends: 0 })
+})
+
+test('restoring requires a password, allows a retry and never starts a chat', async ({ hq }) => {
+  const dialog = await setup(hq)
+  await dialog.getByRole('button', { name: /^Restore Bots/ }).click()
+  const password = dialog.getByLabel('Backup password', { exact: true })
+  const choose = dialog.getByRole('button', { name: 'Choose backup' })
+  await password.fill('too short')
+  await expect(choose).toBeDisabled()
+  await password.fill('wrong fictional password')
+  await choose.click()
+  await expect(dialog.getByRole('alert')).toContainText('Wrong backup password')
+  await password.fill('a fictional password')
+  await choose.click()
+  await expect(dialog.getByText(/Restored. Review your providers/)).toContainText('2 Bots, 3 chats, 4 files')
+  await expect(password).toHaveCount(0)
+  await expect(dialog.getByRole('button', { name: /^Restore Bots/ })).toHaveCount(0)
+  expect(await activity(hq.app)).toEqual({ writes: [], sends: 0 })
+})
+
+test('Bot backup confirms the password and clears it after saving', async ({ hq }) => {
+  const dialog = await setup(hq)
+  await dialog.getByRole('button', { name: /^OpenAI/ }).click()
+  await dialog.getByLabel('Name', { exact: true }).fill('Otto')
+  await dialog.getByRole('checkbox').check()
+  const opening = hq.app.waitForEvent('window')
+  await dialog.getByRole('button', { name: 'Create Bot' }).click()
+  const chat = await opening
+  await chat.getByRole('button', { name: 'Settings', exact: true }).click()
+  const settings = chat.getByRole('dialog', { name: 'Settings', exact: true })
+  const nav = settings.getByRole('button', { name: 'Settings navigation' })
+  if (await nav.isVisible()) await nav.click()
+  await settings.getByRole('button', { name: 'Backup & recovery' }).click()
+  await settings.getByRole('button', { name: /^Back up Bots/ }).click()
+  const password = settings.getByLabel('Backup password', { exact: true })
+  const again = settings.getByLabel('Repeat password', { exact: true })
+  const save = settings.getByRole('button', { name: 'Save backup' })
+  await password.fill('a fictional password')
+  await again.fill('a different password')
+  await expect(save).toBeDisabled()
+  await expect(settings.getByText('Passwords don’t match.')).toBeVisible()
+  await again.fill('a fictional password')
+  await save.click()
+  await expect(settings.getByText(/Encrypted backup saved/)).toContainText('2 Bots, 3 chats, 4 files')
+  await expect(password).toHaveCount(0)
+  await expect(again).toHaveCount(0)
+  await chat.keyboard.press('Escape')
+  await expect(settings).toHaveCount(0)
+  await chat.getByRole('button', { name: 'Search', exact: true }).click()
+  const search = chat.getByRole('dialog', { name: 'Search' }).getByRole('combobox')
+  await search.fill('Back up Bots')
+  await search.press('Enter')
+  await expect(settings.getByRole('button', { name: /^Back up Bots/ })).toBeFocused()
+  await expect(password).toHaveCount(0)
+})

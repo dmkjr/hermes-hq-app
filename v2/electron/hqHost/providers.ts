@@ -623,6 +623,12 @@ export class HostProviders implements DriverRegistry {
     if (!name) throw noLonger()
     return { name, address }
   }
+  /** Consent uses the configured recipient only, without fetching models or revealing a key. */
+  recipient(id: HQProviderID, model: string) {
+    const kind: HQProvider['kind'] = isLocal(id) ? 'local' : isCustom(id) ? 'custom' : isFixed(id) ? 'key' : 'app'
+    const remote = this.source(id)?.models?.find(one => one.id === model)?.remote
+    return { id, kind, ...this.about(id), remote }
+  }
   /** Only a server the person added has a name of its own. Its replies go on. */
   rename(id: HQProviderID, value: unknown): string {
     const row = this.read().providers[id]

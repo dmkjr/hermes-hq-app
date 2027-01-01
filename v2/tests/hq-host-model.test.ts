@@ -642,3 +642,31 @@ test('the patient fetch sends, streams, stops and follows no redirect', async (t
   for (let i = 0; i < 2; i++) await assert.rejects(post(AbortSignal.timeout(50)).then((one) => one.text()))
   await assert.rejects(patientFetch('http://127.0.0.1:1/'))
 })
+
+test('each direct provider gets only the current conversation and no HQ session or browser identity', async () => {
+  for (const [id, adapter] of [
+    ['anthropic', anthropicAdapter], ['openai', responsesAdapter], ['openrouter', chatAdapter('openrouter')],
+    ['ollama', chatAdapter()], ['lmstudio', chatAdapter()], ['custom-00000001', chatAdapter()],
+  ] as const) {
+    const calls: RequestInit[] = []
+    const run = start('https://models.example.invalid/v1', {
+      id, adapter, fetch: async (_url, options) => {
+        calls.push(options!)
+        return new Response('Unavailable', { status: 400 })
+      },
+    }, { sid: 'private-session-id', run: 'private-run-id', resume: 'private-resume-token',
+      message: { text: 'Read this sentence', files: [] } })
+    await run.run.done
+    assert.ok(calls.length, id)
+    for (const options of calls) {
+      assert.equal(options.credentials, 'omit')
+      assert.equal(options.redirect, 'error')
+      assert.equal(options.cache, 'no-store')
+      assert.equal(new Headers(options.headers).has('cookie'), false)
+      const body = String(options.body)
+      assert.match(body, /Read this sentence/)
+      assert.doesNotMatch(body, /private-session-id|private-run-id|private-resume-token|"conversation"|"previous_response_id"/)
+      if (id === 'openai') assert.equal(JSON.parse(body).store, false)
+    }
+  }
+})

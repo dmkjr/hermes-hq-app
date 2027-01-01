@@ -22,6 +22,7 @@ import { hostExtras } from './extras'
 import type { HostRunner } from './jobs'
 import { appTools } from './policy'
 import { HostProjects } from './projects'
+import { Spending } from './spending'
 import { HostTasks } from './tasks'
 import { taskWords } from './taskTools'
 import { checkWindow, emojiOf, fullAccess, PhoneBots } from './phoneBots'
@@ -341,6 +342,7 @@ const plainCopy = (value: unknown): unknown => {
 /** Runs Bots inside HQ. It knows nothing of windows: clients ask through `request` and hear through `listen`. */
 export class HQHost {
   readonly store: HostStore
+  readonly spending: Spending
   private readonly now: () => number
   private readonly readOnly: () => boolean
   private readonly log: NonNullable<HostDeps['log']>
@@ -388,6 +390,7 @@ export class HQHost {
     this.log = deps.log ?? (() => {})
     this.small = new SmallPictures(deps.shrink)
     this.store = new HostStore(deps.dir)
+    this.spending = new Spending(this.store, this.now)
     this.projects = new HostProjects({
       store: this.store, now: this.now, emit: (event, payload) => this.emit(event, payload), moved: (chat) => this.changed(chat, 'patch'),
     })
@@ -2210,7 +2213,7 @@ export class HQHost {
       const { text, files } = joined(active.runs)
       let rows: HostMessage[] | undefined
       let live = true
-      const started = driver.run({
+      const started = await this.spending.run(driver, {
         run: run.run,
         bot: bot.id,
         sid: chat.sid,
@@ -2460,7 +2463,7 @@ export class HQHost {
     const signal = AbortSignal.any([active.abort.signal, AbortSignal.timeout(driver.near ? 30 * 60_000 : 180_000)])
     let text = ''
     try {
-      const run = driver.run({
+      const run = await this.spending.run(driver, {
         run: id,
         bot: active.bot.id,
         sid: id,

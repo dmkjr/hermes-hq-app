@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomInt, randomUUID, timingSafeEqual } from 
 import type { NetworkInterfaceInfo } from 'node:os'
 import type { HQPhone, HQPhoneCode, HQPhoneCodeState, HQPhones } from '../../src/shared/hqHost'
 import { PrivateRecord, type SecureCipher } from '../privateRecord'
+import { validRegistration, type PhoneRegistration } from './phonePush'
 import { HostError, type Fields, type HostPhone } from './types'
 
 export type Interfaces = NodeJS.Dict<Pick<NetworkInterfaceInfo, 'address' | 'netmask' | 'family' | 'internal'>[]>
@@ -72,6 +73,7 @@ type SavedPhone = {
   added: number
   seen?: number
   full: boolean
+  push?: PhoneRegistration
 }
 type Saved = { version: 1; on: boolean; phones: SavedPhone[] }
 type Code = {
@@ -107,7 +109,8 @@ function valid(value: unknown): value is Saved {
     !!row && typeof row.id === 'string' && !!row.id && typeof row.device === 'string' && hex.test(row.device) &&
     typeof row.token === 'string' && (!row.token || hex.test(row.token)) && typeof row.name === 'string' && !!row.name &&
     (row.kind === 'iPhone' || row.kind === 'iPad') && Number.isSafeInteger(row.added) &&
-    (row.seen === undefined || Number.isSafeInteger(row.seen)) && typeof row.full === 'boolean')
+    (row.seen === undefined || Number.isSafeInteger(row.seen)) && typeof row.full === 'boolean' &&
+    (row.push === undefined || validRegistration(row.push as PhoneRegistration)))
 }
 const phoneName = (value: unknown) => {
   // Characters that reorder or hide text could make one phone look like another.
@@ -200,6 +203,22 @@ export class Phones {
   }
   setFull(id: string, full: boolean) {
     this.change(id, { full }, !full)
+  }
+  setPush(id: string, push?: PhoneRegistration) {
+    const before = this.row(id)?.push
+    if (!before && !push) return
+    // Foreground and reconnect both renew a lease. Avoid rewriting the Keychain-backed record on every reconnect.
+    if (before && push && push.renewed - before.renewed < 86_400_000 &&
+        JSON.stringify({ ...before, renewed: push.renewed }) === JSON.stringify(push)) return
+    this.change(id, { push }, !push)
+  }
+  pushTargets() {
+    if (!this.saved.on) return []
+    const since = this.deps.now() - 7 * 86_400_000
+    return this.saved.phones.flatMap(({ id, push, token }) => token && push && push.renewed >= since ? [{ id, push }] : [])
+  }
+  pushGone(id: string, push: PhoneRegistration) {
+    if (this.row(id)?.push === push) this.setPush(id)
   }
   /** `talking` when it is calling right now and is about to hear this. */
   remove(id: string, talking = false) {
@@ -349,7 +368,7 @@ export class Phones {
     try {
       const before = this.saved.phones.find((row) => row.device === device)
       // The same phone again keeps its name, but not what the person allowed the earlier one on top.
-      if (before) this.change(before.id, { full: false })
+      if (before) this.change(before.id, { full: false, push: undefined })
       const id = before?.id ?? randomUUID()
       if (!before) this.save({ phones: [...this.saved.phones, { id, device, token: '', name: kind, kind, added: this.deps.now(), full: false }] })
       code.phone = id

@@ -15,7 +15,7 @@ if (args[0] === '--version') {
 } else if (args[0] === '--help') {
   const flags = [
     '--safe-mode', '--strict-mcp-config', '--setting-sources', '--settings', '--permission-mode', '--include-partial-messages',
-    '--tools', '--session-id', '--disable-slash-commands', '--no-chrome',
+    '--tools', '--no-session-persistence', '--session-id', '--disable-slash-commands', '--no-chrome',
   ]
   console.log(flags.filter((flag) => mode !== 'old' || flag !== '--safe-mode').join('\n'))
 } else if (args[0] === 'auth') {
@@ -111,7 +111,7 @@ function chat() {
     const text = parts.at(-2)?.text ?? ''
     log({ message: parts, priority: message.priority })
     if (process.env.FAKE_MODE !== 'older') send({ type: 'command_lifecycle', command_uuid: message.uuid, state: 'started' })
-    writeFileSync(saved, '1')
+    if (!args.includes('--no-session-persistence')) writeFileSync(saved, '1')
     const stopped = new Promise((done) => (stop = () => done('stopped')))
     const outcome = await Promise.race([stopped, act(text)])
     stop = undefined

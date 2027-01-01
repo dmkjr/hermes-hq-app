@@ -1,5 +1,5 @@
 import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { dirname, sep } from 'node:path'
 import { randomUUID } from 'node:crypto'
 
 export type SecureCipher = Pick<
@@ -29,6 +29,10 @@ function fileStamp(path: string): string | undefined {
 
 export class PrivateRecord<T> {
   private static cache = new Map<string, CacheEntry>()
+  /** An account can remove its whole private directory in one operation. Drop those decrypted snapshots as well. */
+  static forgetDirectory(dir: string) {
+    for (const path of PrivateRecord.cache.keys()) if (path.startsWith(dir + sep)) PrivateRecord.cache.delete(path)
+  }
   private static verified = new WeakMap<
     SecureCipher,
     { encryptFn: SecureCipher['encryptString']; decryptFn: SecureCipher['decryptString'] }

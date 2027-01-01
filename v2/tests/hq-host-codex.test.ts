@@ -273,6 +273,20 @@ test('a folder’s own Codex settings are never trusted, and reading is held to 
   assert.equal(old.sent('turn/start').length, 0)
   await old.driver.close()
 
+  for (const platform of ['linux', 'win32'] as const) {
+    const restricted = setup('', { platform })
+    for (const access of ['ask', 'folder'] as const) {
+      const blocked = restricted.go('private', { access, answer: 'deny' })
+      const end = await blocked.run.done
+      assert.ok(end.reason === 'failed' && end.error.code === 'refused')
+      assert.equal(blocked.asks.length, 1)
+      assert.equal(blocked.asks[0].always, true)
+      assert.equal(blocked.asks[0].remember, undefined)
+      assert.deepEqual(restricted.lines(), [])
+    }
+    await restricted.driver.close()
+  }
+
   const linux = setup('', { platform: 'linux' })
   await linux.go('hello').run.done
   assert.equal(linux.sent('thread/start')[0].sandbox, 'workspace-write')

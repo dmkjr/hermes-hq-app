@@ -135,6 +135,20 @@ export function HQPhones() {
           </Row>
         </Section>
       )}
+      {state.remote && phones.length > 0 && on && (
+        <Section>
+          <Row detail={state.remote === 'off'
+            ? uiText('First connect on Wi-Fi. A relay can then carry encrypted traffic when you’re away. It sees network addresses, never your chats.')
+            : state.remote === 'online'
+              ? uiText('Ready. Open HQ once on this Wi-Fi on each phone before leaving.')
+              : uiText('Reconnecting. You can still use your Bots on this Wi-Fi.')}
+            right={<Toggle label={uiText('Connect away from home')} on={state.remote !== 'off'}
+              disabled={busy || (readOnly && state.remote === 'off')}
+              change={(value) => void run({ action: 'remoteAccess', on: value })} />}>
+            {uiText('Connect away from home')}
+          </Row>
+        </Section>
+      )}
       {on && state.addresses.length > 0 && (
         <p className="hint hq-phone-places">
           {uiText('Where phones find this Mac:')} <span dir="ltr">{state.addresses.map((place) => place.address).join(', ')}</span>

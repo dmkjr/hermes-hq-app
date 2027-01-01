@@ -1,0 +1,7 @@
+{
+  "for": ["ios", "mac"],
+  "kind": "new",
+  "title": "Alerts from Bots on your Mac",
+  "detail": "Turn on alerts in Settings → Notifications on your iPhone or iPad. Open an alert to see a reply, review a request or check a schedule, even after you leave the app.",
+  "test": "Connect to a Mac running HQ, turn on alerts, then leave the phone app. Tap an approval alert and check that it opens the chat without approving anything."
+}

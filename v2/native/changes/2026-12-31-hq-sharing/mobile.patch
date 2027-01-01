@@ -1,0 +1,13 @@
+--- a/App/HQMac/HQMacBotEditor.swift
++++ b/App/HQMac/HQMacBotEditor.swift
+@@ -271,6 +271,10 @@
+ 
+     @objc private func save() {
+         view.endEditing(true)
++        model.reviewProvider(from: self) { [weak self] in self?.submit() }
++    }
++
++    private func submit() {
+         Task {
+             guard let id = await model.save() else {
+                 if model.problem != nil { Haptics.play(.error) }

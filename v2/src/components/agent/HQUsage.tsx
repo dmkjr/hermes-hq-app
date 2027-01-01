@@ -7,6 +7,7 @@ import type { Bot } from '../../shared/types'
 import { useHQ } from '../../store'
 import { Button, Feedback, Row, Section, Select, useResource } from '../ui'
 import { amount, compact, date, UsageChart } from './UsageChart'
+import { HQSpending } from './HQSpending'
 import './gatewayUsage.css'
 
 type Count = { input: number; output: number; messages: number }
@@ -104,7 +105,7 @@ function Shares({ title, items }: { title: string; items: { id: string; name: st
   )
 }
 
-/** Tokens of the Bots that HQ runs, as far as the replies saved here say. There are no prices or plan limits to show. */
+/** The saved chat report and the separate spending ledger of the Bots HQ runs. */
 export function HQUsage({ profile }: { profile: string }) {
   const bots = useHQ((s) => s.bots)
   const own = bots.filter((bot: Bot) => !bot.members)
@@ -126,11 +127,11 @@ export function HQUsage({ profile }: { profile: string }) {
         title={uiText('Tokens your Bots used')}
         action={
           <>
-            {own.length > 1 && (
+            {(own.length > 1 || data?.spending) && (
               <Select
                 label={uiText('Bot')}
                 value={bot}
-                options={[['', uiText('All Bots')], ...own.map((one): [string, string] => [one.id, one.name])]}
+                options={[['', uiText(own.length > 1 ? 'All Bots' : 'Shared spending')], ...own.map((one): [string, string] => [one.id, one.name])]}
                 change={choose}
               />
             )}
@@ -151,7 +152,11 @@ export function HQUsage({ profile }: { profile: string }) {
         </Row>
         <Feedback {...report} />
       </Section>
-      {data && !data.total.messages && <p className="settings-note">{uiText('No usage recorded for this period.')}</p>}
+      {data?.spending && data.spending.scope.agentId === bot && (
+        <HQSpending key={bot} name={bot ? nameOf(bot) : uiText('Shared spending')} report={data.spending} reload={report.reload} />
+      )}
+      {data && !data.total.messages && !data.spending?.priced && !data.spending?.unknown &&
+        <p className="settings-note">{uiText('No usage recorded for this period.')}</p>}
       {data && !!data.total.messages && (
         <>
           <Totals data={data} />

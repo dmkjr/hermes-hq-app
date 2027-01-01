@@ -1,12 +1,14 @@
 import type { HQUsage } from '../../src/shared/hqHost'
 import { string } from '../../src/shared/identity'
 import type { HostStore } from './store'
+import type { Spending } from './spending'
 import { HostError, type Fields } from './types'
 
 // How many tokens HQ's own Bots used, from the counts that are saved with each reply. Nothing is guessed: a reply whose
 // provider gave no count is left out, and what was deleted or started over is gone from here too.
 
 type Deps = {
+  spending?: Spending
   store: Pick<HostStore, 'db' | 'getBot'>
   now(): number
   /** What a model is called, by `provider/model`. */
@@ -71,12 +73,23 @@ export function readUsage(deps: Deps, p: Fields): HQUsage {
   }
   return {
     days: days as number,
+    ...(deps.spending ? { spending: deps.spending.report(agentId, since) } : {}),
     daily: [...daily].map(([day, used]) => ({ day, ...used })),
     models: ranked(models).map(([model, used]) => ({ model, name: deps.modelName(model) || model.slice(model.indexOf('/') + 1) || 'Unknown model', ...used })),
     bots: ranked(bots).map(([agentId, used]) => ({ agentId, ...used })),
     total: { ...total, chats: chats.size },
   }
 }
-export function usageMethods(deps: Deps): Record<string, { scope: 'read'; run(p: Fields): unknown }> {
-  return { 'hq.usage.get': { scope: 'read', run: (p) => readUsage(deps, p) } }
+export function usageMethods(deps: Deps): Record<string, { scope: 'read'; run(p: Fields, phone?: unknown): unknown }> {
+  return {
+    'hq.usage.get': {
+      scope: 'read',
+      run(p, phone) {
+        const report = readUsage(deps, p)
+        // Prices and draft model IDs are local settings. A paired device only displays the amounts and limits.
+        if (phone && report.spending) report.spending.models = []
+        return report
+      },
+    },
+  }
 }

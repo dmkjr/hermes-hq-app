@@ -229,6 +229,31 @@ test('Renaming keeps hidden characters out, and full access needs the person', a
   await assert.rejects(s.ask({ action: 'phoneFull', id: 'nobody', full: true }), /no longer/)
 })
 
+test('a paired phone cannot promote itself, and revocation beats a late Mac approval', async (t) => {
+  function ask() {
+    let resolve!: (answer: (allowed: boolean) => void) => void
+    const promise = new Promise<(allowed: boolean) => void>((ready) => { resolve = ready })
+    return { resolve, promise }
+  }
+  let decision = ask()
+  const s = await setup(t, { confirmFull: () => new Promise((resolve) => decision.resolve(resolve)) })
+  const { line } = await s.pair()
+  const [{ id }] = (await s.phones()).phones
+  const request = () => line.request('hq.phone.full', { on: true, confirm: true })
+  const refused = assert.rejects(request(), /Settings/)
+  const deny = await decision.promise
+  deny(false)
+  await refused
+  assert.equal((await s.phones()).phones[0].full, false)
+  decision = ask()
+  const late = assert.rejects(request(), /Settings/)
+  const allow = await decision.promise
+  await s.ask({ action: 'phoneFull', id, full: false })
+  allow(true)
+  await late
+  assert.equal((await s.phones()).phones[0].full, false)
+})
+
 test('A Mac that wakes makes its phones dial again, and a reply it was in goes on', async (t) => {
   const s = await setup(t)
   const { phone, line, to } = await s.pair()

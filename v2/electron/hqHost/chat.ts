@@ -157,6 +157,8 @@ export class HQChat extends OpenClawChat {
     files?: Pick<Files, 'grant' | 'checkSize' | 'bytesFor'>,
     /** What a saved address is called. */
     private providerName: (id: string) => string | undefined = () => undefined,
+    /** For a desktop account, only after the catalog and session have accepted the selection. */
+    private readonly reviewModel?: (profile: string, sid: string, model: string | null) => Promise<void>,
   ) {
     const closed = new Map<string, string>()
     let projectsChanged = () => {}
@@ -561,6 +563,15 @@ export class HQChat extends OpenClawChat {
   }
   override modelControls(...args: Parameters<OpenClawChat['modelControls']>) {
     return worded(() => super.modelControls(...args))
+  }
+  protected override async patch(profile: string, sid: string, changes: Fields) {
+    if (this.reviewModel && changes.model !== undefined) {
+      const before = this.opened.get(sid)
+      if (!before || (typeof changes.model !== 'string' && changes.model !== null)) throw Error(changedChat)
+      await this.reviewModel(profile, sid, changes.model)
+      if (before !== this.opened.get(sid)) throw Error(changedChat)
+    }
+    return super.patch(profile, sid, changes)
   }
   override modelChange(...args: Parameters<OpenClawChat['modelChange']>) {
     return worded(() => super.modelChange(...args))

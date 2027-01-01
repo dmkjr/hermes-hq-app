@@ -15,6 +15,7 @@ import {
   Smile,
   type LucideIcon,
 } from 'lucide-react'
+import { canStartChat } from '../shared/chatStarters'
 import { effortLabel } from '../shared/effort'
 import { errorWords } from '../shared/errorWords'
 import {
@@ -28,12 +29,14 @@ import {
   type HQProvider,
   type HQProviderID,
 } from '../shared/hqHost'
-import { checkDelay, nothingReady, scheduleWords, sortProviders, wayProviders, type Way } from '../shared/hqSetup'
+import { checkDelay, modelSharing, nothingReady, scheduleWords, sortProviders, wayProviders, type Way } from '../shared/hqSetup'
 import { errorText } from '../shared/identity'
 import { uiText } from '../shared/localization'
 import type { Bot, Thread } from '../shared/types'
-import { editBot, get, loadRoster, modal, openAgent, removeBot, selectBot, toast, useHQ } from '../store'
+import { current, editBot, get, loadRoster, modal, openAgent, removeBot, selectBot, setDraft, toast, useHQ } from '../store'
 import { Field } from './GatewaySignIn'
+import { HQBackup, backupSummary } from './HQBackup'
+import { HQErase } from './HQErase'
 import { ChatStarters } from './ModelReadiness'
 import { Dialog, Feedback, Row, Section, Select, Spinner, Toggle, useResource } from './ui'
 import '../gateways.css'
@@ -107,10 +110,14 @@ const accessNames: Record<HQAccess, string> = {
   full: 'Full access',
 }
 const accessDetails: Record<HQAccess, string> = {
-  ask: 'Reads its own folder. Asks before it changes a file, runs a command or uses anything else.',
-  folder: 'Changes files in its own folder and opens web pages without asking. Asks before it goes outside it.',
-  full: 'Never asks. It can read, change and delete anything you can on this Mac.',
+  ask: 'Reads its folder. Asks before changing files, running commands or opening websites.',
+  folder: 'Can change files in its folder, run some commands there and share data with websites without asking.',
+  full: 'Can read, change or delete your files and run commands on this Mac without asking.',
 }
+const appAccess =
+  'Your Bot can read data from apps you connect to it. Even with Full access, HQ always asks before sending messages, buying or deleting anything through those apps.'
+const accessSummary = (access: HQAccess) => uiText(accessDetails[access]) + ' ' +
+  uiText('HQ always asks before a connected app sends a message, makes a purchase or deletes anything.')
 
 /** `watch` looks again when the person comes back from installing something, at most every 5 seconds. */
 function useProviders(watch = false) {
@@ -280,9 +287,9 @@ function AppDialog({
 }
 
 const localNeeds =
-  'Free, with nothing sent to a company. A model is a download of several gigabytes, and a good one wants 16 GB of memory or more. Smaller models are weaker with files and tools.'
+  'Choose a model that runs on this Mac to avoid cloud charges. Allow several gigabytes for the download. Many models need 16 GB of memory or more.'
 
-/** A key or an address. HQ checks it by reading the model list, which costs nothing. */
+/** A key or an address. HQ checks it by reading the model list. */
 function KeyDialog({
   provider,
   storage,
@@ -408,9 +415,9 @@ function KeyDialog({
         />
         {storage ? (
           <p className="hint">
-            {uiText(local
-              ? 'HQ checks the address by reading its model list. Models you run here cost nothing.'
-              : 'HQ checks this by reading the model list, which is free. The key is encrypted on this Mac and never shown again.')}
+            {uiText(needsKey
+              ? 'HQ checks the key by reading the model list. API use may cost extra, even with a subscription. HQ encrypts the key on this Mac.'
+              : 'Use an address you trust. HQ sends any key for this address when it checks the model list. The server may charge for replies.')}
           </p>
         ) : (
           <p className="hint" role="status">
@@ -513,7 +520,7 @@ function Ways({ choose }: { choose: (way: Way) => void }) {
     <>
       <Section>
         <Row icon={AppWindow} className="gateway-description" action={() => choose('plan')}
-          detail={uiText('HQ uses the Claude Code or Codex app you installed and signed in to.')}>
+          detail={uiText('Use your account through Claude Code or Codex. Your plan limits and charges apply.')}>
           {uiText('I pay for Claude or ChatGPT')}
         </Row>
         <Row icon={HardDrive} className="gateway-description" action={() => choose('free')}
@@ -521,7 +528,7 @@ function Ways({ choose }: { choose: (way: Way) => void }) {
           {uiText('I want it free, on this Mac')}
         </Row>
         <Row icon={KeyRound} className="gateway-description" action={() => choose('key')}
-          detail={uiText('The company behind the key bills you for each reply.')}>
+          detail={uiText('The provider may charge for each reply, even if you have a subscription.')}>
           {uiText('I have an API key')}
         </Row>
       </Section>
@@ -533,9 +540,9 @@ function Ways({ choose }: { choose: (way: Way) => void }) {
 }
 const wayWords: Record<Way, string> = {
   plan: 'Install the app of the company you pay, open it and sign in there. HQ then uses your own copy.',
-  free: 'Install one of these and a model in it. HQ finds it by itself.',
-  key: 'Paste a key from the company’s own site. It bills you for each reply, apart from any plan you have.',
-  all: 'Choose what runs your Bot. HQ keeps its chats and files on this Mac, with no gateway to install. It works while HQ is open.',
+  free: 'Install one of these apps, then download a model that runs on this Mac. Keep the app open and come back here.',
+  key: 'Choose the company that gave you the key. Paste it in the API key field, never in chat.',
+  all: 'A model writes your Bot’s replies. Choose an option marked Ready to try a task like making a packing list.',
 }
 
 /** Settings › Models & keys, for every Bot HQ runs here. */
@@ -560,6 +567,44 @@ type Fields = {
   access: HQAccess
   folder?: string
   model?: HQModelChoice
+}
+
+/** Consent belongs to this choice in this form. Never keep it with a draft or send it to the Bot. */
+function useModelSharing(result: ReturnType<typeof useProviders>, disabled: boolean, choice?: HQModelChoice, saved?: HQModelChoice) {
+  const description = useId()
+  const [accepted, accept] = useState<{ provider: HQProvider; choice: HQModelChoice }>()
+  const provider = result.value?.providers.find((row) => row.id === choice?.provider)
+  const changed = choice && (choice.provider !== saved?.provider || choice.model.trim() !== saved?.model)
+  const reset = () => accept(undefined)
+  if (!choice?.model.trim() || !changed) return { ready: true, reset }
+  if (!provider || result.loading || result.error) {
+    const notice = result.loading ? <Feedback loading /> : (
+      <div className="error" role="alert">
+        {uiText('HQ couldn’t check where this model runs. Choose another model or check again.')}{' '}
+        <button type="button" className="link" onClick={result.check}>{uiText('Check again')}</button>
+      </div>
+    )
+    return { ready: false, notice, reset }
+  }
+  const { label, detail } = modelSharing(provider, choice.model.trim(), uiText)
+  if (!label) return { ready: true, notice: <p className="hint">{detail}</p>, reset }
+  const checked = accepted?.provider === provider && accepted.choice === choice
+  return {
+    ready: checked,
+    reset,
+    notice: (
+      <Section>
+        <label className="row gateway-description">
+          <input type="checkbox" required checked={checked} disabled={disabled} aria-label={label} aria-describedby={description}
+            onChange={(e) => accept(e.target.checked ? { provider, choice } : undefined)} />
+          <span className="row-body">
+            <bdi>{label}</bdi>
+            <small id={description}>{detail}</small>
+          </span>
+        </label>
+      </Section>
+    ),
+  }
 }
 
 function ModelFields({
@@ -608,6 +653,8 @@ function ModelFields({
     <>
       <Section title={uiText('Model')}>
         <Row
+          className="gateway-description"
+          detail={provider?.kind === 'app' && provider.detail ? providerSentence(provider) : undefined}
           right={
             <Select
               label={uiText('Runs with')}
@@ -683,9 +730,6 @@ function ModelFields({
           change={(next) => change({ provider: id, model: next })}
         />
       )}
-      {provider?.kind === 'app' && (
-        <p className="hint">{fill('HQ runs your own copy of %@. Its use is billed to your own account.', provider.name)}</p>
-      )}
     </>
   )
 }
@@ -707,15 +751,16 @@ function AccessChoices({
         {hqAccess.map((access) => (
           <label key={access} className="row">
             <input type="radio" className="sr-only" name={name} value={access} checked={access === value}
-              aria-label={uiText(accessNames[access])} onChange={() => change(access)} />
+              aria-label={uiText(accessNames[access])} aria-describedby={name + access} onChange={() => change(access)} />
             <span className="row-body">
               <span>{uiText(accessNames[access])}</span>
-              <small>{uiText(accessDetails[access])}</small>
+              <small id={name + access}>{uiText(accessDetails[access])}</small>
             </span>
             {access === value ? <CircleCheck size={17} aria-hidden="true" /> : <Circle size={17} aria-hidden="true" />}
           </label>
         ))}
       </div>
+      <p className="hint">{uiText(appAccess)}</p>
     </fieldset>
   )
 }
@@ -724,16 +769,22 @@ function BotFields({
   value,
   change,
   providers,
+  sharing,
+  first,
   disabled,
   fail,
 }: {
   value: Fields
   change: (next: Partial<Fields>) => void
   providers: HQProvider[]
+  sharing: ReactNode
+  first?: boolean
   disabled?: boolean
   fail: (message: string) => void
 }) {
   const id = useId()
+  const platform = useHQ((s) => s.host?.platform)
+  const [showOptions, expand] = useState(!!value.folder || !!value.instructions)
   const [choosing, choose] = useState(false)
   async function pick() {
     if (choosing) return
@@ -748,12 +799,8 @@ function BotFields({
       choose(false)
     }
   }
-  return (
-    <div className="hq-bot-fields">
-      <Field label={uiText('Name')} value={value.name} change={(name) => change({ name })} maxLength={80}
-        placeholder={uiText('My Bot')} disabled={disabled} data-focus />
-      <ModelFields providers={providers} value={value.model} change={(model) => change({ model })} disabled={disabled} />
-      <AccessChoices value={value.access} change={(access) => change({ access })} disabled={disabled} />
+  const options = (
+    <>
       <label className="field-label" htmlFor={id}>{uiText('Instructions (optional)')}</label>
       <textarea id={id} className="field" value={value.instructions} maxLength={20_000} disabled={disabled}
         placeholder={uiText('How it should help, and anything it should always know.')}
@@ -772,6 +819,24 @@ function BotFields({
           {uiText('Files the Bot works with')}
         </Row>
       </Section>
+    </>
+  )
+  return (
+    <div className="hq-bot-fields">
+      <Field label={uiText('Name')} value={value.name} change={(name) => change({ name })} maxLength={80}
+        placeholder={uiText('My Bot')} disabled={disabled} data-focus />
+      <ModelFields providers={providers} value={value.model} change={(model) => change({ model })} disabled={disabled} />
+      {sharing}
+      <AccessChoices value={value.access} change={(access) => change({ access })} disabled={disabled} />
+      {value.model?.provider === 'codex' && platform && platform !== 'darwin' && value.access !== 'full' && (
+        <p className="hint">{uiText('On this computer, Codex can read any file you can read without asking.')}</p>
+      )}
+      {first ? (
+        <details className="gateway-assist" open={showOptions} onToggle={(e) => expand(e.currentTarget.open)}>
+          <summary>{uiText('Instructions and folder (optional)')}</summary>
+          {options}
+        </details>
+      ) : options}
     </div>
   )
 }
@@ -801,7 +866,8 @@ export function HQSetup({
   const form = useId()
   const [step, go] = useState<'providers' | 'bot'>('providers')
   const [way, walk] = useState<Way>()
-  const result = useProviders(step === 'providers')
+  const [busy, wait] = useState(false)
+  const result = useProviders(step === 'providers' && !busy)
   const status = result.value
   const section = useHQ((s) => (create ? s.sectionName : undefined))
   const readOnly = useHQ((s) => create && !!s.host?.readOnly)
@@ -810,8 +876,8 @@ export function HQSetup({
   useEffect(() => {
     kept[slot] = fields
   }, [fields])
-  const [busy, wait] = useState(false)
   const [error, fail] = useState(initialError)
+  const sharing = useModelSharing(result, busy || readOnly, step === 'bot' ? fields.model : undefined)
   const body = useRef<HTMLDivElement>(null)
   const change = (next: Partial<Fields>) => edit((now) => ({ ...now, ...next }))
   const started = useRef(false)
@@ -827,7 +893,11 @@ export function HQSetup({
     go('bot')
   }, [status])
   // Someone new starts from what they have, not from a list of products.
-  const asking = step === 'providers' && !way && !!status && nothingReady(status.providers)
+  const needsSetup = !!status && nothingReady(status.providers)
+  const asking = step === 'providers' && !way && needsSetup
+  const guidance = asking ? 'A model writes your Bot’s replies. What do you already have?'
+    : way === 'all' && needsSetup ? ''
+    : create && (!way || way === 'all') ? 'Choose what runs this Bot.' : wayWords[way ?? 'all']
   useEffect(() => {
     body.current?.scrollTo(0, 0)
     if (step === 'bot') body.current?.querySelector<HTMLElement>('[data-focus]')?.focus()
@@ -835,6 +905,7 @@ export function HQSetup({
   useEffect(() => {
     if (error) body.current?.querySelector('[role=alert]')?.scrollIntoView({ block: 'nearest' })
   }, [error])
+  const [restored, restoredMessage] = useState('')
   const existing = !create && !!status?.bots
   const forget = () => {
     edit(blank)
@@ -863,7 +934,7 @@ export function HQSetup({
     }
   }
   const save = () => {
-    if (!complete(fields)) return
+    if (!complete(fields) || !sharing.ready) return
     const { name, instructions, access, folder, model } = fields
     void submit({
       name: name.trim(),
@@ -910,12 +981,13 @@ export function HQSetup({
               disabled={busy}
               onClick={() => {
                 fail('')
+                sharing.reset()
                 go('providers')
               }}
             >
               {uiText('Back')}
             </button>
-            <button className="primary" type="submit" form={form} disabled={busy || readOnly || !complete(fields)}>
+            <button className="primary" type="submit" form={form} disabled={busy || readOnly || !complete(fields) || !sharing.ready}>
               {busy ? <><Spinner /> {uiText('Creating…')}</> : uiText('Create Bot')}
             </button>
           </>
@@ -923,15 +995,18 @@ export function HQSetup({
       }
     >
       <div className="dialog-body" ref={body}>
+        {restored && <p role="status">{restored}</p>}
         {existing ? (
           <p>{uiText('Your Bots are already on this Mac, with their chats and files. Open them in their own window.')}</p>
         ) : step === 'providers' ? (
           <>
-            <p className="hint">
-              {uiText(asking
-                ? 'HQ keeps your Bot’s chats and files on this Mac. A model has to write its replies. What do you have?'
-                : create && (!way || way === 'all') ? 'Choose what runs this Bot.' : wayWords[way ?? 'all'])}
-            </p>
+            {status && (
+              <>
+                {!create && <p>{uiText('Step 1 of 2 · Choose how your Bot replies')}</p>}
+                {guidance && <p className="hint">{uiText(guidance)}</p>}
+                {!create && <p className="hint">{uiText('HQ saves chats and files on this Mac. Your Bot works while HQ is open and this Mac is awake.')}</p>}
+              </>
+            )}
             {asking ? (
               <Ways choose={walk} />
             ) : (
@@ -956,11 +1031,33 @@ export function HQSetup({
                 save()
               }}
             >
-              <BotFields value={fields} change={change} providers={status.providers} disabled={busy || readOnly} fail={fail} />
+              {!create && (
+                <>
+                  <p>{uiText('Step 2 of 2 · Name your Bot')}</p>
+                  <p className="hint">{uiText('You can keep the suggested model and Ask first. In chat, pick a draft and press Send when you’re ready.')}</p>
+                </>
+              )}
+              <BotFields value={fields} change={change} providers={status.providers} sharing={sharing.notice}
+                first={!create} disabled={busy || readOnly} fail={fail} />
               <p className="hint">{uiText('HQ creates the Bot without sending a message.')}</p>
               <p className="hint">{uiText(scheduleWords)}</p>
             </form>
           )
+        )}
+        {!create && step === 'providers' && !way && status && !existing && !status.gateway && !status.canErase && !restored && (
+          <HQBackup restore={{ busy, wait, done: backup => {
+            forget()
+            restoredMessage(uiText('Restored. Review your providers and schedules before sending a message.') + ' ' + backupSummary(backup))
+            result.check()
+          } }} />
+        )}
+        {!create && !status?.gateway && (status?.canErase || !!result.error) && (
+          <HQErase busy={busy} wait={wait} fail={fail} erased={() => {
+            delete kept.first
+            delete kept.next
+            cancel()
+            toast(uiText('Saved Bot data was deleted from this Mac.'))
+          }} />
         )}
         {error && <p className="error" role="alert">{errorWords(error)}</p>}
       </div>
@@ -1009,7 +1106,8 @@ export function HQBotEditor({ bot }: { bot: Bot }) {
   }, [bot.id, attempt])
   const changes = saved && fields ? botChanges(saved, fields) : {}
   const dirty = Object.keys(changes).length > 0
-  const ready = !!fields?.name.trim() && (!fields.model || !!fields.model.model.trim()) && dirty && !busy && !readOnly
+  const sharing = useModelSharing(status, busy || readOnly, fields?.model, saved?.model)
+  const ready = !!fields?.name.trim() && (!fields.model || !!fields.model.model.trim()) && dirty && sharing.ready && !busy && !readOnly
   async function save() {
     if (!saved || !ready) return
     wait(true)
@@ -1054,6 +1152,7 @@ export function HQBotEditor({ bot }: { bot: Bot }) {
               value={fields}
               change={(next) => edit((now) => now && { ...now, ...next })}
               providers={status.value?.providers ?? []}
+              sharing={sharing.notice}
               disabled={busy || readOnly}
               fail={fail}
             />
@@ -1177,7 +1276,7 @@ export function HQBotRows({ bot }: { bot: Bot }) {
   if (!saved.value) return saved.error ? <Feedback {...saved} /> : null
   return (
     <Section title={uiText('What it may do')}>
-      <Row icon={ShieldCheck} detail={uiText(accessDetails[saved.value.access])} action={action}>
+      <Row icon={ShieldCheck} detail={accessSummary(saved.value.access)} action={action}>
         {uiText(accessNames[saved.value.access])}
       </Row>
       <Row icon={FolderOpen} detail={<span dir="ltr">{saved.value.folder}</span>} action={action}>
@@ -1192,7 +1291,7 @@ export function HQAccessRow({ bot, disabled }: { bot: Bot; disabled: boolean }) 
   const saved = useResource(async () => (await ask({ action: 'bot', profile: bot.id })).bot, [bot.id])
   if (!saved.value) return null
   return (
-    <Row icon={ShieldCheck} detail={uiText(accessDetails[saved.value.access])}
+    <Row icon={ShieldCheck} detail={accessSummary(saved.value.access)}
       action={disabled ? undefined : () => modal('edit', bot.id)}>
       {uiText(accessNames[saved.value.access])}
     </Row>
@@ -1208,14 +1307,36 @@ export function HQFirstChat({ bot, thread }: { bot: Bot; thread: Thread }) {
       ask({ action: 'bot', profile: bot.id }),
       ask({ action: 'status' }),
     ])
-    return { model: saved?.model, provider: status?.providers.find((row) => row.id === saved?.model?.provider) }
+    return { model: saved?.model, providers: status?.providers }
   }, [bot.id, editing], true)
-  const { model, provider } = check.value ?? {}
-  if (!check.value || (model && provider?.state === 'ready'))
+  const model = thread.modelOverride?.model || thread.model || check.value?.model?.model
+  const id = thread.modelOverride?.provider || thread.provider || check.value?.model?.provider
+  const provider = check.value?.providers?.find((row) => row.id === id)
+  function draft() {
+    const { status, host, key } = get()
+    if (status !== 'online' || host?.readOnly || current() !== thread || thread.profile !== bot.id || !canStartChat(thread)) return
+    setDraft(uiText('Make a short packing list for a rainy weekend away. Group it by what to wear, what to pack and what to check before leaving.'), key)
+    document.getElementById('composer')?.focus()
+  }
+  if (!check.value && !check.error) return null
+  if (check.error || (model && provider?.state === 'ready'))
     return (
       <>
-        {provider && <small role="status">{fill('Runs with %@', provider.name)}</small>}
-        <ChatStarters bot={bot} thread={thread} first />
+        {check.error ? (
+          <div className="intro-actions">
+            <small role="status">{uiText('HQ couldn’t check the model. You can still draft a message.')}</small>
+            <button type="button" className="secondary" disabled={check.loading} onClick={check.reload}>
+              {uiText('Check again')}
+            </button>
+          </div>
+        ) : provider && <small role="status">{fill('Runs with %@', provider.name)}</small>}
+        {canStartChat(thread) && (
+          <>
+            <button type="button" className="secondary" onClick={draft}>{uiText('Draft a weekend packing list')}</button>
+            <ChatStarters bot={bot} thread={thread} />
+            <small>{uiText('Review or edit your draft, then press Send.')}</small>
+          </>
+        )}
       </>
     )
   return (

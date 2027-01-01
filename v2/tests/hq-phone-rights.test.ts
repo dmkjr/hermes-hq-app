@@ -10,6 +10,7 @@ import { HostApps } from '../electron/hqHost/apps'
 import { HostJobs } from '../electron/hqHost/jobs'
 import { fullMethod, skillMethods } from '../electron/hqHost/phoneBots'
 import { phoneEvents, phoneMethods, phoneOnly } from '../electron/hqHost/phoneRules'
+import { pushMethod } from '../electron/hqHost/phonePush'
 import { providerMethods } from '../electron/hqHost/phoneProviders'
 import { HostProviders } from '../electron/hqHost/providers'
 import { usageMethods } from '../electron/hqHost/usage'
@@ -64,6 +65,7 @@ function setup(t: TestContext) {
   t.after(() => host.close())
   const jobs = new HostJobs({ db: host.store.db, runner: host.runner })
   host.addMethods(jobs.methods)
+  host.addMethods(pushMethod(() => assert.fail('No registration expected'), () => {}))
   t.after(() => jobs.close())
   host.addMethods(skillMethods(host, new HostSkills({ db: host.store.db, dir: join(root, 'Skills'), home: root, bots: () => host.bots.list(), trash: async () => {}, reveal: () => {} })))
   host.addMethods(new HostApps({
@@ -77,7 +79,7 @@ function setup(t: TestContext) {
   t.after(() => providers.close())
   host.addMethods(usageMethods({ store: host.store, now: Date.now, modelName: () => undefined }))
   host.addMethods(providerMethods(providers, { bots: () => host.bots.list(), checkWritable: () => {}, emit: host.runner.emit, now: Date.now, named: () => {} }))
-  host.addMethods(fullMethod({ is: () => phone.full, set: (_, full) => void (phone.full = full), checkWritable: () => {}, emit: host.runner.emit, now: Date.now }))
+  host.addMethods(fullMethod({ confirm: async () => true, is: () => phone.full, set: (_, full) => void (phone.full = full), checkWritable: () => {}, emit: host.runner.emit, now: Date.now }))
   host.bots.create({ name: 'Otto', model: { provider: 'openai', model: 'sample' }, instructions: '' })
   host.start()
   jobs.start()
@@ -119,8 +121,9 @@ test('every method is sorted for phones, and what is not listed is refused', asy
     'agent.identity.get', 'agents.create', 'agents.delete', 'agents.duplicate', 'agents.list', 'agents.update', 'approval.resolve', 'chat.abort', 'chat.history',
     'chat.rewind', 'chat.send', 'cron.add', 'cron.get', 'cron.list', 'cron.remove', 'cron.run', 'cron.runs', 'cron.status', 'cron.update', 'exec.approval.list',
     'hq.about.get', 'hq.about.save', 'hq.approval.status', 'hq.apps.access', 'hq.apps.cancel', 'hq.apps.catalog', 'hq.apps.check', 'hq.apps.connect',
-    'hq.apps.detail', 'hq.apps.disconnect', 'hq.apps.forget', 'hq.apps.identity', 'hq.apps.rename', 'hq.apps.setup', 'hq.apps.status', 'hq.bot.get',
-    'hq.files.list', 'hq.files.read', 'hq.notes.get', 'hq.notes.save', 'hq.phone.full', 'hq.phone.info', 'hq.providers.connect', 'hq.providers.disconnect',
+    'hq.apps.detail', 'hq.apps.disconnect', 'hq.apps.forget', 'hq.apps.identity', 'hq.apps.mac', 'hq.apps.macAccess', 'hq.apps.permission',
+    'hq.apps.rename', 'hq.apps.setup', 'hq.apps.status', 'hq.bot.get',
+    'hq.files.list', 'hq.files.read', 'hq.notes.get', 'hq.notes.save', 'hq.phone.full', 'hq.phone.info', 'hq.phone.push', 'hq.providers.connect', 'hq.providers.disconnect',
     'hq.providers.list', 'hq.providers.rename', 'hq.skills.list', 'hq.skills.set', 'hq.sync.get', 'hq.sync.save', 'hq.tiles.add', 'hq.tiles.read', 'hq.usage.get',
     'models.list', 'projects.create', 'projects.delete', 'projects.list', 'projects.update', 'question.get', 'question.list', 'question.resolve', 'sessions.branch',
     'sessions.create', 'sessions.delete', 'sessions.list', 'sessions.patch', 'sessions.reset', 'sessions.search',

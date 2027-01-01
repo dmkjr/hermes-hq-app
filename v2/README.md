@@ -2,7 +2,7 @@
 
 # HQ Bot
 
-HQ Bot brings Hermes and OpenClaw into the same messenger on Mac, iPhone and iPad. Open a Bot, switch chats, choose a model and review requests in HQ. Each gateway keeps its own accounts and conversations.
+HQ Bot can run Bots on your computer or connect to Hermes and OpenClaw. Use the same Bots on Mac, iPhone and iPad. Open a Bot, switch chats, choose a model and review requests in HQ. Each gateway keeps its own accounts and conversations.
 
 ![Conversation with a synthetic design assistant, the Bot sidebar, and the Activity panel](docs/hq-bot.png)
 
@@ -29,7 +29,8 @@ Open **More → GBrain** on a Hermes connection. Choose a Bot to browse recent p
 
 Open **More** on Mac, iPhone or iPad. The **Marketplace** section follows the active gateway. Search for a destination by name or pin it to open it in one step.
 
-- **Connect Apps** opens two choices. Start with **Built-in Connectors** from Nous Research to connect apps through Hermes without a separate project. Choose **Composio** for a wider selection. Search by name, choose a first letter or sort A–Z or Z–A directly on the page. Before setup, HQ searches a local copy of [Composio’s public directory](https://docs.composio.dev/toolkits). After setup, it searches your project and lets you filter by connection status or choose **No sign-in**. Authorizing an account and granting Bot access are separate decisions.
+- For **Bots running in HQ**, open **More → Connect Apps**. On a Mac, choose a Bot and share Calendar, Reminders, a Gmail inbox in Apple Mail or a folder in Google Drive for desktop without an API key. These connections can only read. Results go to the Bot’s model. For more apps, connect a Composio project, open an app and choose which Bots can read each account or ask before making changes. If a Bot has project-wide access, turn it off first.
+- On **Hermes**, **Connect Apps** opens two choices. Start with **Built-in Connectors** from Nous Research to connect apps without a separate project. Choose **Composio** for a wider selection. Search by name, choose a first letter or sort A–Z or Z–A directly on the page. Before setup, HQ searches a local copy of [Composio’s public directory](https://docs.composio.dev/toolkits). After setup, it searches your project and lets you filter by connection status or choose **No sign-in**. Authorizing an account and granting Bot access are separate decisions.
 - **Skills & Plugins** opens the Nous Research catalog built into Hermes. Check the selected Bot and any setup requirements before installing.
 - On **OpenClaw**, look for **Skills** and **Plugins**. HQ offers ClawHub search and the plugin catalog when your gateway supports them. If you can only view installed items, the section is called **Installed**.
 
@@ -57,7 +58,7 @@ If HQ can already reach your Bots, it opens your chats. Otherwise, [connect an e
 
 ### Run Bots with HQ
 
-HQ can run Bots on this Mac without Hermes or OpenClaw. The apps you download don’t have this yet. HQ run from this source does. Windows and Linux work the same way.
+In new builds HQ offers to run Bots on your computer alongside the Hermes and OpenClaw choices. A Bot runs on the computer where you create it.
 
 1. Choose **Run Bots on this Mac** on the welcome screen, or in **More → Gateways → More ways to connect**.
 2. Choose what runs the Bot. HQ lists what is ready first: your own copy of Claude Code or Codex, a local server such as Ollama or LM Studio, or an API key for Anthropic, OpenAI or OpenRouter. **Custom address** takes any server that works with OpenAI’s chat format. If nothing is ready yet, HQ first asks what you have: a Claude or ChatGPT plan, nothing to pay, or an API key. HQ looks again when you come back from installing something.
@@ -66,6 +67,14 @@ HQ can run Bots on this Mac without Hermes or OpenClaw. The apps you download do
 HQ uses Claude Code and Codex as you installed and signed in to them, and their use is billed to your own account. Keys are encrypted on this Mac. Change them later in **Settings → Models & keys**.
 
 Each Bot has its own folder in **HQ › Bots** in your home folder. These Bots work while HQ is open. Schedules run while HQ is open and this Mac is awake. A missed one runs once when both are true again. iPhone, iPad and Android can’t run them, but an iPhone or iPad can use them from your Mac: **Settings → Phones**.
+
+Use **Settings → General → Start HQ at login** to run in the background on supported desktop installations. Quit stops the host. A sleeping or offline Mac can’t answer your phone. Pair on Wi-Fi first. If your build includes **Connect away from home**, turn it on in **Settings → Phones** and reconnect each phone locally before leaving. Otherwise use your private network or Tailscale. On iPhone and iPad, choose alerts in **More → Settings → Notifications**.
+
+**More → Token Usage** shows reported costs and estimates. Set prices and shared or per-Bot daily and monthly limits on the computer. A limit stops the next request. The current request can take you over it. A missing usage report may require your review. Provider billing limits still apply.
+
+**Settings → Backup & recovery → Back up Bots** saves an encrypted file. Keep the password separately. On a fresh computer choose **Run Bots on this Mac → Restore Bots** before connecting a provider. Check the imported chats, review schedules and reconnect accounts and phones. Custom folders and skills need separate copies. Use backups only from a source you trust.
+
+HQ keeps its own chat history. When you send a message, the provider you chose can receive the conversation, instructions, file contents and connected app results. A local server may forward requests. Removing the local gateway stops the Bots. To erase their local records, open **Run Bots on this Mac → Delete saved Bot data** and review the system confirmation. Exported files and provider records remain under your control outside HQ.
 
 **Memory** in **More** or Bot Info shows the notes a Bot saved. Add, edit or delete them there. **About you** is one text that every Bot reads, and only you can change it.
 

@@ -6,6 +6,8 @@ import { ComposioApi, aliasName, isProject, plausibleKey, type Project } from '.
 import { changed, GrantError, safeGrantError, type GatewayRecord, type Grant, type GrantKind, type ComposioPlace } from './composioGateway'
 import { openAuthorizationPage } from './authorizationPage'
 import { HostError } from './hqHost/types'
+import type { AppMode, AppPermission, MacAccess, MacApp } from './hqHost/appAccess'
+import type { GoogleKind, GoogleView } from './hqHost/googleApps'
 import { record, string } from '../src/shared/identity'
 type Ticket = { ticket: string; host: string }
 export type State = {
@@ -18,10 +20,13 @@ export type State = {
   grants: Grant[]
 }
 type Catalog = Awaited<ReturnType<ComposioApi['catalog']>>
-export type AppDetail = Awaited<ReturnType<ComposioApi['detail']>> & { revision: string }
-type Result = { state?: State; catalog?: Catalog; details?: AppDetail; flow?: Ticket; message?: string }
+export type AppDetail = Awaited<ReturnType<ComposioApi['detail']>> & { revision: string; permissions?: AppPermission[] }
+type Result = { state?: State; catalog?: Catalog; details?: AppDetail; flow?: Ticket; message?: string; local?: MacAccess; google?: GoogleView }
 export type ComposioQuery =
   | { action: 'status' }
+  | { action: 'macApps'; profile?: string }
+  | { action: 'macAccess'; revision: string; profile: string; kind: MacApp; on: boolean }
+  | { action: 'googleAccess'; revision: string; profile: string; kind: GoogleKind; on: boolean }
   | { action: 'cancel'; ticket: string }
   | ({ revision: string } & (
       | { action: 'setup'; label: string; key?: string; profile?: string }
@@ -30,6 +35,7 @@ export type ComposioQuery =
       | { action: 'access'; changes: Record<string, boolean>; all: boolean }
       | { action: 'catalog'; search?: string; cursor?: string; connected?: boolean; scan?: boolean }
       | { action: 'detail'; slug: string }
+      | { action: 'appPermission'; slug: string; before: string; id: string; profile: string; mode: AppMode }
       | { action: 'connect'; slug: string; alias: string; before: string }
       | { action: 'identity'; slug: string; id: string; before: string }
       | { action: 'rename'; slug: string; id: string; alias: string; before: string }
@@ -150,7 +156,13 @@ export class Composio {
     private open: (url: string) => Promise<void>,
     private writable: () => boolean,
     /** For HQ's own Bots: who they are to Composio, and what is true for them. */
-    private own?: { user(): string; words: ComposioWords },
+    private own?: {
+      user(): string
+      words: ComposioWords
+      permissions?(p: Project, slug: string, ids: Map<string, string>): AppPermission[]
+      change?(p: Project, slug: string, id: string, profile: string, mode: AppMode): void
+      disconnected?(p: Project, slug: string, id: string): void
+    },
   ) {
     this.words = own?.words ?? words
   }
@@ -204,6 +216,7 @@ export class Composio {
     }
   }
   async run(q: ComposioQuery, caller = '', still?: () => void): Promise<Result> {
+    if (q.action === 'macApps' || q.action === 'macAccess' || q.action === 'googleAccess' || (q.action === 'appPermission' && !this.own?.change)) throw Error(changed)
     if (q.action === 'cancel') {
       if (this.links.get(caller)?.ticket === q.ticket) this.drop(caller)
       return {}
@@ -291,6 +304,8 @@ export class Composio {
       if (!matches(stored, g)) throw Error(this.words.link)
       const p = stored
       if (q.action === 'access') {
+        if (q.all && current.grants.some((g) => g.selected))
+          throw Error('Turn off the selected accounts before granting access to all apps.')
         const changes = Object.entries(record(q.changes))
         if (typeof q.all !== 'boolean' || (!changes.length && q.all === current.all && q.all === p.allBots))
           throw Error('Choose a change to Bot access.')
@@ -376,9 +391,10 @@ export class Composio {
           ids.set(hash, a.id)
           return { ...a, id: hash }
         })
+        const permissions = this.own?.permissions?.(p, slug, raw.app.noAuth ? new Map([['@app', '']]) : ids)
         return {
           ids,
-          details: { ...raw, accounts, revision: this.gateway.token([current.revision, slug, accounts]) },
+          details: { ...raw, accounts, ...(permissions && { permissions }), revision: this.gateway.token([current.revision, slug, accounts, raw.app.noAuth]) },
         }
       }
       if (q.action === 'open' || q.action === 'check') {
@@ -400,6 +416,17 @@ export class Composio {
       const { ids, details } = await detail(q.slug)
       if (q.action === 'detail') return { details }
       if (details.revision !== q.before) throw Error(changed)
+      if (q.action === 'appPermission') {
+        const account = details.app.noAuth && q.id === '@app' ? '' : ids.get(q.id)
+        if (account === undefined || (!!account && (details.app.noAuth ||
+          !details.accounts.some((a) => a.id === q.id && (q.mode === 'off' || a.status === 'ACTIVE'))))) throw Error(changed)
+        await verify()
+        const fresh = await this.state(g, stored)
+        guard()
+        if (fresh.revision !== current.revision || !this.own?.change) throw Error(changed)
+        this.own.change(p, q.slug, account, q.profile, q.mode)
+        return { message: this.words.access }
+      }
       if (q.action === 'identity') {
         const account = ids.get(q.id)
         if (!account || !details.accounts.some(a => a.id === q.id && a.canIdentify && a.status === 'ACTIVE')) throw Error(changed)
@@ -439,7 +466,10 @@ export class Composio {
       }
       const account = ids.get(q.id)
       if (!account) throw Error(changed)
-      if (q.action === 'disconnect') await this.api.disconnect(p, account)
+      if (q.action === 'disconnect') {
+        await this.api.disconnect(p, account)
+        this.own?.disconnected?.(p, q.slug, account)
+      }
       else if (q.action === 'rename') await this.api.rename(p, account, alias)
       else throw Error(changed)
       const next = (await detail(q.slug)).details

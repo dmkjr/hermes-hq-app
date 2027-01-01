@@ -1,0 +1,337 @@
+--- a/HermesKit/HQMac/HQMacCode.swift
++++ b/HermesKit/HQMac/HQMacCode.swift
+@@ -36,7 +36,7 @@
+     }
+ 
+     private init?(_ body: JSONValue) {
+-        guard body["tls"]?.bool == true,
++        guard body["tls"]?.bool == true, body["remote"] == nil,
+               let id = body["macId"]?.string.flatMap(UUID.init(uuidString:)),
+               let address = body["url"]?.string, address.hasPrefix("wss://"), let first = HQMacRoute(String(address.dropFirst(6))),
+               body["host"]?.string?.lowercased() == first.host, body["port"]?.int == first.port,
+@@ -123,7 +123,7 @@
+     /// anybody's on a mobile network.
+     static func usable(_ saved: [String], interfaces: [GatewayAddress.Interface]) -> [HQMacRoute] {
+         let up = GatewayAddress.tailscaleUp(interfaces)
+-        return saved.prefix(most).compactMap(HQMacRoute.init).filter { up || !$0.tailscale }
++        return saved.prefix(most).compactMap { HQMacRoute($0) ?? remote($0) }.filter { up || !$0.tailscale }
+     }
+ }
+ 
+@@ -132,6 +132,7 @@
+     var macId: String
+     var macName: String
+     var routes: [String]
++    var remote: String?
+     var readOnly: Bool
+ 
+     init?(_ value: JSONValue?) {
+@@ -139,13 +140,14 @@
+         macId = id.uuidString.lowercased()
+         macName = HQMacRoute.name(value["macName"]?.string)
+         routes = Array((value["routes"]?.array ?? []).compactMap { $0.string.flatMap(HQMacRoute.init)?.text }.prefix(HQMacRoute.most))
++        remote = value["remote"]?.string.flatMap { HQMacRoute.remote($0)?.text }
+         readOnly = value["readOnly"]?.bool == true
+     }
+ 
+     /// The new addresses with the one in use first. An empty list never empties the saved one.
+     func ordered(using won: String?, saved: [String]) -> [String] {
+-        let next = routes.isEmpty ? saved : routes
+-        guard let won, next.contains(won) else { return next }
+-        return [won] + next.filter { $0 != won }
++        // No direct addresses means keep the last ones. No remote means access has been turned off.
++        let direct = routes.isEmpty ? saved.prefix(HQMacRoute.most).compactMap { HQMacRoute($0)?.text } : routes
++        return HQMacRoute.ordered(direct, remote: remote, winner: won)
+     }
+ }
+--- a/HermesKit/HQMac/HQMacWords.swift
++++ b/HermesKit/HQMac/HQMacWords.swift
+@@ -69,14 +69,14 @@
+     }
+ 
+     static var connection: String {
+-        hqText("Your Bots work on that Mac. This connection works on the same Wi-Fi, and anywhere with Tailscale on both.")
++        hqText("Your Bots run on that Mac. Away from Wi-Fi, use Tailscale on both devices or turn on Connect away from home in Settings → Phones on your Mac if available.")
+     }
+     static var reconnecting: String { hqText("Reconnecting to your Mac…") }
+     static func deleteBot(_ name: String) -> String {
+         fill("%@’s notes, schedules and chats are deleted from your Mac. The files it made stay on your Mac. This can’t be undone.", name)
+     }
+     /// On the switch and before a Bot gets it.
+-    static var fullMeans: String { hqText("A Bot with full access never asks. It can change or delete anything on your Mac.") }
++    static var fullMeans: String { hqText("A Bot with full access never asks. It can change or delete anything on your Mac.") + " " + hqText("Allow Full access in Settings → Phones on your Mac.") }
+     static func removedTitle(_ name: String) -> String { fill("%@ is no longer connected", name) }
+     static var removedText: String { hqText("Its chats are gone from here. They are still on your Mac. To use its Bots again, scan a new code.") }
+     static func signOut(_ lost: String) -> String {
+--- a/HermesKit/Net/SavedAccounts.swift
++++ b/HermesKit/Net/SavedAccounts.swift
+@@ -193,6 +193,7 @@
+     var macId: String? = nil
+     var macName: String? = nil
+     var routes: [String]? = nil
++    var macRemote: HQMacRemote? = nil
+ 
+     init(token: String? = nil, bootstrapToken: String? = nil, password: String? = nil, deviceToken: String? = nil,
+          devicePrivateKey: Data, clientId: String) {
+--- a/HermesKit/HQMac/HQMacAccounts.swift
++++ b/HermesKit/HQMac/HQMacAccounts.swift
+@@ -22,8 +22,11 @@
+ extension StoredAccount {
+     /// `routes` of an account whose list was lost: where it was paired.
+     nonisolated static func pairedRoute(_ url: String) -> [String] {
+-        guard let base = URL(string: url), let host = base.host(percentEncoded: false), let port = base.port else { return [] }
+-        return ["\(host):\(port)"]
++        guard let base = URL(string: url), base.scheme == "https", base.user == nil, base.password == nil,
++              base.query == nil, base.fragment == nil, base.path.isEmpty || base.path == "/",
++              let host = base.host(percentEncoded: false), let port = base.port,
++              let direct = HQMacRoute("\(host):\(port)") else { return [] }
++        return [direct.text]
+     }
+ 
+     /// The Mac's own name, until the person gives it another one here.
+@@ -39,7 +42,7 @@
+         signedIn.bootstrapToken = nil
+         signedIn.deviceToken = token
+         signedIn.macName = phone.macName
+-        signedIn.routes = phone.ordered(using: route, saved: code.routes)
++        signedIn.learnMacRoutes(phone.ordered(using: route, saved: code.routes))
+         self.init(url: known?.url ?? "https://" + code.routes[0], username: Self.hqUsername(macId: code.macId), label: Self.macLabel(phone.macName, before: known),
+                   engine: .openclaw, openclaw: signedIn)
+     }
+@@ -66,17 +69,19 @@
+         for await item in news {
+             guard let store else { return }
+             guard let old = store.accounts.lazy.compactMap({ store.stored($0) }).first(where: { $0.key == item.key }), old.isHQ,
+-                  old.openclaw?.macId == item.phone.macId,
+-                  old.openclaw?.routes != item.routes || old.openclaw?.macName != item.phone.macName else { continue }
++                  item.pair.matches(old), var next = old.openclaw else { continue }
++            next.learnMacRoutes(item.routes)
++            next.macName = item.phone.macName
++            guard next != old.openclaw else { continue }
+             let renamed = old.openclaw?.macName != item.phone.macName
+             let vault = store.vault
+             await withCheckedContinuation { done in
+                 vault.later {
+                     _ = try? vault.update(item.key) { saved in
+-                        guard saved.openclaw?.macId == item.phone.macId else { return }
++                        guard item.pair.matches(saved) else { return }
+                         saved.label = StoredAccount.macLabel(item.phone.macName, before: saved)
+                         saved.openclaw?.macName = item.phone.macName
+-                        saved.openclaw?.routes = item.routes
++                        saved.openclaw?.learnMacRoutes(item.routes)
+                     }
+                     done.resume()
+                 }
+--- a/HermesKit/Net/HTTPTransport.swift
++++ b/HermesKit/Net/HTTPTransport.swift
+@@ -29,6 +29,11 @@
+     /// [ssh] Active SSH tunnel ownership & live ephemeral-port route, when this transport targets an SSH gateway.
+     let sshRoute: SSHTunnelRoute?
+     private let delegate: TransportDelegate
++    /// The leaf validated by the active URLSession delegate. Absence or a malformed pin is never valid for HQ.
++    var pinnedLeaf: String? {
++        guard let pin = delegate.tlsFingerprint, OpenClawCertificate.normalize(pin) == pin else { return nil }
++        return pin
++    }
+     func pinRejected(for task: URLSessionTask) -> Bool { delegate.pinRejected(for: task) }
+     func takePinRejected(for task: URLSessionTask) -> Bool { delegate.takePinRejected(for: task) }
+     func clearPinRejected(for task: URLSessionTask) { delegate.clearPinRejected(for: task) }
+--- a/HermesKit/HQMac/HQMacDialer.swift
++++ b/HermesKit/HQMac/HQMacDialer.swift
+@@ -27,10 +27,18 @@
+ 
+     private enum Step: Sendable { case won(Won), failed(HQMacDialError), next }
+ 
+-    static func dial(_ saved: [String], transport: HTTPTransport, maximumMessageSize: Int = 64 << 20, timing: Timing = .standard,
++    static func dial(_ saved: [String], transport: HTTPTransport, remote: HQMacRemote? = nil, maximumMessageSize: Int = 64 << 20, timing: Timing = .standard,
+                      interfaces: [GatewayAddress.Interface] = GatewayAddress.systemInterfaces()) async throws(HQMacDialError) -> Won {
+-        var waiting = HQMacRoute.usable(saved, interfaces: interfaces)
+-        guard !waiting.isEmpty else { throw HQMacDialError(failure: saved.isEmpty ? .invalidURL : .tailscaleOff) }
++        guard let pin = transport.pinnedLeaf else { throw HQMacDialError(failure: .tls) }
++        // A route string alone never authorizes a DNS lookup outside the paired network.
++        var waiting = HQMacRoute.usable(saved, interfaces: interfaces).filter { route in
++            if HQMacRoute.allowed(route.host) { return true }
++            return remote?.address == route.text && remote?.pair.pin == pin
++        }
++        guard !waiting.isEmpty else {
++            let tailnet = saved.prefix(HQMacRoute.most).contains { HQMacRoute($0)?.tailscale == true }
++            throw HQMacDialError(failure: tailnet ? .tailscaleOff : .invalidURL)
++        }
+         let answer: Result<Won, HQMacDialError> = await withChildTasks(of: Step.self) { group in
+             var running = 0
+             var failures: [HQMacDialError] = []
+--- a/HermesKit/HQMac/HQMacHandshake.swift
++++ b/HermesKit/HQMac/HQMacHandshake.swift
+@@ -58,7 +58,8 @@
+         let transport = HTTPTransport(cookies: false, tlsFingerprint: credentials.tlsFingerprint)
+         defer { transport.invalidate() }
+         let won: HQMacDialer.Won
+-        do { won = try await HQMacDialer.dial(credentials.routes ?? [], transport: transport, maximumMessageSize: 1 << 20, timing: timing) } catch {
++        let direct = (credentials.routes ?? []).prefix(HQMacRoute.most).compactMap { HQMacRoute($0)?.text }
++        do { won = try await HQMacDialer.dial(direct, transport: transport, maximumMessageSize: 1 << 20, timing: timing) } catch {
+             return .failed(error)
+         }
+         let task = won.task
+@@ -101,7 +102,7 @@
+ 
+ /// Who to tell when a verified connection brings news of the Mac. The connection knows the account only by its key.
+ nonisolated enum HQMacNews {
+-    struct Item: Sendable { var key: String; var phone: HQPhoneInfo; var routes: [String] }
++    struct Item: Sendable { let key: String; let phone: HQPhoneInfo; let routes: [String]; let pair: HQMacPair }
+     static let all = Broadcast<Item>()
+     static let renamed = Notification.Name("hq.mac.renamed")
+ }
+--- a/HermesKit/OpenClaw/OpenClawConnection.swift
++++ b/HermesKit/OpenClaw/OpenClawConnection.swift
+@@ -47,6 +47,7 @@
+     private let callbacks: Callbacks
+ 
+     private let transport: HTTPTransport
++    private let isMac: Bool
+     private var socket: URLSessionWebSocketTask?
+     nonisolated let approvalGeneration = Locked(0)
+     /// [hq-mac] How far the Mac's clock is ahead of this device's, in ms, as of the last sign-in.
+@@ -89,11 +90,12 @@
+         self.policyKey = policyKey
+         self.base = base
+         self.credentials = credentials
+-        self.accessHeaders = accessHeaders
++        self.isMac = credentials.isHQ
++        self.accessHeaders = credentials.isHQ ? [:] : accessHeaders
+         self.appVersion = appVersion
+         self.timing = timing
+         self.callbacks = callbacks
+-        self.transport = HTTPTransport(cookies: false, headers: accessHeaders, tlsFingerprint: credentials.tlsFingerprint)
++        self.transport = HTTPTransport(cookies: false, headers: credentials.isHQ ? [:] : accessHeaders, tlsFingerprint: credentials.tlsFingerprint)
+     }
+ 
+     static var defaultAppVersion: String {
+@@ -194,7 +196,7 @@
+     }
+ 
+     nonisolated func liveSocket(_ request: URLRequest) throws -> URLSessionWebSocketTask {
+-        guard let url = request.url, let origin = try? GatewayAddress.openClawSocketURL(base: base),
++        guard !isMac, let url = request.url, let origin = try? GatewayAddress.openClawSocketURL(base: base),
+               url.scheme == origin.scheme, url.host?.lowercased() == origin.host?.lowercased(),
+               url.user == nil, url.password == nil, url.fragment == nil else { throw GatewayFailure.invalidURL }
+         let port = origin.scheme == "wss" ? 443 : 80
+@@ -205,6 +207,7 @@
+     /// Browser screenshots are often saved on the gateway. Treat the returned path as a
+     /// query value only. This account's cookieless transport refuses redirects and limits the body.
+     func browserScreenshot(source: String) async throws -> Data {
++        guard !isMac else { throw GatewayFailure.invalidURL }
+         guard ready, !stopped else { throw GatewayFailure.connectionChanged }
+         guard base.scheme?.lowercased() == "https" || OpenClawLiveSupport.isLoopbackHTTP(base) else {
+             throw GatewayFailure.insecureURL
+@@ -348,7 +351,8 @@
+ 
+     private func dial() {
+         guard !stopped, !paused else { return }
+-        guard GatewayAddress.reachable(base) else {
++        // An HQ account may have been paired over Tailscale and now have a working direct or relay address.
++        guard credentials.isHQ || GatewayAddress.reachable(base) else {
+             let failure = GatewayFailure.tailscaleOff
+             lastFailureValue = failure
+             callbacks.onFailure(failure)
+@@ -411,15 +415,18 @@
+ 
+     /// Several addresses, one Mac: the first to answer under the pinned certificate becomes the socket.
+     private func dialMac(epoch: Int) {
+-        guard credentials.tlsFingerprint != nil else { return handleHandshakeFailure(.tls, epoch: epoch, fatal: false) }
++        guard let pin = transport.pinnedLeaf, pin == credentials.tlsFingerprint else {
++            return handleHandshakeFailure(.tls, epoch: epoch, fatal: false)
++        }
++        guard HQMacPair(credentials) != nil else { return handleHandshakeFailure(.authRejected, epoch: epoch, fatal: true) }
+         limitHandshake(epoch: epoch, .seconds(40))   // every address gets its turn
+-        let saved = credentials.routes ?? []
+-        let routes = saved.isEmpty ? StoredAccount.pairedRoute(base.absoluteString) : saved
++        let routes = credentials.macAddresses(base: base)
++        let remote = credentials.macRemote
+         let transport = transport
+         receiveTask?.cancel()
+         receiveTask = Task { [weak self] in
+             let won: HQMacDialer.Won
+-            do throws(HQMacDialError) { won = try await HQMacDialer.dial(routes, transport: transport) } catch {
++            do throws(HQMacDialError) { won = try await HQMacDialer.dial(routes, transport: transport, remote: remote) } catch {
+                 let failure = error.localNetworkOff ? .gatewayError(HQMacWords.localNetworkOff) : error.failure
+                 await self?.handleHandshakeFailure(failure, epoch: epoch, fatal: false)
+                 return
+@@ -458,11 +465,11 @@
+ 
+     /// Only a signed-in connection changes what is saved about the Mac, and never its certificate.
+     private func macNews(_ phone: HQPhoneInfo) {
+-        guard ready, phone.macId == credentials.macId else { return }
++        guard ready, phone.macId == credentials.macId, let pair = HQMacPair(credentials) else { return }
+         let routes = phone.ordered(using: macRoute, saved: credentials.routes ?? [])
+-        credentials.routes = routes
++        credentials.learnMacRoutes(routes)
+         credentials.macName = phone.macName
+-        if let policyKey { HQMacNews.all.yield(.init(key: policyKey, phone: phone, routes: routes)) }
++        if let policyKey { HQMacNews.all.yield(.init(key: policyKey, phone: phone, routes: routes, pair: pair)) }
+     }
+ 
+     private func expectTick(epoch: Int) {
+@@ -501,7 +508,10 @@
+             if ready {
+                 if credentials.isHQ {
+                     if name == "tick" { expectTick(epoch: epoch) }
+-                    if name == "hq.phone.info", let phone = HQPhoneInfo(payload) { macNews(phone) }
++                    if name == "hq.phone.info" {
++                        guard let phone = HQPhoneInfo(payload), phone.macId == credentials.macId else { return }
++                        macNews(phone)
++                    }
+                 }
+                 callbacks.onEvent(name, payload, seq)
+             }
+@@ -858,6 +868,8 @@
+     static func verifyHandshake(base: URL, credentials: OpenClawCredentials, headers: [String: String] = [:],
+                                 appVersion: String = defaultAppVersion,
+                                 timeout: Duration = .seconds(12)) async throws -> OpenClawHandshakeResult {
++        // HQ pairing must go through HQMacHandshake, which never sends a code to a public address.
++        guard !credentials.isHQ else { throw GatewayFailure.invalidURL }
+         guard GatewayAddress.reachable(base) else { throw GatewayFailure.tailscaleOff }
+         let wsURL = try GatewayAddress.openClawSocketURL(base: base)
+         let transport = HTTPTransport(cookies: false, headers: headers, tlsFingerprint: credentials.tlsFingerprint)
+--- a/HermesKit/OpenClaw/OpenClawGatewayClient.swift
++++ b/HermesKit/OpenClaw/OpenClawGatewayClient.swift
+@@ -106,12 +106,17 @@
+         )
+         self.vault = vault
+         self.storedKey = stored.key
+-        self.storedAccessHeaders = stored.accessHeaders
+-
+-        let creds = stored.openclaw ?? OpenClawCredentials(
++        self.storedAccessHeaders = stored.isHQ ? [:] : stored.accessHeaders
++
++        var creds = stored.openclaw ?? OpenClawCredentials(
+             devicePrivateKey: OpenClawDeviceIdentity.generatePrivateKey(),
+             clientId: OpenClawDeviceIdentity.defaultClientId()
+         )
++        if stored.isHQ || creds.isHQ {
++            // A partially restored Mac account must never drop into ordinary OpenClaw authentication.
++            if HQMacPair(creds)?.matches(stored) != true { creds.tlsFingerprint = nil }
++            creds.product = HQMac.product
++        }
+         self.selfDeviceId = (try? OpenClawDeviceIdentity(privateKeyData: creds.devicePrivateKey))?.deviceId ?? ""
+ 
+         let events = eventHub
+@@ -174,7 +179,7 @@
+         self.connection = OpenClawConnection(
+             base: base,
+             credentials: creds,
+-            accessHeaders: stored.accessHeaders, policyKey: stored.key,
++            accessHeaders: storedAccessHeaders, policyKey: stored.key,
+             timing: timing,
+             callbacks: callbacks
+         )
+--- a/App/Intents/TaskAndJobIntents.swift
++++ b/App/Intents/TaskAndJobIntents.swift
+@@ -342,7 +342,7 @@
+                   let base = try? GatewayAddress.validated(stored.url) else {
+                 throw AskBotError.message("Open HQ and reconnect to the OpenClaw gateway that owns this job.")
+             }
+-            guard GatewayAddress.reachable(base) else {
++            guard stored.isHQ || GatewayAddress.reachable(base) else {
+                 throw AskBotError.words(.tailscaleOff, bot: "")
+             }
+             guard device.operatorScopes?.contains("operator.admin") != false,

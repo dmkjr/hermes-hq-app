@@ -126,6 +126,8 @@ export type HQFoundSkill = {
 export type HQHostStatus = {
   /** The saved gateway record, once HQ runs Bots here. */
   gateway?: string
+  /** Bot data remains here after disconnecting, or after saving a key before setup. */
+  canErase?: boolean
   bots: number
   /** False when this computer cannot keep keys safely. */
   storage: boolean
@@ -146,6 +148,7 @@ export type HQPhone = {
   full: boolean
 }
 export type HQPhones = {
+  remote?: 'off' | 'waiting' | 'online'
   /** False where phones aren't supported yet. The page is not shown. */
   supported: boolean
   on: boolean
@@ -167,10 +170,24 @@ export type HQPhoneCode = {
 /** `asking`: the system's dialog is open. `used`: another phone tried the same code, so it is cancelled. */
 export type HQPhoneCodeState = { id: string; state: 'waiting' | 'asking' | 'added' | 'refused' | 'expired' | 'used'; phone?: HQPhone }
 
+export type HQStartupStatus = {
+  running: boolean
+  background: boolean
+  login: 'off' | 'on' | 'blocked' | 'unavailable' | 'unknown'
+}
+
 export type HQHostRequest =
+  /** Desktop only. Neither a path nor a confirmation can come from the window. */
+  | { action: 'erase'; folders: boolean; skills: boolean }
+  | { action: 'backupBots' | 'restoreBots'; password: string }
+  | { action: 'startup' }
+  | { action: 'startAtLogin'; on: boolean }
+  /** Only the desktop may set prices or change a spending limit. */
+  | { action: 'saveSpending'; revision: number; change: import('./hqSpending').HQSpendingChange }
   | { action: 'phones' }
   /** Off closes every connection and keeps the list. */
   | { action: 'phonesOn'; on: boolean }
+  | { action: 'remoteAccess'; on: boolean }
   /** Turns phones on if they are off, and cancels the code before. */
   | { action: 'addPhone' }
   /** The sheet asks once a second. */
@@ -227,6 +244,9 @@ export type HQBotDraft = {
   folder?: string
 }
 export type HQHostReply = {
+  erased?: boolean
+  backup?: { bots: number; chats: number; files: number; skipped: number; externalFolders: number; schedules: number }
+  startup?: HQStartupStatus
   phones?: HQPhones
   phoneCode?: HQPhoneCode
   phoneCodeState?: HQPhoneCodeState
@@ -249,6 +269,8 @@ export type HQHostOps = { hqHost: [HQHostRequest, HQHostReply] }
 type HQTokens = { input: number; output: number; messages: number }
 /** What `hq.usage.get` answers. `messages` are replies that came with a count, `models` and `bots` start with the most tokens. */
 export type HQUsage = {
+  /** Stored separately from the replies. Absent on an older computer. */
+  spending?: import('./hqSpending').HQSpending
   days: number
   /** One for every day, the oldest first. */
   daily: ({ day: string } & HQTokens)[]

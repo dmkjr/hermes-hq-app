@@ -1,0 +1,130 @@
+--- a/HermesKit/HQMac/HQMacApps.swift
++++ b/HermesKit/HQMac/HQMacApps.swift
+@@ -28,6 +28,9 @@
+     var revision: String
+     /// False while a Bot has Full access and this device may not use such Bots.
+     var canChange: Bool
++    var selected: Set<String>
++    var macRevision: String?
++    var macApps: Bool { macRevision != nil }
+ 
+     init?(_ json: JSONValue) {
+         guard let revision = Self.mark(json["revision"]), let configured = json["configured"]?.bool else { return nil }
+@@ -36,6 +39,10 @@
+         label = json["label"]?.string ?? ""
+         all = json["all"]?.bool == true
+         canChange = json["canChange"]?.bool != false
++        macRevision = json["macRevision"]?.nonEmptyString
++        selected = Set((json["grants"]?.array ?? []).compactMap { row in
++            row["selected"]?.bool == true ? row["agentId"]?.nonEmptyString : nil
++        })
+         grants = Dictionary((json["grants"]?.array ?? []).compactMap { row in
+             row["agentId"]?.nonEmptyString.map { ($0, row["on"]?.bool == true) }
+         }, uniquingKeysWith: { first, _ in first })
+@@ -146,6 +153,14 @@
+         let params: [String: JSONValue] = ["revision": .string(mark), "changes": .object(changes.mapValues { .bool($0) }), "all": .bool(all)]
+         guard more else { return try take(await mac.call("hq.apps.access", params, within: .seconds(60))) }
+         return try take(await confirmed("hq.apps.access", prove("hq.apps.access"), params))
++    }
++
++    /// Bind confirmation to the account and revision that were shown. Never replay a stale grant.
++    func changePermission(_ method: String, _ params: [String: JSONValue]) async throws -> JSONValue {
++        guard ["hq.apps.permission", "hq.apps.macAccess"].contains(method), mac.offers(method) else { throw mac.misread }
++        let more = method == "hq.apps.permission" ? params["mode"]?.string != "off" : params["on"]?.bool == true
++        if more { return try await confirmed(method, prove(method), params) }
++        return try await mac.call(method, params, within: .seconds(60))
+     }
+ 
+     // MARK: Saying yes
+--- a/App/ConnectApps/ConnectAppsViews.swift
++++ b/App/ConnectApps/ConnectAppsViews.swift
+@@ -207,7 +207,7 @@
+                 VStack(spacing: dp(12)) { ProgressView(); Text("Loading…").foregroundStyle(Color.hqLabel2) }
+                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+             case .setup where model.browseFirst:
+-                ConnectAppsDirectory { app in setup = Setup(app: app?.name) }
++                ConnectAppsDirectory(model: model) { app in setup = Setup(app: app?.name) }
+             case .setup:
+                 ConnectAppsSetupView(model: model)
+             case .ready:
+@@ -254,6 +254,7 @@
+ }
+ 
+ private struct ConnectAppsDirectory: View {
++    let model: ComposioModel
+     var connect: (ComposioToolkit?) -> Void
+     @State private var searching = false
+     @State private var query = ""
+@@ -275,6 +276,7 @@
+                     .accessibilityIdentifier("connect-apps.connect-project")
+                 }
+                 .id("connect-apps.directory.top")
++                if popular { HQMacLocalApps(model: model) }
+                 Section {
+                     ForEach(visibleApps) { app in
+                         ConnectAppRow(toolkit: app, style: .featured) { connect($0) }
+@@ -612,6 +614,7 @@
+                         else { Text("Each enabled bot can use every app you connect.") }
+                     } }
+                     .id("connect-apps.home.top")
++                    HQMacLocalApps(model: model)
+                     if let words = model.macBarred { Section { Text(words).foregroundStyle(Color.hqLabel2).accessibilityIdentifier("hq-mac.apps.barred") } }   // [hq-mac]
+                     if let error = model.connectedError {
+                         Section {
+@@ -895,7 +898,7 @@
+                             ProgressView().accessibilityLabel("Updating Bots")
+                         } else {
+                             Toggle("", isOn: Binding(get: { model.allBots }, set: { model.setAllBots($0) }))
+-                                .labelsHidden().disabled(model.botStates == nil || model.macBarred != nil)
++                                .labelsHidden().disabled(model.botStates == nil || model.macBarred != nil || model.macStatus?.selected.isEmpty == false)
+                                 .accessibilityLabel("All Bots Can Use Your Apps")
+                                 .accessibilityIdentifier("connect-apps.all-bots")
+                         }
+@@ -917,7 +920,7 @@
+                 Text(model.bots.count == 1 ? "1 bot" : "\(model.bots.count) bots")
+             } } footer: { HQSectionFooter {
+                 if model.mac != nil {   // [hq-mac]
+-                    Text(HQMacAppsPages.asksFirst)
++                    Text(hqText("Turning a Bot on here allows all Composio apps. To allow just one account, open the app in Connect Apps."))
+                 } else if !model.readOnly {
+                     Text("Turning a bot on adds Composio to it on your gateway. Turning it off takes Composio away again; your connected apps stay.")
+                 }
+@@ -936,6 +939,9 @@
+             HeadImage(raw: bot.head, profile: bot.id, size: dp(32)).accessibilityHidden(true)
+             VStack(alignment: .leading, spacing: dp(6)) {
+                 Text(bot.name).foregroundStyle(Color.hqLabel)
++                if model.macStatus?.selected.contains(bot.id) == true {
++                    Text(hqText("Selected accounts only")).font(Font.hq(.caption)).foregroundStyle(Color.hqLabel2)
++                }
+                 if case .failed(let on, let reason) = state {
+                     Text("Couldn’t turn \(on ? "on" : "off"): \(reason)").font(Font.hq(.caption)).foregroundStyle(Color.hqRed).fixedSize(horizontal: false, vertical: true)
+                     if !model.readOnly {
+@@ -1016,7 +1022,8 @@
+                     Text(name).font(Font.hq(.title2, weight: .hqBold)).foregroundStyle(Color.hqLabel)
+                     if fine {
+                         Text("Connected").font(Font.hq(.headline)).foregroundStyle(Color.hqGreen).accessibilityIdentifier("connect-app.connected")
+-                        Text(model.allBots ? "All your bots can use it now."
++                        Text(model.mac?.mac.offers("hq.apps.permission") == true ? hqText("Choose which Bots can use each account below.") :
++                             model.allBots ? "All your bots can use it now."
+                              : model.onBots.isEmpty ? "No bots use your apps yet." : "\(ComposioCatalog.nameList(model.onBots.map(\.name))) can use it now.")
+                             .font(Font.hq(.subheadline)).foregroundStyle(Color.hqLabel2).multilineTextAlignment(.center)
+                     } else if toolkit.needsSignIn {
+@@ -1033,9 +1040,16 @@
+                 .listRowBackground(Color.clear)
+             }
+             if !fine { connectSection }
+-            if fine, let bot = model.onBots.first { tryIt(bot) }
++            if let mac = model.mac, mac.mac.offers("hq.apps.permission") {
++                if fine || toolkit.noAuth {
++                    HQMacAccountAccess(model: model, mac: mac, slug: toolkit.slug)
++                        .id(accounts?.map(\.id))
++                }
++            } else {
++                if fine, let bot = model.onBots.first { tryIt(bot) }
++                if !fine { willUse }
++            }
+             actions
+-            if !fine { willUse }
+             if let account = toolkit.account, toolkit.connected { accountSection(account) }
+         }
+         .hqGroupedPage()   // [desktoplook] the page follows the skin

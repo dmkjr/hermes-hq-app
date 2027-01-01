@@ -232,6 +232,8 @@ export function skillMethods(host: Host, skills: Skills): Record<string, Method>
 }
 /** Lets the calling phone, and never another one, use Bots with Full access. Giving it up always works. */
 export function fullMethod(deps: {
+  confirm(phone: string, name: string): Promise<boolean>
+  cancel?(phone: string): void
   is(phone: string): boolean
   set(phone: string, full: boolean): void
   checkWritable(): void
@@ -242,14 +244,21 @@ export function fullMethod(deps: {
     'hq.phone.full': {
       scope: 'write',
       readOnly: true,
-      run: (p, by) => {
+      run: async (p, by) => {
         const { id, name } = by!.phone
         const full = p.on === true
         if (full) {
           deps.checkWritable()
           if (p.confirm !== true) throw confirmRequired()
         }
+        if (!full) deps.cancel?.(id)
         if (deps.is(id) === full) return { full }
+        if (full) {
+          // A paired device's own assertion about Face ID cannot authorize itself.
+          if (!(await deps.confirm(id, name))) throw new HostError('CANCELLED', 'Allow Full access in Settings → Phones on your Mac.')
+          by!.here()
+          deps.checkWritable()
+        }
         deps.set(id, full)
         if (full) deps.emit('hq.access.changed', { kind: 'phone', phone: { id, name }, at: deps.now() })
         return { full }

@@ -54,7 +54,7 @@ from pathlib import Path
 from types import SimpleNamespace
 read = runpy.run_path('electron/agent.py')['chat_cards']
 read.__globals__['safe_text'] = lambda value: value or ''
-with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+with tempfile.TemporaryDirectory(**({'ignore_cleanup_errors': True} if sys.platform == 'win32' else {})) as directory:
     path = lambda board: Path(directory) / board
     db = SimpleNamespace(kanban_db_path=path, list_boards=lambda **kw: [{'slug':s} for s in ['legacy','print','missing']])
     sys.modules['hermes_cli'] = SimpleNamespace(kanban_db=db)

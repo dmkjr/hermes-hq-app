@@ -27,6 +27,7 @@ const sections: Record<SettingsTab, Section> = {
       ['My profile', 'local account photo display name avatar'],
       ['Check plugins at launch', 'plugin update reminders startup'],
       ['Show intro at launch','splash screen welcome'],
+      ['Start HQ at login', 'start at login launch sign in automatically startup background run Bots close window quit sleep awake schedules'],
       ['Open at launch','startup destination last chat tasks jobs inbox sessions'],
       ['Date language', 'locale date format language and region'],
       ['Hardware acceleration', 'GPU graphics'],
@@ -156,7 +157,7 @@ const sections: Record<SettingsTab, Section> = {
     ],
   },
   Phones: {
-    aliases: 'iPhone iPad mobile phone pair connect scan QR code remote',
+    aliases: 'iPhone iPad mobile phone pair connect scan QR code remote relay away from home',
     controls: [['Add a Phone', 'iPhone iPad pair connect scan QR code']],
   },
   'Voice & microphone': {
@@ -165,7 +166,7 @@ const sections: Record<SettingsTab, Section> = {
       ['Gateway speech','text to speech synthesis'],['Test microphone','check input level'],['Play test sound','speaker diagnostics'], ['Send memo on release','record audio message'],
       ['Include memo transcript','voice note transcription'], ['Dictation corrections','word fixes heard as replace with'], ['Check live voice','speech diagnostics engines'],['Voice Diagnostics','test record play transcribe audio events copy report support'], ['How Voice Works','help talk interrupt pause memo dictation guide']],
   },
-  'Backup & recovery': { aliases: 'restore import export reset layout sync gateway devices',controls:[['Sync Hermes Desktop models','model preferences favorites web app'],['Keep recent chats offline','cache encrypted local history'],['Gateway settings backup','Hermes import export reset restore defaults'],['Import from HQ','migrate previous app drafts history parked messages Favorites']] },
+  'Backup & recovery': { aliases: 'restore import export reset layout sync gateway devices',controls:[['Back up Bots','restore encrypted backup move transfer migrate'],['Sync Hermes Desktop models','model preferences favorites web app'],['Keep recent chats offline','cache encrypted local history'],['Gateway settings backup','Hermes import export reset restore defaults'],['Import from HQ','migrate previous app drafts history parked messages Favorites']] },
   'About HQ Bot': { aliases: 'updates version help', controls:[
     ['What’s new','release notes changelog'],['Support','help website'],['Community on Discord','join chat'],
     ['Diagnostics','crash reports errors share logs bug report app log connection health detailed logging debug verbose send performance logs timings mark a slow moment lag stutter'],
@@ -334,6 +335,7 @@ export function preferenceResults(query: string, prefs: Preferences, host?: Host
   return matches.filter(({ tab, name }) => {
     // HQ's own Bots take a message at any time, so there is nothing to choose.
     if (['Send while replying', 'Show thinking summaries'].includes(name) && isHQ(host)) return false
+    if ((name === 'Start HQ at login' || name === 'Back up Bots') && (!isHQ(host) || !host?.ownBots)) return false
     if (name === 'Follow gateway theme' && !host?.clawCatalogs?.themes) return false
     if (tab === 'Voice & microphone') {
       if (

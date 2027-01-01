@@ -16,6 +16,7 @@ import type {
   ToolResult,
 } from '../types'
 import { IdleError, serverEvents, type ServerEvent } from './sse'
+import { HostError } from '../types'
 
 // ------------------------------------------------------------ What an adapter sees
 
@@ -447,6 +448,7 @@ export function createModelDriver(options: ModelDriverOptions): Driver {
 
   return {
     id: options.id,
+    metersRequests: true,
     ...(options.near ? { near: true } : {}),
     ...(options.prepare ? { prepare: options.prepare } : {}),
     status: (refresh) => options.status(refresh),
@@ -517,6 +519,8 @@ class Run {
       return await this.loop()
     } catch (error) {
       if (this.signal.aborted) return { reason: 'stopped' }
+      if (error instanceof HostError && error.code === 'BUDGET')
+        return { reason: 'failed', error: { code: 'billing', message: error.message, clean: !this.touched } }
       const { name, kind } = this.shared.options
       const failure =
         error instanceof ProviderProblem
@@ -673,15 +677,24 @@ class Run {
     let tries = 0
     for (;;) {
       let shown = false
+      const finish = await this.input.beginRequest?.(this.signal)
       try {
+        if (this.signal.aborted) {
+          finish?.('rejected')
+          this.signal.throwIfAborted()
+        }
         const answer = await this.request(() => {
           shown = true
           this.touched = true
           this.reached()
         })
+        finish?.(answer.usage)
         if (!this.signal.aborted) this.reached()
         return answer
       } catch (error) {
+        // A refusal before streaming is free. A timeout, server failure or broken stream may still have cost money.
+        const status = error instanceof ProviderProblem && error.kind === 'http' ? error.info.status : undefined
+        finish?.(status && status >= 400 && status < 500 && status !== 408 ? 'rejected' : undefined)
         if (this.signal.aborted || !(error instanceof ProviderProblem) || shown) throw error
         if (await this.adjust(error)) continue
         if (!mayRetry(error) || tries >= this.limits.retries) throw error

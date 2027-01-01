@@ -1,0 +1,7 @@
+{
+  "for": ["mac", "windows"],
+  "kind": "new",
+  "title": "Start your Bots at login",
+  "detail": "In Settings → General, choose whether HQ starts your Bots in the background when you sign in. Close the last window to keep them running or choose Quit to stop them.",
+  "test": "Turn on Start HQ at login, sign in again and open HQ. Close its window during a reply, return to check it, then turn startup off."
+}

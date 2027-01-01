@@ -45,7 +45,8 @@ export type DoorDeps = {
 type Refusal = { code: string; message: string; details?: Fields; retryAfterMs?: number }
 /** One caller, from the first byte on. */
 type Caller = {
-  raw: Socket
+  raw: Duplex
+  remote?: boolean
   address: string
   socket?: WebSocket
   timer?: NodeJS.Timeout
@@ -186,7 +187,16 @@ export class PhoneDoor {
     raw.on('error', () => raw.destroy())
     const address = raw.remoteAddress ?? ''
     if (!mayCall(address, raw.localAddress, this.deps.interfaces())) return void raw.destroy()
-    const caller: Caller = { raw, address, nonce: '', ts: 0, missed: 0, seq: 0 }
+    this.accept(raw, address, false)
+  }
+  /** Only the preconfigured relay can supply a stream. Run the very same pinned
+   * TLS and device authentication as on Wi-Fi. No first pairing over a relay. */
+  remote(raw: Duplex) {
+    raw.on('error', () => raw.destroy())
+    this.accept(raw, 'remote', true)
+  }
+  private accept(raw: Duplex, address: string, remote: boolean) {
+    const caller: Caller = { raw, address, remote, nonce: '', ts: 0, missed: 0, seq: 0 }
     this.callers.add(caller)
     raw.once('close', () => this.end(caller))
     this.makeRoom()
@@ -305,6 +315,7 @@ export class PhoneDoor {
           message: back.code === 'HQ_PHONE_REMOVED' ? 'This phone was removed on your Mac.' : 'Add this phone again with a new code from your Mac.',
         })
       }
+      if (caller.remote) return this.refuse(caller, id, { code: 'HQ_PAIRING_REFUSED', message: 'Connect a phone on this network first.' })
       const answer = phones.useCode(signed.secret, signed.device, signed.kind)
       if (answer.ok) return this.welcome(caller, id, answer.phone, answer.token)
       if (answer.code === 'PAIRING_REQUIRED') {

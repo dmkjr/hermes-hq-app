@@ -258,8 +258,8 @@ export class ComposioApi {
     return items(answer)
       .filter(
         (r) =>
-          (!r.user_id || r.user_id === p.userId) &&
-          (!record(r.toolkit).slug || record(r.toolkit).slug === target) &&
+          (r.user_id === p.userId || (p.identity !== 'hq' && !r.user_id)) &&
+          (record(r.toolkit).slug === target || (p.identity !== 'hq' && !record(r.toolkit).slug)) &&
           ['ACTIVE', 'EXPIRED', 'INACTIVE'].includes(string(r.status).toUpperCase()),
       )
       .map((r) => ({

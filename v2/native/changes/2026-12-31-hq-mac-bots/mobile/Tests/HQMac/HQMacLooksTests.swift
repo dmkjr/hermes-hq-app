@@ -97,7 +97,10 @@ extension HQMacTests { @MainActor @Suite("A chat on your Mac, as it looks", .ser
         let o = try await open(main: false)
         defer { o.close() }
         let menu = o.menu
-        for name in ["Files", "Branch", "Rename", "Read Replies Aloud"] { #expect(menu.contains { $0.hasPrefix(name) }, "\(name): \(menu)") }
+        // iPad has Files in the panel beside the chat.
+        #expect(menu.contains { $0.hasPrefix("Files") } == (UIDevice.current.userInterfaceIdiom == .phone), "\(menu)")
+        #expect(o.screen.menus?.offersInspector == true)
+        for name in ["Branch", "Rename", "Read Replies Aloud"] { #expect(menu.contains { $0.hasPrefix(name) }, "\(name): \(menu)") }
         for name in ["Changes", "Phone Call", "Watch Browser", "Talk", "Check Rich Cards"] { #expect(!menu.contains { $0.hasPrefix(name) }, "\(name): \(menu)") }
 
         let old = try await open(main: false, older: true)

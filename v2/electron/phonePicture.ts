@@ -1,7 +1,10 @@
 import { nativeImage, type NativeImage } from 'electron'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import { randomUUID } from 'node:crypto'
-import { constants, copyFile, open, rm, writeFile } from 'node:fs/promises'
+import { constants, copyFile, mkdtemp, open, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { extname, join } from 'node:path'
+import { imageSize } from './claw/browserImages'
 import type { ShrinkPicture } from './hqHost/types'
 
 /**
@@ -18,12 +21,37 @@ const kinds: [string, RegExp, RegExp][] = [
   ['.tiff', /^(II\*\0|MM\0\*)/, /^\.tiff?$/i],
 ]
 const jpeg = (image: NativeImage) => ({ data: image.toJPEG(80), mime: 'image/jpeg' })
-async function startOf(path: string) {
+// Quick Look sometimes returns a 1024-square file icon for a valid JPEG. Ask ImageIO
+// for the actual pixels off the main thread, then re-encode without the photo's metadata.
+async function resizedPhoto(folder: string, path: string, edge: number) {
+  const dir = await mkdtemp(join(folder, 'hq-phone-'))
+  try {
+    const output = join(dir, 'preview.png')
+    // sips -Z truncates the short edge. Round to the nearest pixel for a known frame.
+    const size = imageSize(await startOf(path, 128 * 1024))
+    const scale = size && edge / Math.max(size.width, size.height)
+    const pixels = (length: number) => String(Math.max(1, Math.round(length)))
+    const resize = size && scale && scale < 1
+      ? ['-z', pixels(size.height * scale), pixels(size.width * scale)]
+      : ['-Z', String(edge)]
+    await promisify(execFile)('/usr/bin/sips', [...resize, '-s', 'format', 'png', path, '--out', output],
+      { timeout: 6000, env: {}, maxBuffer: 4096 })
+    if ((await stat(output)).size > 16 * 1024 * 1024) return
+    const image = nativeImage.createFromBuffer(await readFile(output))
+    const { width, height } = image.getSize()
+    if (image.isEmpty() || Math.max(width, height) > edge) return
+    return jpeg(image)
+  } finally {
+    await rm(dir, { force: true, recursive: true }).catch(() => {})
+  }
+}
+
+async function startOf(path: string, length = 16) {
   const file = await open(path)
   try {
-    const start = Buffer.alloc(16)
-    await file.read(start, 0, 16, 0)
-    return start
+    const start = Buffer.alloc(length)
+    const { bytesRead } = await file.read(start, 0, length, 0)
+    return start.subarray(0, bytesRead)
   } finally {
     await file.close()
   }
@@ -62,9 +90,10 @@ export const phonePicture = (folder: string): ShrinkPicture => async ({ path, da
   try {
     if (copy && data) await writeFile(copy, data, { flag: 'wx', mode: 0o600 })
     else if (copy) await copyFile(path!, copy, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE)
+    if (ending === '.jpg') return await resizedPhoto(folder, copy ?? path!, edge)
     const image = await nativeImage.createThumbnailFromPath(copy ?? path!, { width: edge, height: edge })
     if (image.isEmpty()) return
-    const small = ending === '.jpg' || ending === '.heic' ? jpeg(image) : seeThrough(image, edge <= 256)
+    const small = ending === '.heic' ? jpeg(image) : seeThrough(image, edge <= 256)
     return small.data.length ? small : undefined
   } finally {
     if (copy) await rm(copy, { force: true }).catch(() => {})

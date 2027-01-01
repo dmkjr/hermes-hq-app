@@ -232,6 +232,9 @@ const rules: Record<string, Clean> = {
     ...yesNo(only('connected', 'scan')(p), 'connected', 'scan'), ...needs(kinds(only('revision', 'search', 'cursor')(p), isText, 'revision', 'search', 'cursor'), 'revision'),
   }),
   'hq.apps.detail': anApp('slug'),
+  'hq.apps.mac': only(),
+  'hq.apps.macAccess': confirmed((p) => ({ ...anApp('agentId', 'kind')(p), ...needs(yesNo(only('on')(p), 'on'), 'on') })),
+  'hq.apps.permission': confirmed(anApp('agentId', 'slug', 'id', 'before', 'mode')),
   'hq.apps.access': confirmed((p) => {
     const changes = record(p.changes)
     if (typeof p.revision !== 'string' || Object.values(changes).some((on) => typeof on !== 'boolean')) throw unreadable()
@@ -254,6 +257,7 @@ const rules: Record<string, Clean> = {
   'hq.providers.connect': aProvider('key', 'address', 'name'),
   'hq.providers.rename': aProvider('name'),
   'hq.providers.disconnect': aProvider(),
+  'hq.phone.push': (p) => yesNo(only('on', 'token', 'secret', 'environment', 'account', 'kinds', 'language')(p), 'on'),
   // The listener answers this one: only it knows this Mac's addresses.
   'hq.phone.info': only(),
 }
@@ -261,9 +265,10 @@ export const phoneMethods: Readonly<Record<string, Clean>> = Object.fromEntries(
   Object.entries(rules).map(([name, clean]) => [name, (params) => clean(named(params))]))
 /** Windows on this Mac have no use for these. */
 export const phoneOnly: ReadonlySet<string> = new Set([
-  'hq.approval.status', 'hq.phone.info', 'hq.bot.get', 'hq.phone.full', 'hq.notes.get', 'hq.notes.save', 'hq.about.get', 'hq.about.save',
+  'hq.approval.status', 'hq.phone.info', 'hq.phone.push', 'hq.bot.get', 'hq.phone.full', 'hq.notes.get', 'hq.notes.save', 'hq.about.get', 'hq.about.save',
   'hq.skills.list', 'hq.skills.set', 'hq.providers.list', 'hq.providers.connect', 'hq.providers.rename', 'hq.providers.disconnect', 'hq.apps.status', 'hq.apps.catalog', 'hq.apps.detail', 'hq.apps.access', 'hq.apps.setup', 'hq.apps.forget', 'hq.apps.connect',
   'hq.apps.check', 'hq.apps.cancel', 'hq.apps.identity', 'hq.apps.rename', 'hq.apps.disconnect',
+  'hq.apps.mac', 'hq.apps.macAccess', 'hq.apps.permission',
 ])
 
 /** `tick` and `hq.phone.info` come from the listener. `hq.access.changed` is for this Mac only: it tells the person there. */

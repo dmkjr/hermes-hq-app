@@ -1,12 +1,13 @@
 import { build } from 'esbuild'
 import { readFile, copyFile } from 'node:fs/promises'
 const manifest = JSON.parse(await readFile('package.json', 'utf8'))
-if (process.env.HQ_OWN_BOTS === '1') console.log('“Run Bots on this Mac” is on in this build.')
+if (process.env.HQ_OWN_BOTS !== '0') console.log('“Run Bots on this Mac” is on in this build.')
 await build({
   define: {
+    HQ_PHONE_RELAY: JSON.stringify(process.env.HQ_PHONE_RELAY ?? ''),
     HQ_MAC_BETA: JSON.stringify(manifest.hqMacBeta === true),
-    // An installed app offers “Run Bots on this Mac” only when it was built with HQ_OWN_BOTS=1 (electron/ownBots.ts).
-    HQ_OWN_BOTS: JSON.stringify(process.env.HQ_OWN_BOTS === '1'),
+    // An installed app offers “Run Bots on this Mac” unless it was built with HQ_OWN_BOTS=0 (electron/ownBots.ts).
+    HQ_OWN_BOTS: JSON.stringify(process.env.HQ_OWN_BOTS !== '0'),
   },
   minifySyntax: !!manifest.previewBundleId,
   entryPoints: ['electron/main.ts', 'electron/preload.ts', 'electron/tile-tools.ts', 'electron/tile-feed.ts', 'electron/listen.ts'],

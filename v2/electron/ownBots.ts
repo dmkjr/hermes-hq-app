@@ -1,5 +1,5 @@
 /**
- * Whether HQ offers “Run Bots on this Mac”. An app people install has it only when it was built with HQ_OWN_BOTS=1, or
+ * Whether HQ offers “Run Bots on this Mac”. An app people install has it unless built with HQ_OWN_BOTS=0. Keep it even then
  * when they already have such Bots, so a later version never takes them away. HQ run from its source always has it,
  * unless HQ_OWN_BOTS=0. Nothing set on a person's computer turns it on in an installed app.
  */

@@ -154,6 +154,38 @@ test('Token Usage counts the replies of HQ’s own Bots, by day, model and Bot',
   }
 })
 
+test('Token Usage fills an unpriced reply, saves a limit per Bot and checks it before another request', async ({ hq }) => {
+  const model = await garden()
+  try {
+    const chat = await otto(hq, model.address)
+    await say(chat, 'What do I plant first?', 'The beans go in first.')
+    await button(chat, 'More').first().click()
+    await chat.locator('#workspace-more').getByRole('button', { name: 'Token Usage', exact: true }).click()
+    const page = chat.locator('.gateway-report')
+    await expect(page.getByText('No priced usage for this period')).toBeVisible()
+    await button(chat, 'Model prices').click()
+    const prices = chat.getByRole('dialog', { name: 'Model prices' })
+    await prices.getByLabel('Input price', { exact: true }).fill('10')
+    await prices.getByLabel('Output price', { exact: true }).fill('20')
+    await prices.getByRole('button', { name: 'Save' }).click()
+    await expect(page.getByText('Known spending for this period')).toBeVisible()
+    await page.getByRole('combobox', { name: 'Bot', exact: true }).selectOption({ label: 'Otto' })
+    await button(chat, 'Spending limits').click()
+    const limits = chat.getByRole('dialog', { name: 'Spending limits' })
+    await expect(limits.getByRole('heading', { name: 'Otto' })).toBeVisible()
+    await limits.getByLabel('Daily limit (USD)').fill('0.01')
+    await limits.getByRole('button', { name: 'Save' }).click()
+    await expect(page.getByText('Limit reached')).toBeVisible()
+    await chat.keyboard.press('Escape')
+    if (!(await chat.locator('#composer').isVisible())) await button(chat, 'Chat').first().click()
+    await chat.locator('#composer').fill('What should I water?')
+    await chat.keyboard.press('Enter')
+    await expect(chat.getByText(/This Bot reached its daily spending limit/).last()).toBeVisible()
+  } finally {
+    await model.close()
+  }
+})
+
 test('Files is a page for everything one Bot made', async ({ hq }, info) => {
   const model = await garden()
   try {

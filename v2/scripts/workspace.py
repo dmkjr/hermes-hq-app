@@ -68,10 +68,10 @@ def apply_changes(src, mobile, folder=CHANGES):
 
 
 def own_bots(src):
-    """Bots from the person's own Mac: always in simulator and Debug builds, in one for testers only with HQ_OWN_BOTS=1."""
-    choice = os.environ.get('HQ_OWN_BOTS', '')
+    """Bots from the person's own Mac: included by default. Explicitly opt out with HQ_OWN_BOTS=0."""
+    choice = os.environ.get('HQ_OWN_BOTS', '') or '1'
     if choice not in ('0', '1'):
-        return
+        raise SystemExit('HQ_OWN_BOTS must be 0 or 1.')
     path = src / 'App/HQMac/HQOwnBots.swift'
     old, new = ('false', 'true') if choice == '1' else ('true', 'false')
     text = path.read_text()
