@@ -1,0 +1,30 @@
+--- a/App/Kit/SheetStyle.swift
++++ b/App/Kit/SheetStyle.swift
+@@ -745,9 +745,14 @@
+     static func install() {
+         guard !installed else { return }
+         installed = true
++        hook(#selector(UIPresentationController.containerViewDidLayoutSubviews),
++             with: #selector(UISheetPresentationController.hqGlassContainerViewDidLayoutSubviews))
++        hook(#selector(UIPresentationController.dismissalTransitionWillBegin),
++             with: #selector(UISheetPresentationController.hqGlassDismissalTransitionWillBegin))
++    }
++
++    private static func hook(_ selector: Selector, with hook: Selector) {
+         let type: AnyClass = UISheetPresentationController.self
+-        let selector = #selector(UIPresentationController.containerViewDidLayoutSubviews)
+-        let hook = #selector(UISheetPresentationController.hqGlassContainerViewDidLayoutSubviews)
+         guard let original = class_getInstanceMethod(type, selector), let replacement = class_getInstanceMethod(type, hook) else { return }
+         if class_addMethod(type, selector, method_getImplementation(replacement), method_getTypeEncoding(replacement)) {
+             class_replaceMethod(type, hook, method_getImplementation(original), method_getTypeEncoding(original))
+--- a/App/Kit/SheetBackdrop.swift
++++ b/App/Kit/SheetBackdrop.swift
+@@ -20,7 +20,7 @@
+             existing?.removeFromSuperview()
+             return
+         }
+-        guard existing == nil else { return }
++        guard existing == nil, !sheet.presentedViewController.isBeingDismissed else { return }
+         let backdrop = SheetBackdrop()
+         backdrop.frame = container.bounds
+         backdrop.autoresizingMask = [.flexibleWidth, .flexibleHeight]

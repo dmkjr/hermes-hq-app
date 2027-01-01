@@ -1,0 +1,7 @@
+{
+  "for": ["ios"],
+  "kind": "fixed",
+  "title": "Pop-up dismissal",
+  "detail": "The background clears as you close a pop-up. If you cancel a swipe, the blur returns with the pop-up.",
+  "test": "Close a sheet with its button, then reopen it. Drag it down partway and let it spring back before swiping it away."
+}
