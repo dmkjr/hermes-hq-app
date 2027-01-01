@@ -33,7 +33,8 @@ extension HQMacTests { @MainActor @Suite("An older HQ on your Mac", .serialized)
                 return .ok(["ok": true, "key": params["key"] ?? ""])
             }
         }
-        return (mac, try await TalkingMac.Phone(mac), odd)
+        let phone = try await TalkingMac.Phone(mac)
+        return (mac, phone, odd)
     }
 
     private func names(_ nodes: [BotMenuNode]) -> [String] {

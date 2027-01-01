@@ -10,7 +10,8 @@ extension HQMacTests { @MainActor @Suite("Phone extras on your Mac", .serialized
     private func start(_ extra: [String] = [], only: [String]? = nil) async throws -> (TalkingMac, TalkingMac.Phone) {
         let mac = try await TalkingMac(extra: ["projects.list", "sessions.create", "sessions.patch", "models.list"] + extra, only: only)
         Projects.Kept().install(mac)
-        return (mac, try await TalkingMac.Phone(mac))
+        let phone = try await TalkingMac.Phone(mac)
+        return (mac, phone)
     }
 
     private func open(_ phone: TalkingMac.Phone) async throws -> (ChatViewController, LiveChatSession) {
