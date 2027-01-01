@@ -5,7 +5,7 @@ import Foundation
 
 extension SessionStore {
     /// Nothing is written: this phone may only look, or HQ on the Mac changes nothing now. Dots go on this phone alone.
-    var keepsReadsHere: Bool { readOnlyGateway || hqClosed }
+    var keepsReadsHere: Bool { readOnlyGateway || hqClosed || hqKeepsNoMarks }
 
     /// HQ on the Mac takes no changes now: nothing of its chats and projects is offered to change.
     var hqClosed: Bool { account.isHQ && (client as? OpenClawGatewayClient)?.desk.macReadOnly == true }

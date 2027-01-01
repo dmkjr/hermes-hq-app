@@ -394,6 +394,7 @@ extension BotInfoModel {
         let id = botId
         host?.navigationController?.pushViewController(HQMacFilesPage.page(mac) { [id] }, animated: true)
     }
+    func openMacApps() { host?.navigationController?.pushViewController(ConnectAppsScreens.makeRoot(services: services), animated: true) }
     func openMacSkills() {
         guard let mac else { return }
         let page = UIHostingController(rootView: HQScaledRoot(HQMacSkillsView(model: HQMacSkillsModel(mac: mac, botId: botId))))
@@ -430,6 +431,7 @@ struct HQMacBotBrain: View {
                 if mac.offers("hq.notes.get") { row(hqText("Notes"), "note.text", "notes") { model.openMacText(.notes(model.botId)) } }
                 if mac.offers("hq.files.list") { row(hqText("Files"), "folder", "files") { model.openMacFiles() } }
                 if mac.offers("hq.skills.list") { row(hqText("Skills"), "square.grid.2x2", "skills") { model.openMacSkills() } }
+                if mac.hasApps { row(hqText("Connect Apps"), "app.connected.to.app.below.fill", "apps") { model.openMacApps() } }
             } footer: { HQSectionFooter { Text(hqText("Notes are what this Bot remembers. You can read, change and delete them.")) } }
             if mac.offers("hq.about.get") {
                 Section {

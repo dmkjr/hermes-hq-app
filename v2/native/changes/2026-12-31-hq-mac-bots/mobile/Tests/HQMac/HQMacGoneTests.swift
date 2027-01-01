@@ -202,7 +202,7 @@ extension HQMacTests { @MainActor @Suite("When your Mac changed something meanwh
     private func failed(_ store: SessionStore) -> Bool { if case .failed = store.loadState { true } else { false } }
 
     @Test func aReadNamesTheMarkItSawAndAnOrdinaryOpenSendsNothing() async throws {
-        let mac = try await TalkingMac()
+        let mac = try await TalkingMac(features: ["session.look"])
         defer { mac.stop() }
         mac.on("sessions.patch") { .ok(["ok": true, "key": $0["key"] ?? ""]) }
         let rows = Locked([Self.row(Self.side, unread: false)])
@@ -226,7 +226,7 @@ extension HQMacTests { @MainActor @Suite("When your Mac changed something meanwh
 
     @Test(arguments: ["CONFLICT", "INVALID_REQUEST"])
     func aRefusedMarkNeverFailsTheList(_ code: String) async throws {
-        let mac = try await TalkingMac()
+        let mac = try await TalkingMac(features: ["session.look"])
         defer { mac.stop() }
         mac.on("sessions.patch") { _ in .no(code, "No.") }
         let rows = Locked([Self.row(Self.side, unread: true, mark: 5)])

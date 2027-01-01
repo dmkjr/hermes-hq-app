@@ -2,15 +2,17 @@ import {useEffect,useRef,useState} from 'react'
 import {Globe} from 'lucide-react'
 import {browserURL,previewURL,type LinkPreview} from '../shared/browser'
 import {openWebLink,useHQ} from '../store'
+import {useWebReads} from '../webReads'
 
 export function LinkChip({href}:{href:string}){
   const enabled=useHQ(s=>s.prefs.linkPreviews)
+  const reads=useWebReads()
   const link=useRef<HTMLButtonElement>(null)
   const [value,update]=useState<{href:string;preview:LinkPreview}>()
   const safe=browserURL(href)
   useEffect(()=>{
     const element=link.current
-    if(!element||!safe||!enabled||!previewURL(safe))return
+    if(!element||!safe||!reads||!previewURL(safe))return
     let live=true
     const observer=new IntersectionObserver(entries=>{
       if(!live||!entries.some(e=>e.isIntersecting))return
@@ -21,7 +23,7 @@ export function LinkChip({href}:{href:string}){
     })
     observer.observe(element)
     return ()=>{live=false;observer.disconnect()}
-  },[href,enabled,safe])
+  },[href,reads,safe])
   if(!safe||!enabled)return null
   const url=new URL(safe)
   const preview=value?.href===href?value.preview:undefined

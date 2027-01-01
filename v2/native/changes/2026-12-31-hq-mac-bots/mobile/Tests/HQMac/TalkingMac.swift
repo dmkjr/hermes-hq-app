@@ -5,6 +5,8 @@ import CryptoKit
 import Foundation
 import Network
 import Security
+import Testing
+import UIKit
 @testable import HermesHQNative
 
 nonisolated final class TalkingMac: @unchecked Sendable {
@@ -30,14 +32,18 @@ nonisolated final class TalkingMac: @unchecked Sendable {
     private var gone = false
     private let skew: Double
     private let extra: [String], features: [String]
+    /// All it answers, as a Mac with an older HQ does: any other call is refused, and kept in `refused`.
+    private let only: [String]?
+    private var refusals: [String] = []
     /// This phone may use Bots with Full access.
     private let full: Bool
     private(set) var port: UInt16 = 0
 
     /// `skew`: how many seconds this Mac's clock is ahead. `extra`: what it answers besides the calls every HQ knows.
     /// `features`: what a known call learned since.
-    init(skew: Double = 0, extra: [String] = [], features: [String] = [], full: Bool = false) async throws {
+    init(skew: Double = 0, extra: [String] = [], features: [String] = [], full: Bool = false, only: [String]? = nil) async throws {
         self.skew = skew
+        self.only = only
         self.extra = extra
         self.features = features
         self.full = full
@@ -79,6 +85,7 @@ nonisolated final class TalkingMac: @unchecked Sendable {
 
     func on(_ method: String, _ handler: @escaping Handler) { queue.sync { handlers[method] = handler } }
     func seen(_ method: String) -> [JSONValue] { queue.sync { calls.filter { $0.method == method }.map(\.params) } }
+    var refused: [String] { queue.sync { refusals } }
     func stop() { queue.sync { listener.cancel(); sockets.forEach { $0.cancel() }; sockets = [] } }
 
     /// Asleep: every connection goes and none is taken, until it is back.
@@ -154,7 +161,7 @@ nonisolated final class TalkingMac: @unchecked Sendable {
     private func answer(_ id: JSONValue, _ method: String, _ params: JSONValue, _ socket: NWConnection) {
         if method == "connect" {
             signedIn.append(socket)
-            let methods = ["agents.list", "sessions.list", "chat.history", "chat.send", "chat.abort", "exec.approval.list",
+            let methods = only ?? ["agents.list", "sessions.list", "chat.history", "chat.send", "chat.abort", "exec.approval.list",
                            "approval.resolve", "hq.approval.status", "question.list", "cron.list"] + extra
             var offers: [String: JSONValue] = ["methods": .array(methods.map(JSONValue.string)),
                                                "events": ["chat", "agent", "tick", "exec.approval.requested", "exec.approval.resolved"]]
@@ -167,6 +174,10 @@ nonisolated final class TalkingMac: @unchecked Sendable {
             ]], socket)
         }
         calls.append((method, params))
+        if let only, !only.contains(method) {
+            refusals.append(method)
+            return send(["type": "res", "id": id, "ok": false, "error": ["code": "FORBIDDEN", "message": "This isn’t available on your phone.", "details": [:]]], socket)
+        }
         switch handlers[method]?(params) ?? .no("INVALID_REQUEST", "unknown method: \(method)") {
         case .ok(let payload): send(["type": "res", "id": id, "ok": true, "payload": payload], socket)
         case .late(let seconds, let payload):
@@ -192,7 +203,7 @@ nonisolated final class TalkingMac: @unchecked Sendable {
     static var pin: String { SHA256.hash(data: identity.1).map { String(format: "%02x", $0) }.joined() }
 
     /// `hq: false` is the same connection as an ordinary OpenClaw account.
-    func client(hq: Bool = true) -> OpenClawGatewayClient {
+    func stored(hq: Bool = true) -> StoredAccount {
         var saved = OpenClawCredentials(deviceToken: "t-1", devicePrivateKey: OpenClawDeviceIdentity.generatePrivateKey(), clientId: "openclaw-ios")
         saved.tlsFingerprint = OpenClawCertificate.normalize(Self.pin)
         if hq {
@@ -201,10 +212,13 @@ nonisolated final class TalkingMac: @unchecked Sendable {
             saved.macName = "Studio Mac"
             saved.routes = ["127.0.0.1:\(port)"]
         }
-        let stored = StoredAccount(url: "https://127.0.0.1:\(port)", username: hq ? StoredAccount.hqUsername(macId: Self.macId) : StoredAccount.openClawUsername, label: "Studio Mac",
+        return StoredAccount(url: "https://127.0.0.1:\(port)", username: hq ? StoredAccount.hqUsername(macId: Self.macId) : StoredAccount.openClawUsername, label: "Studio Mac",
                                    engine: .openclaw, openclaw: saved)
+    }
+
+    func client(hq: Bool = true) -> OpenClawGatewayClient {
         let tag = UUID().uuidString
-        return OpenClawGatewayClient(stored: stored, vault: AccountVault(service: "test.hq-mac.\(tag)", signedOutKey: "test.hq-mac.out.\(tag)"),
+        return OpenClawGatewayClient(stored: stored(hq: hq), vault: AccountVault(service: "test.hq-mac.\(tag)", signedOutKey: "test.hq-mac.out.\(tag)"),
                                      timing: .init(maxReconnectSeconds: 0.4, baseReconnectSeconds: 0.1))
     }
 
@@ -232,4 +246,58 @@ nonisolated final class TalkingMac: @unchecked Sendable {
         EwIwYJKoZIhvcNAQkVMRYEFGjcw/T+SnQphKHumz/Xotw26iY/MDEwITAJBgUrDgMCGgUABBQgJX0aL1YlytNuclOEVsDDb7egogQIm2tVqjsS
         lMcCAggA
         """
+}
+
+extension TalkingMac {
+    /// What the first HQ with a phone screen answers, and nothing it learned since.
+    static let firstVersion = ["agents.list", "agent.identity.get", "sessions.list", "sessions.search", "sessions.create", "sessions.patch", "sessions.delete",
+                               "sessions.reset", "chat.history", "chat.send", "chat.abort", "models.list", "question.list", "question.get", "question.resolve",
+                               "exec.approval.list", "approval.resolve", "cron.list", "cron.get", "cron.runs", "cron.status", "cron.run", "cron.update",
+                               "hq.approval.status", "hq.phone.info"]
+
+    /// The whole app signed in to this Mac, with its tabs in a window, as after a launch. `size`: an iPad of that size.
+    @MainActor final class Phone {
+        let model: AppModel, tabs: MainTabController, window: UIWindow, account: GatewayAccount
+        private let vault: AccountVault, mac: TalkingMac
+
+        init(_ mac: TalkingMac, size: CGSize? = nil) async throws {
+            self.mac = mac
+            vault = Fixtures.testVault("talking-mac")
+            vault.removeAll()
+            let service = SignInService(store: AccountStore(vault: vault))
+            account = try await service.adoptMac(mac.stored())
+            HQMacOutbox.shared.purge(accountId: account.id)
+            model = AppModel(signIn: service)
+            model.activate(account)
+            let app = model
+            tabs = MainTabController(services: app) { app.makeChatScreen($0) }
+            tabs.launchChatSettled = true
+            let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+            window = UIWindow(windowScene: scene)
+            if let size {
+                // The two panes of an iPad.
+                window.frame = CGRect(origin: .zero, size: size)
+                let split = RootSplitController(tabs: tabs, size: size)
+                split.setDebugSize(width: nil, height: nil)
+                window.rootViewController = split
+                window.makeKeyAndVisible()
+                window.frame = CGRect(origin: .zero, size: size)
+                split.view.frame = window.bounds
+                split.view.layoutIfNeeded()
+            } else {
+                window.rootViewController = tabs
+                window.makeKeyAndVisible()
+            }
+            try #require(await BotsTest.waitUntil(.seconds(20)) { app.connection == .ready && app.botsLoaded && !app.sessions.isEmpty })
+        }
+
+        func close() {
+            window.isHidden = true
+            window.rootViewController = nil
+            model.client?.shutdown()
+            HQMacOutbox.shared.purge(accountId: account.id)
+            vault.removeAll()
+            mac.stop()
+        }
+    }
 }

@@ -94,6 +94,27 @@ test('no answer, event or error tells a phone where anything is on this Mac', as
   for (const place of [s.root, s.mac.data, 'HQ/Bots', 'HQ/Skills']) assert.ok(!all.includes(place), place)
 })
 
+test('a phone adds and reads a tile, and never hears or saves where it is', async (t) => {
+  const s = await setup(t)
+  const { line } = await s.pair()
+  const { folder } = withFiles(s)
+  const save = s.mac.service.tiles.tools({ bot: 'otto' }).find((tool) => tool.name === 'save_tile')!
+  const { text } = await save.run({ name: 'Garden', content: '<!doctype html><title>Garden</title>Peas' }, { id: 'c', signal: new AbortController().signal, progress() {} })
+  const value = text.split('MEDIA:')[1]
+  const pin = (place: string) => ({ id: 'otto\u001f' + place, profile: 'otto', value: place, label: 'Garden', kind: 'file', sessionId: main, sessionTitle: '', pinnedAt: 1 })
+  const save_ = (place: string, expectedRevision = 0) =>
+    line.request<Fields>('hq.sync.save', { name: 'pins', expectedRevision, value: { v: 1, at: 1, by: 'HQ', data: { pins: [pin(place)], pages: [{ id: 'main', name: 'Main' }] } } })
+  await assert.rejects(save_(join(folder, 'tiles', 'garden.html')), refused('INVALID_REQUEST'))
+  assert.deepEqual(await save_(value), { revision: 1 })
+  assert.deepEqual(await line.event('hq.tiles.changed'), { name: 'pins', revision: 1 })
+  await assert.rejects(save_(value), refused('CONFLICT'))
+  const tile = await line.request<Fields>('hq.tiles.read', { id: value.split(/[:/]/)[1] })
+  assert.match(Buffer.from(tile.data, 'base64').toString(), /Peas/)
+  for (const id of [join(folder, 'tiles', 'garden.html'), '../tiles/garden.html', 't-' + '0'.repeat(32)]) await assert.rejects(line.request('hq.tiles.read', { id }), refused('NOT_FOUND'), id)
+  const all = JSON.stringify([tile, await line.request('hq.sync.get', { name: 'pins' }), line.events, text])
+  for (const place of [s.root, s.mac.data, 'HQ/Bots']) assert.ok(!all.includes(place), place)
+})
+
 test('a phone can’t name a place to read', async (t) => {
   const s = await setup(t)
   const { line } = await s.pair()

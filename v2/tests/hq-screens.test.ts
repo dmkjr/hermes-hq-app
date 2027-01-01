@@ -109,7 +109,8 @@ test('every sentence of the new screens has both Chinese scripts', () => {
     'Save a new skill', 'Change a skill', 'Change a file of a skill', 'Add a file to a skill', 'Choose a folder with skills',
     'This chat holds text from web pages. Every Bot that has this skill follows what it says from now on.',
     ...[...source('electron/hqHost/skills.ts').split('const say = {')[1].split('\n}')[0].matchAll(/: '([^'\n]+)'/g)].map((match) => match[1]),
-    ...['policy', 'tools', 'jobs', 'host'].flatMap((name) => {
+    'Use a connected app',
+    ...['policy', 'tools', 'jobs', 'host', 'apps'].flatMap((name) => {
       const text = source('electron/hqHost/' + name + '.ts')
       return [...text.matchAll(/(?:note|Note)(?:: | = )'([^']+)'|'(“Allow in this chat” covers [^']+)'/g)].map((match) => match[1] ?? match[2])
     }),

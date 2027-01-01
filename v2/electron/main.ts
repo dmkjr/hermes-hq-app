@@ -260,8 +260,11 @@ import { hqOperations, openClawClient, openClawOperations, OpenClawSignIn } from
 import { HQHostService } from './hqHost/service'
 import { phonePicture } from './phonePicture'
 import { HQChat } from './hqHost/chat'
+import { hqTasks } from './hqTasks'
 import { offersOwnBots } from './ownBots'
+import { hqTiles } from './hqTiles'
 import { hqFile, type HQFileRequest } from './hqHost/files'
+import { hqUsage } from './hqUsage'
 import { hqFileList } from './hqFileList'
 import { HostAlerts } from './hqHost/alerts'
 import {DirectoryReader} from './gatewayDirectory'
@@ -803,12 +806,13 @@ const taskIncarnations = new WeakMap<object, string>()
 function taskSources(): TaskSource[] {
   const roots = [{ id: '', name: thisComputer(process.platform), engine: undefined }, ...accounts.list().gateways]
   return roots.map(({ id, name, engine }) => {
-    if (engine === 'openclaw') return { id, name, incarnation: 'unsupported:' + id, unsupported: true,
+    if (engine === 'openclaw' && !accounts.isHQ(id)) return { id, name, incarnation: 'unsupported:' + id, unsupported: true,
       current: () => accounts.list().gateways.some(row => row.id === id && row.engine === 'openclaw'),
       read: async () => { throw Error('unsupported') }, open: async () => { throw Error('unsupported') } }
     const open = windows.get(id)
     if (open) return open.taskSource(name)
-    if (!id || sleeping(id)) return { id, name, incarnation: 'local-closed', current: () => !windows.has(id) && (!id || sleeping(id)),
+    const closed = () => !id || accounts.isHQ(id) || sleeping(id)
+    if (closed()) return { id, name, incarnation: 'local-closed', current: () => !windows.has(id) && closed(),
       read: async () => { throw Error('offline') }, open: async () => { throw Error('offline') } }
     const session = accounts.session(id)
     const fetch = session.authenticatedFetch
@@ -892,6 +896,7 @@ const hqBots = new HQHostService({
   environment: () => ({ ...(testing ? { HQ_BOT_CODEX: 'none', HQ_BOT_CLAUDE: 'none' } : {}), ...localCommand().env }),
   trash: folder => shell.trashItem(folder),
   showItemInFolder: folder => shell.showItemInFolder(folder),
+  openExternal: url => shell.openExternal(url),
   // The person's own skills are not a test's business, wherever their settings say they are.
   ...(testing ? { skillEnvironment: () => ({}) } : {}),
   packaged: app.isPackaged,
@@ -2304,6 +2309,8 @@ function desktop(id: string) {
     managedTileRoot(dataRoot,JSON.stringify([profile,ownerRoot(profile)??process.env.HERMES_HOME??homedir(),generation(profile)])):undefined
   const extensions = extensionOperations(hermes,tileRoot)
   const tileWork=new TileWork(()=>hermes.client('default'))
+  const ownTiles=claw instanceof HQChat?hqTiles({tiles:()=>hqBots.tiles,bots:()=>claw.botIDs(),files,window:()=>win,
+    ask:(profile,method,params)=>claw.tools(profile).request(method,params)}):undefined
   const imports=new HQImport(dataRoot,safeStorage,()=>id?accounts.nativeAccount(id):undefined,
     ()=>new Map([...hermes.profiles.rows.keys()].flatMap(profile=>{
       const key=ownerRoot(profile)
@@ -2341,7 +2348,7 @@ function desktop(id: string) {
     const {profile,sid,task,item,generation:revision}=pendingAlert
     const target=noticeAction(pendingAlert)??'chat'
     pendingAlert=undefined
-    if(generation(profile)!==revision || !summary.bots.some(b=>b.profile===profile))return
+    if(generation(profile)!==revision || !(ownTasks&&task) && !summary.bots.some(b=>b.profile===profile))return
     emit({kind:'navigate',action:target,profile,sid,task,...(item?{item}:{})})
   }
   let warned = false
@@ -2394,13 +2401,14 @@ function desktop(id: string) {
     } catch { /* Secure storage is locked. The files travel with their message. */ }
   }
   const combinedTasks = combinedReads.view(() =>
-    desktopApp && !claw && win && !win.isDestroyed() && phoneIdentity === identityFor(id) ? taskSources() : [])
+    desktopApp && (!claw || ownTasks) && win && !win.isDestroyed() && phoneIdentity === identityFor(id) ? taskSources() : [])
   const taskWindowIncarnation = randomUUID()
   function taskSource(name: string): TaskSource {
-    const lease = syncScope('default', false)
+    const scope = () => ownTasks ? taskOwner('default') : syncScope('default', false)
+    const lease = scope()
     const incarnation = JSON.stringify([taskWindowIncarnation, lease])
     const current = () => !!lease && windows.get(id)?.hermes === hermes && summary.state === 'online' &&
-      syncScope('default', false) === lease
+      scope() === lease
     return { id, name, incarnation, current,
       read: async () => {
         if (!current()) throw Error('unavailable')
@@ -2419,18 +2427,22 @@ function desktop(id: string) {
   let taskAccess: boolean | undefined
   let taskProbe: string | undefined
   const taskOwner = (profile: string) => {
+    if (claw instanceof HQChat) return (profile === 'default' || claw.hasProfile(profile)) && identityFor(id) === phoneIdentity && win && !win.isDestroyed()
+      ? JSON.stringify(['hq-tasks', phoneIdentity, profile, accessRevision]) : undefined
     const owner = endpointOwner(profile)
     return owner && win && !win.isDestroyed()
       ? JSON.stringify([owner, hermes.connectionId('default'), accessRevision]) : undefined
   }
-  const tasksRemote = id && !claw ? remoteTasks(service, hermes.profiles, taskOwner, serviceBytes, available => {
+  const tasksAvailable = (available: boolean) => {
     if (taskAccess === available) return
     if (!available) void forgetTaskList().catch(() => {})
     taskAccess = available
     emit({ kind: 'remoteTasks', available })
     if (available) deliverSelection()
     else combinedTaskDestination = undefined
-  }) : undefined
+  }
+  const ownTasks = claw instanceof HQChat ? hqTasks(claw, taskOwner, tasksAvailable) : undefined
+  const tasksRemote = ownTasks ?? (id && !claw ? remoteTasks(service, hermes.profiles, taskOwner, serviceBytes, tasksAvailable) : undefined)
   const taskScope = (write: boolean) => !claw && taskAccess !== false && (!write || canWriteAccount())
     ? (tasksRemote ? taskOwner('default') : localOwnerRoot('default')) : undefined
   function discoverTasks(force = false) {
@@ -2440,8 +2452,9 @@ function desktop(id: string) {
     void tasksRemote.probe()
   }
   const { reconnect, forgetTaskList, ...taskOps } = taskOutbox(tasksRemote?.ops ?? localAgent,
-    () => endpointOwner('default') || undefined, canWriteAccount,
-    tasksRemote ? { root: dataRoot, cipher: safeStorage } : undefined, () => taskAccess !== false)
+    () => (ownTasks ? taskOwner('default') : endpointOwner('default')) || undefined, canWriteAccount,
+    // The list of Bots that run here is always at hand, so no copy of it is kept.
+    tasksRemote && !ownTasks ? { root: dataRoot, cipher: safeStorage } : undefined, () => taskAccess !== false)
   if (tasksRemote) resumeTasks = () => {
     discoverTasks(true)
     void reconnect().then(list => {
@@ -2578,16 +2591,17 @@ function desktop(id: string) {
       return board.savedAt ? { ...board, writable: false } : board
     },
     taskChatIndex: async () => {
-      if (claw || (id && !tasksRemote)) return []
+      if ((claw || id) && !tasksRemote) return []
       // A sidebar read must never flush the Tasks outbox or open a session.
       const list = await (tasksRemote?.ops ?? localAgent).tasks({ profile: 'default' })
       return [...taskChatIndex(list)]
     },
     taskChat:taskChats({
-      owner:profile=>!claw&&taskAccess!==false&&canWriteAccount()
+      owner:profile=>(!claw||ownTasks)&&taskAccess!==false&&canWriteAccount()
         ? (tasksRemote ? taskOwner(profile) : localOwnerRoot(profile)) : undefined,
       list:tasksRemote?.ops.tasks??localAgent.tasks,
-      create:(profile,params,verify)=>createOwnedChat(hermes.client(profile),profile,params,verify),
+      ...(ownTasks && {helper:(bot:string)=>bot}),
+      create:(profile,params,verify)=>ownTasks?ownTasks.createChat(profile,params,verify):createOwnedChat(hermes.client(profile),profile,params,verify),
       link:tasksRemote?.chatLink??chatLinkStore(hermes.profiles),
     }),
     goalChat:goalChats({
@@ -2599,9 +2613,10 @@ function desktop(id: string) {
     }),
     ...taskIdeas(service,taskScope,()=>tasksRemote?.invalidate()),
     taskDocument:taskDocuments({
-      available:(profile,write)=>!claw&&taskAccess!==false&&hermes.profiles.known(profile)&&(!write||canWriteAccount()),
+      available:(profile,write)=>(ownTasks?!!taskOwner(profile):!claw&&hermes.profiles.known(profile))&&taskAccess!==false&&(!write||canWriteAccount()),
       scope: tasksRemote ? () => taskOwner('default') : undefined,
-      remotePreview: tasksRemote && remoteFiles ? async q => {
+      remotePreview: ownTasks ? q => ownTasks.preview(q, (task, item) => hqBots.taskFile(task, item), (path, folder) => files.inspectTile(path, true, folder))
+        : tasksRemote && remoteFiles ? async q => {
         const ref = await tasksRemote.attachment(q)
         if (files.hasCustomLimit()) files.checkSize((await remoteFiles.stat(ref)).size)
         return remoteFiles.preview(ref)
@@ -2648,6 +2663,10 @@ function desktop(id: string) {
     hqFiles: async q => {
       if (!(claw instanceof HQChat)) throw Error('Choose an available Bot.')
       return hqFileList(q, claw.tools(q.profile))
+    },
+    hqUsage: async q => {
+      if (!(claw instanceof HQChat)) throw Error('Choose an available Bot.')
+      return hqUsage(q, claw.tools(q.profile))
     },
     hqFile: async q => {
       if (!(claw instanceof HQChat)) throw Error('Choose an available Bot.')
@@ -2710,6 +2729,7 @@ function desktop(id: string) {
     ...tileOperations(hermes,files,id?undefined:new ArtifactGrants(dataRoot,safeStorage,profile=>
       hermes.profiles.rows.has(profile) ? ownerRoot(profile)??JSON.stringify(['local',profile,generation(profile)]) : undefined
     ),()=>win,remoteFiles,tileRoot,id?service:undefined),
+    ...ownTiles,
     ...jobOperations(hermes.profiles,id?service:undefined,service),
     modelSetup:modelSettings(service,ownerRoot),
     hqImport:q=>imports.request(q),
@@ -3490,7 +3510,7 @@ function desktop(id: string) {
         system: process.getSystemVersion(),
         version: app.getVersion(),
         platform: process.platform,
-        quitReminders:!claw&&!!quitReminders,
+        quitReminders:(!claw||!!ownTasks)&&!!quitReminders,
         tileWidgets:!claw&&!!tileWidgets,
         macPush:!!push,
         protectedPrompt:!!macNative,
@@ -3607,7 +3627,7 @@ function desktop(id: string) {
       return { offered: hermes.deviceBridge || mode !== 'unset', mode, gateway: accounts.name(id) }
     },
     agentMachines:agentMachines(service,()=>localOwnerRoot('default')),
-    composio:q=>composio.run(q),
+    composio:q=>hq?hqBots.composio(q):composio.run(q),
     nous:q=>nous.run(q),
     mcpAccounts:q=>mcpAccounts.run(q),
     connectorDirectory:q=>connectors.run(q),
@@ -4262,7 +4282,7 @@ function desktop(id: string) {
       return true
     },
     reminderSchedule:({rows})=>{
-      if(claw||!quitReminders||!Array.isArray(rows)||rows.length>120)throw Error('Reminder scheduling is unavailable.')
+      if(claw&&!ownTasks||!quitReminders||!Array.isArray(rows)||rows.length>120)throw Error('Reminder scheduling is unavailable.')
       return quitReminders.for(id).refresh(rows).then(result=>{deliverAlert();return result})
     },
     liveProgress:value=>{
@@ -4667,7 +4687,7 @@ function desktop(id: string) {
         hermes.close()
         if (!windows.has(id) && !directory.has(id) && !background.refreshing(id)) releaseGateway(id)
       })
-      if (!claw) void quitReminders?.for(id).suspend().catch(() => console.warn('Could not schedule task reminders.'))
+      if (!claw || ownTasks) void quitReminders?.for(id).suspend().catch(() => console.warn('Could not schedule task reminders.'))
       if(background.option(id,accounts.isHQ(id)||undefined))watchClosed(id,{markers,preferences:alertPrefs,generation,look:alertLook})
       try { roomPlaces.closed(id) } catch { /* Locked secure storage keeps the last saved marks. */ }
       if (!id) localHermes.report(true)

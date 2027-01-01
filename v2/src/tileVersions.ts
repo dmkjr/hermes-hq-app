@@ -1,4 +1,5 @@
 import { errorWords } from './shared/errorWords'
+import { hqTile } from './shared/hqTile'
 import { errorText } from './shared/identity'
 import { uiText } from './shared/localization'
 import { askedWords, requestLine, type TileWorkItem } from './shared/tileRequests'
@@ -11,7 +12,8 @@ const isPage = (pin: Tile) => pin.kind === 'file' && /\.html?$/i.test(pin.value)
 
 /** Looks at the tile and keeps its design as a version when it is not the one that shows. */
 export async function keepTile(pin: Tile, kind: KeepKind, what?: string): Promise<VersionResult | undefined> {
-  if (!isPage(pin) || get().host?.readOnly) return
+  // The computer that runs HQ's own Bots keeps no versions of their tiles.
+  if (!isPage(pin) || hqTile(pin.value) || get().host?.readOnly) return
   const result = await window.hq.call('tileVersions', { ...tileReference(pin), action: 'keep', kind, what })
   if (!result.cancelled && result.current && result.current !== pin.version) {
     // The pin now names another version, so open boards read it again.

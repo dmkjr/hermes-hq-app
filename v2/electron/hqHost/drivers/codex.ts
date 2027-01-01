@@ -5,7 +5,7 @@ import path, { resolve } from 'node:path'
 import { onThisComputer } from '../../../src/shared/computer'
 import { allowed, nobodyAnswered, nobodyReplied, wroteInstead, wroteReply } from '../answers'
 import { LineProcess, type FoundApp, type LineExit, type Spawn } from '../cli'
-import { askLimit, isPrivate, laterNames, nearSkills, realPlace, runsLater, skillNote, visible, within } from '../policy'
+import { appTools, askLimit, isPrivate, laterNames, nearSkills, realPlace, runsLater, skillNote, visible, within } from '../policy'
 import { handoffText } from '../prompt'
 import { homePrograms } from '../shell'
 import type {
@@ -1309,7 +1309,8 @@ export function createCodexDriver(deps: CodexDeps): Driver {
       },
       // HQ has already put the Bot's instructions together.
       project_doc_max_bytes: 0,
-      web_search: input.guard.access === 'ask' ? 'cached' : 'live',
+      // Codex doesn't ask before it opens a page, so with connected apps it keeps to what is saved already.
+      web_search: input.guard.access === 'ask' || (input.guard.access === 'folder' && (input.guard.apps?.() || input.tools.some((tool) => appTools.includes(tool.name)))) ? 'cached' : 'live',
       // A project can bring a `.codex` folder with programs to start. Codex would run them outside every limit and write
       // down that the person trusts the folder. Nobody said so.
       projects: Object.fromEntries([...new Set([input.folder, realOr(input.folder)])].map((folder) => [folder, { trust_level: 'untrusted' }])),
@@ -1432,8 +1433,9 @@ export function createCodexDriver(deps: CodexDeps): Driver {
           try {
             await current.request('thread/archive', { threadId: readToken(token).id })
           } catch (error) {
-            // Deleted or archived already. Anything else is tried again next time.
             if (!(error instanceof CodexError)) return done
+            // Too busy, or broken for now: tried again next time. Any other answer means deleted or archived already.
+            if (error.code === -32001 || error.code === -32603) continue
           }
           done.push(token)
         }

@@ -62,6 +62,7 @@ function validKeys(value: unknown): value is Keys {
 // ------------------------------------------------------------ Addresses and keys
 
 const refuse = (message: string) => new HostError('INVALID_REQUEST', message)
+const noLonger = () => refuse('This server is no longer saved. Add it again.')
 
 /** The one form an address is saved in, without a trailing slash. Throws a plain sentence when it may not be used. */
 export function modelAddress(raw: string): string {
@@ -313,7 +314,8 @@ class Source {
 
   constructor(
     readonly id: HQProviderID,
-    readonly name: string,
+    /** Changes when the person renames their server. */
+    public name: string,
     readonly address: string,
     private readonly host: {
       fetch: typeof fetch
@@ -324,9 +326,12 @@ class Source {
     },
   ) {
     const load = (this.near && host.patient) || host.fetch
+    const now = () => this.name
     this.driver = createModelDriver({
       id,
-      name,
+      get name() {
+        return now()
+      },
       kind: isFixed(id) ? 'key' : isLocal(id) ? 'local' : 'custom',
       adapter: isFixed(id) ? fixed[id].adapter : chatAdapter(),
       fetch: load,
@@ -600,8 +605,39 @@ export class HostProviders implements DriverRegistry {
     return all.filter((one) => one !== undefined)
   }
 
-  /** Saves a key or an address after a free check. Nothing is kept when the check fails. */
-  async connect(input: ConnectInput): Promise<HQProviderID> {
+  /** How one of them is right now. */
+  async one(id: HQProviderID): Promise<HQProvider> {
+    const driver = this.get(id)
+    if (!driver) throw noLonger()
+    return this.statusOf(driver, false)
+  }
+  /** Whether a key or an address is kept. Unlike `kept`, it fails when that can't be read. */
+  isSaved(id: string): boolean {
+    return !!this.read().providers[id]
+  }
+  kept(id: string): boolean {
+    return !!this.saved(id)
+  }
+  about(id: HQProviderID): { name: string; address?: string } {
+    const { name, address } = this.source(id) ?? { name: appNames[id] }
+    if (!name) throw noLonger()
+    return { name, address }
+  }
+  /** Only a server the person added has a name of its own. Its replies go on. */
+  rename(id: HQProviderID, value: unknown): string {
+    const row = this.read().providers[id]
+    if (!isCustom(id) || !row) throw noLonger()
+    const name = label(typeof value === 'string' ? value : undefined)
+    if (!name) throw refuse('Choose a name.')
+    if (name !== row.name) this.save(id, { ...row, name })
+    return name
+  }
+
+  /**
+   * Saves a key or an address after a free check. Nothing is kept when the check fails. `still` is asked again after the
+   * check and before anything is saved.
+   */
+  async connect(input: ConnectInput, still?: (id: HQProviderID) => void): Promise<HQProviderID> {
     const { provider } = input
     if (typeof provider !== 'string') throw refuse('Choose where the Bot gets its answers.')
     if (Object.hasOwn(appNames, provider))
@@ -614,14 +650,16 @@ export class HostProviders implements DriverRegistry {
       if (input.address?.trim() && modelAddress(input.address) !== fixed[provider].address)
         throw refuse(`${fixed[provider].name} has a fixed address. To use another one, add your own server.`)
       const { name, address } = fixed[provider]
+      const kept = saved[provider]
       const found = await this.check(provider, name, address, key)
+      this.unchanged(provider, kept, still)
       this.save(provider, { key })
       this.source(provider)?.learn(found)
       return provider
     }
     if (provider !== 'custom' && !isLocal(provider) && !isCustom(provider)) throw refuse('HQ doesn’t know this provider.')
     const before = provider === 'custom' ? undefined : saved[provider]
-    if (isCustom(provider) && !before) throw refuse('This server is no longer saved. Add it again.')
+    if (isCustom(provider) && !before) throw noLonger()
     const typed = input.address?.trim()
       ? modelAddress(input.address)
       : (before?.address ?? (isLocal(provider) ? local[provider].address : modelAddress('')))
@@ -637,6 +675,7 @@ export class HostProviders implements DriverRegistry {
     const use = key ?? (kept?.address === address ? kept.key : undefined)
     const name = isLocal(id) ? local[id].name : label(input.name) || kept?.name || new URL(address).host
     const found = await this.check(id, name, address, use)
+    this.unchanged(id, kept, still)
     this.save(id, { address: found.address, ...(use ? { key: use } : {}), ...(isLocal(id) ? {} : { name }) })
     this.source(id)?.learn(found)
     return id
@@ -692,8 +731,16 @@ export class HostProviders implements DriverRegistry {
     const keys = this.read()
     const before = keys.providers[id]
     this.write({ version: 1, providers: { ...keys.providers, [id]: row } })
-    // Running answers go on with a new key, but never at an address that was replaced.
-    if (before?.address !== row.address || before?.name !== row.name) void this.drop(id)
+    // Running answers go on with a new key or name, but never at an address that was replaced.
+    if (before?.address !== row.address) return void this.drop(id)
+    const source = this.sources.get(id)
+    if (source && row.name) source.name = row.name
+  }
+  /** What was saved in the meantime, on the Mac or another phone, is not written over. */
+  private unchanged(id: HQProviderID, kept: Saved | undefined, still?: (id: HQProviderID) => void) {
+    if (!still) return
+    still(id)
+    if (this.read().providers[id] !== kept) throw new HostError('CONFLICT', 'This provider was changed somewhere else. Check it and try again.')
   }
   private saved(id: string): Saved | undefined {
     try {

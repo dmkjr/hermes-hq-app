@@ -114,6 +114,18 @@ function play(thread, turn, text) {
       say('m1', ['Saved.'])
       end()
     },
+    /** `use {"tool":…,"arguments":…}` calls that tool. */
+    use: async () => {
+      const wanted = JSON.parse(text.slice(4))
+      note({ environment: process.env })
+      const call = { type: 'dynamicToolCall', id: 'call-' + turn, namespace: null, ...wanted, status: 'inProgress', contentItems: null, success: null }
+      item('started', call)
+      const answer = await ask('item/tool/call', { ...at, callId: call.id, namespace: null, ...wanted })
+      note({ answer })
+      item('completed', { ...call, status: 'completed', ...answer })
+      say('m1', ['Used.'])
+      end()
+    },
     strange: async () => {
       item('started', { type: 'somethingNew', id: 'x' })
       tell('something/new', at)
@@ -195,10 +207,13 @@ const methods = {
     if (state.turn !== expectedTurnId) throw Error(`expected active turn id \`${expectedTurnId}\` but found \`${state.turn}\``)
     const { turn } = state
     state.turn = undefined
-    setTimeout(() => {
+    const go = () => {
+      // A turn never ends while a request of its own is open.
+      if (waiting.size) return void setTimeout(go, 5)
       tell('item/agentMessage/delta', { threadId, turnId: turn, itemId: 'm9', delta: 'Heard: ' + input[0].text })
       tell('turn/completed', { threadId, turn: { id: turn, items: [], status: 'completed', error: null } })
-    }, 5)
+    }
+    setTimeout(go, 5)
     return { turnId: turn }
   },
   'turn/interrupt': ({ threadId, turnId }) => {

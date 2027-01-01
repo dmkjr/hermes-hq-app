@@ -10,7 +10,7 @@ import {workRoute} from './shared/gatewayActions'
 import {isDivider,isWork,railAvailable,inWindow,isSettingsPlace,settingsPlaces,workspaceEntries} from './shared/rail'
 import {onShow,retap} from './retap'
 import {openFilesPlace} from './filesPlaces'
-import {isHQ,isOpenClaw} from './shared/availability'
+import {clawLook,isHQ,isOpenClaw} from './shared/availability'
 import type {HostInfo} from './shared/types'
 
 // A bundled Workspace can also open another account's tools. More and
@@ -25,8 +25,8 @@ export function marketplaceGroup(host?: HostInfo) {
       ],
     }
   }
-  // HQ's own Bots have no shop to open.
-  if (isHQ(host)) return { heading: 'Installed', items: [] }
+  // HQ's own Bots have no shop to open, only apps.
+  if (isHQ(host)) return { heading: 'Apps', items: [{ id: 'connect-apps', detail: 'Email, calendars, files and more' }] }
   // A manager may also expose tool reports or custom pages. Only promote
   // it here when the gateway offers discovery or an installed inventory.
   const catalogs = host?.clawCatalogs
@@ -59,7 +59,7 @@ export function railItem(id:string){
     : id === 'marketplace' ? 'Skills & Plugins'
     : id === 'connectors' ? 'Built-in Connectors'
     // OpenClaw opens plan limits here. Hermes opens token and cost history.
-    : id === 'usage' && isOpenClaw(get().host) ? 'Usage'
+    : id === 'usage' && clawLook(get().host) ? 'Usage'
     : workspaceEntries.find(r=>r.id===id)?.title ?? id
   const claw = Object.hasOwn(clawPlaces,id)
   const external = claw && !isOpenClaw(get().host)
@@ -94,7 +94,7 @@ export function openRail(id:string){
   const place=settingsPlaces[id]
   return 'tab' in place?settings(place.tab):openAgent(place.page,place.query,workProfile())
  }
- if(id==='usage')return openAgent('system',isOpenClaw(get().host)?'usage':'gateway-usage',workProfile())
+ if(id==='usage')return openAgent('system',clawLook(get().host)?'usage':'gateway-usage',workProfile())
  if(id==='command-center')return openAgent('system','maintenance',workProfile())
  if(id==='workspace-gateways')return openNative('gateway')
  if(id==='artifacts')return openFilesPlace('library')

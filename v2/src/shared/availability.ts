@@ -88,6 +88,7 @@ export function canOpenAgent(host: HostInfo | undefined, page: AgentPage, query?
   // Listed by name, so a page stays closed until HQ's own Bots have it, also before the first catalog arrives.
   if (isHQ(host)) {
     if (page === 'model') return !query
+    if (page === 'system' && query === 'gateway-usage') return !!host?.hqCan?.usage
     return page === 'system' && query === 'schedules' && host?.clawCatalogs?.jobs === true
   }
   if (isOpenClaw(host)) {
@@ -146,9 +147,13 @@ export function canOpenAgent(host: HostInfo | undefined, page: AgentPage, query?
   }
 }
 
+/** The Tiles page. HQ's own Bots have it when this HQ keeps their board. */
+export const hasTiles = (host?: HostInfo) => !isOpenClaw(host) || (isHQ(host) && !!host?.hqCan?.tiles)
+
 export function canOpenWork(host: HostInfo | undefined, page: Destination | 'sessions') {
   if (page === 'sessions') return true
-  if (isHQ(host)) return page === 'memory' || page === 'skills'
+  if (page === 'tiles') return hasTiles(host)
+  if (isHQ(host)) return page === 'memory' || page === 'skills' || (page === 'files' && !!host?.hqCan?.files) || (page === 'tasks' && !!host?.hqCan?.tasks && host.remoteTasks !== false)
   if (isOpenClaw(host)) return false
   if (page === 'tasks' && isRemote(host)) return host?.remoteTasks !== false
   return !isRemote(host) || page !== 'memory'

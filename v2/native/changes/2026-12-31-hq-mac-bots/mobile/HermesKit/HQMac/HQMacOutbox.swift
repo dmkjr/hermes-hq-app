@@ -21,6 +21,8 @@ nonisolated struct HQMacSend: Codable, Hashable, Identifiable, Sendable {
     var shown: String
     var attachments: [DraftAttachment] = []
     var written: Date
+    /// How the new chat is made when it is a task's or a tile's own.
+    var start: HQMacStart?
     /// Why the Mac did not take it. Only Try Again sends it again.
     var refused: String?
     /// The conversation it was written for is gone. It goes nowhere until the person chooses where.
@@ -127,6 +129,11 @@ final class HQMacOutbox {
     func find(_ id: String, _ account: String) -> HQMacSend? {
         load(account)
         return accounts[account]?.first { $0.id == id }
+    }
+
+    func first(_ account: String, where fits: (HQMacSend) -> Bool) -> HQMacSend? {
+        load(account)
+        return accounts[account]?.first(where: fits)
     }
 
     func state(_ send: HQMacSend) -> State {
@@ -443,7 +450,7 @@ final class HQMacOutbox {
                                          error.data?["change"]?.string == "rewind" && error.data?["read"]?.bool != true ? HQMacSend.Gone.changed : error.message,
                                          read: error.data?["read"]?.bool == true)
         case "CONFLICT": return .changing(error.message)
-        default: return .refused(error.message)
+        default: return .refused(HQMacOlder.words(for: error) ?? error.message)
         }
     }
 
@@ -457,12 +464,14 @@ final class HQMacOutbox {
         }
         do {
             var params: [String: JSONValue] = ["profile": .string(send.profile), "idempotency_key": .string(send.place)]
+            for (name, value) in send.start?.params ?? [:] { params[name] = value }
             if let project = send.project { params["cwd"] = .string(HQMacProjects.folder(project)) }
             let made = try await SessionCreate.callWithoutFolder(client, params,
                                                                  timeout: .seconds(20))
             guard let id = made["stored_session_id"]?.nonEmptyString ?? made["session_id"]?.nonEmptyString else {
                 return .failure(RPCError.notSent(.connectionChanged))
             }
+            if let task = send.start?.task { HQMacStart.made?(client.account, task, send.profile, id) }
             return .success(id)
         } catch { return .failure(error) }
     }
@@ -533,6 +542,7 @@ final class HQMacOutbox {
 
     /// The account left this phone, and what was still to be sent with it.
     func purge(accountId: String) {
+        HQMacWork.forget(accountId)
         accounts[accountId] = []
         taken[accountId] = nil
         save(accountId)

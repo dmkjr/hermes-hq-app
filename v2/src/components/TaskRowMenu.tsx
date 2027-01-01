@@ -52,6 +52,8 @@ export type RowMenuHost = {
   list?: TaskList
   dates: Calendar
   bots: Bot[]
+  /** The Bot meant when a task names none. */
+  lead: string
   pending: boolean
   /** The list is being read again. */
   reading: boolean
@@ -81,7 +83,7 @@ export function rowActions(
   host: RowMenuHost,
   ask: (kind: 'date' | 'list' | 'delete') => void,
 ): Action[] {
-  const { list, dates, bots } = host
+  const { list, dates, bots, lead } = host
   const done = task.status === 'done'
   const openTask: Action = { label: uiText('Open Task'), icon: ArrowUpRight, action: () => host.open(task) }
   const watch = host.watch?.(task)
@@ -100,7 +102,7 @@ export function rowActions(
   const helpers = (who: 'together' | 'bot'): Action[] =>
     bots.map((bot) => ({
       label: bot.name,
-      checked: task.who === who && (task.bot || 'default') === bot.id,
+      checked: task.who === who && (task.bot || lead) === bot.id,
       choice: 'radio',
       action: () => assign(who, bot.id),
     }))

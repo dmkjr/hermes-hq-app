@@ -353,7 +353,7 @@ extension HQMacTests { @MainActor @Suite("Every day with your Mac's Bots", .seri
             let table = try #require(NSDictionary(contentsOfFile: path) as? [String: String])
             for key in ["%@ isn’t on your Mac any more.", "This Bot has full access. Allow it on this %@ to run or change its schedules.", "%@ · Hidden after reply",
                         "Live Words Is Off", "This %@ writes down what you say only with Live Words on. Turn it on in Settings › Voice, or send a voice memo.",
-                        "This %@ may not use Bots with full access.", "Allow…", "Allow", "Allow Bots with full access?", "Add models in HQ on your Mac.",
+                        "This %@ may not use Bots with full access.", "Allow…", "Allow", "Allow Bots with full access?", "Update HQ on your Mac to use this.",
                         "Opens this Bot’s main chat", "Hold a Bot and drag it here", "Drag a Bot here", "Dictate", "Files", "Written", "Thinking level",
                         "The model’s own", "You can only read here"] {
                 #expect(table[key]?.isEmpty == false, "\(language): \(key)")

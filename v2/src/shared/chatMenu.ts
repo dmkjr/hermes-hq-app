@@ -24,6 +24,8 @@ export type ChatMenu = {
   pinned?: boolean
   unread?: boolean
   readAloud?: boolean
+  /** Usage opens a count of tokens. There are no plan limits. */
+  tokens?: boolean
 }
 
 export function chatMenu(value: unknown): ChatMenu | undefined {
@@ -36,6 +38,7 @@ export function chatMenu(value: unknown): ChatMenu | undefined {
     pinned: v.pinned === true,
     unread: v.unread === true,
     readAloud: v.readAloud === true,
+    tokens: v.tokens === true,
   }
 }
 
@@ -88,7 +91,7 @@ export function chatMenuItems(
     [
       row('Choose Model…', 'model', 'Control+Command+M'),
       row('Prompts…', 'prompts'),
-      row('Usage & Limits', 'usage'),
+      row(chat?.tokens ? 'Token Usage' : 'Usage & Limits', 'usage'),
       row('Model Prices', 'prices'),
     ],
     [row('Chat Files', 'files'), row('Chat Changes', 'changes'), row('Branch in New Chat', 'branch')],

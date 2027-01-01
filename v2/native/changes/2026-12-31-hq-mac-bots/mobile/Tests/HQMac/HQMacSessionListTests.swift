@@ -78,6 +78,30 @@ extension HQMacTests { @MainActor @Suite("The Sessions list of your Mac's Bots",
         #expect(!client.account.isStockOpenClaw)
     }
 
+    /// At launch the list is asked for just before the connection is up. That question is lost; the list still comes.
+    @Test func aListAskedForTooEarlyIsAskedForAgain() async throws {
+        let mac = try await TalkingMac()
+        defer { mac.stop() }
+        let asked = Locked(0)
+        mac.on("sessions.list") { _ in
+            asked.mutate { $0 += 1 }
+            return asked.value < 3 ? .no("UNAVAILABLE", "Not yet.") : .ok(["sessions": [Self.row("agent:otto:hq-1", "Garden plan")]])
+        }
+        let client = mac.client()
+        defer { client.shutdown() }
+        try #require(await BotsTest.waitUntil(.seconds(20)) { client.connectionState == .ready })
+        let store = SessionStore(client: client, account: client.account, cacheDirectory: BotsTest.tempDirectory(), autoStart: false)
+        defer { store.stop() }
+        store.start()
+        let early = Task { await store.refresh() }
+        defer { early.cancel() }
+        #expect(await BotsTest.waitUntil(.seconds(5)) { asked.value == 1 })
+        // The connection is up while that read still tries.
+        store.reconnectShare = ReconnectShare()
+        client.hqYield("gateway.ready", session: "", payload: [:])
+        #expect(await BotsTest.waitUntil(.seconds(8)) { store.row(for: "agent:otto:hq-1") != nil }, "asked \(asked.value) times")
+    }
+
     @Test func anOpenClawAccountKeepsItsOwnList() async throws {
         let mac = try await TalkingMac()
         defer { mac.stop() }

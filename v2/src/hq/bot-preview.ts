@@ -5,6 +5,7 @@
 import { containsThreadHistory } from '../shared/userText'
 import { humanPreview, silentAnswer } from '../shared/conversationText'
 import { cutPhoneNote } from '../shared/phoneNote'
+import { splitTiles } from '../shared/hqTile'
 import { assistantMedia } from '../shared/mediaText'
 import { aroundCode } from '../shared/inlineCode'
 
@@ -64,7 +65,7 @@ export function previewSource(raw: string | null | undefined): string {
   const value = humanPreview(cutPhoneNote(String(raw ?? '')))
   if (!value || containsThreadHistory(value) || silentAnswer(value) || DELIVERY.test(value)) return ''
   if (MODEL_SWITCH.test(value)) return 'Model changed'
-  return assistantMedia(value).text.replace(SCHEDULER, '').replace(NOTE, ' ').replace(SENTINEL, ' ').trim()
+  return assistantMedia(splitTiles(value).text).text.replace(SCHEDULER, '').replace(NOTE, ' ').replace(SENTINEL, ' ').trim()
 }
 
 export function cleanPreviewText(raw: string | null | undefined, _model?: (id: string) => string): string {

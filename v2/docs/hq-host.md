@@ -35,6 +35,9 @@ The host answers a subset of the OpenClaw gateway protocol, because every HQ cli
 | `electron/hqHost/jobs.ts` | Schedules (`cron.*`) |
 | `electron/hqHost/host.ts` | Methods, events, runs, queue, approvals, recovery |
 | `electron/hqHost/projects.ts` | Projects (`projects.*`) and which chats may be in one |
+| `electron/hqHost/tasks.ts`, `taskRepeat.ts` | The task list, lists, files of a task (`tasks.*`), and when a repeat comes back |
+| `electron/hqHost/taskTools.ts` | `tasks_list`, `tasks_add` and `tasks_update` for the Bots, and what their instructions say about them |
+| `electron/hqTasks.ts` | The Tasks page's requests turned into `tasks.*`, behind the same `remoteTasks` as Hermes |
 | `electron/hqHost/rewind.ts` | Changing what was said: edit, send again, go back, and copying a chat |
 | `electron/hqHost/thinking.ts` | How much of a Bot's thinking a step keeps |
 | `electron/hqHost/prompt.ts` | A Bot's complete instructions, and how long notes may be |
@@ -48,11 +51,16 @@ The host answers a subset of the OpenClaw gateway protocol, because every HQ cli
 | `electron/hqHost/drivers/codex.ts`, `claude.ts` | Apps on this computer |
 | `electron/hqHost/cli.ts` | Finding and stopping those apps |
 | `electron/hqHost/tools.ts`, `policy.ts`, `shell.ts`, `web.ts` | HQ's own tools and what they may do |
+| `electron/hqHost/apps.ts` | Connected apps: which Bot may use them, the three tools and what runs without a question. The project and the service are `electron/composio.ts` and `composioApi.ts`, as for Hermes |
 | `electron/hqHost/alerts.ts` | Notifications while no window tells them |
 | `electron/hqHost/files.ts` | Previewing and showing a file a Bot made |
 | `electron/hqHost/botFiles.ts` | The list of a chat's files, and reading one by its id |
+| `electron/hqHost/tiles.ts` | The board of tiles, requests for new ones, the files behind them, and the tools `save_tile` and `read_tile` |
+| `electron/hqTiles.ts` | Lets the Tiles page made for Hermes read and save these |
 | `electron/hqHost/phoneRules.ts` | What a phone may ask, and which fields get through |
 | `electron/hqHost/phoneBots.ts` | Bots, notes, skills and Full access from a phone |
+| `electron/hqHost/phoneProviders.ts` | Models & keys from a phone |
+| `electron/hqHost/usage.ts` | How many tokens the Bots used, from what is saved with each reply |
 | `electron/hqHost/extras.ts` | What older methods learned since |
 | `electron/hqHost/service.ts` | The `hqHost` op, tying the above to windows |
 | `electron/ownBots.ts` | Whether “Run Bots on this Mac” is offered |
@@ -69,15 +77,19 @@ Advertise exactly what works. An empty `features.methods` means “everything”
 - Chats: `sessions.list`, `sessions.create`, `sessions.patch`, `sessions.delete`, `sessions.reset`, `sessions.search`, `sessions.branch`, `chat.history`, `chat.send`, `chat.rewind`, `chat.abort`
 - Projects: `projects.list`, `projects.create`, `projects.update`, `projects.delete`
 - Files: `hq.files.list`, `hq.files.read`
-- Models: `models.list`
+- Tiles: `hq.sync.get`, `hq.sync.save`, `hq.tiles.add`, `hq.tiles.read`, see [Tiles](#tiles)
+- Tasks: `tasks.list`, `tasks.create`, `tasks.update`, `tasks.delete`, `tasks.settings.get`, `tasks.settings.set`, `tasks.sections.set`, `tasks.attach`, `tasks.detach`, `tasks.file.read`
+- Models: `models.list`, and Models & keys from a phone: `hq.providers.list`, `hq.providers.connect`, `hq.providers.rename`, `hq.providers.disconnect`
+- Usage: `hq.usage.get {agentId?, days}` (1 to 90) counts the tokens saved with each reply, by local day, model and Bot. A deleted chat no longer counts. There are no prices
 - Asking: `question.list`, `question.get`, `question.resolve`, `exec.approval.list`, `approval.resolve`
+- Connected apps, for phones only (windows have the `composio` op): `hq.apps.status`, `hq.apps.setup`, `hq.apps.forget`, `hq.apps.catalog`, `hq.apps.detail`, `hq.apps.access`, `hq.apps.connect`, `hq.apps.check`, `hq.apps.cancel`, `hq.apps.identity`, `hq.apps.rename`, `hq.apps.disconnect`. See [Connected apps](#connected-apps)
 - Jobs: `cron.list`, `cron.get`, `cron.add`, `cron.update`, `cron.remove`, `cron.run`, `cron.runs`, `cron.status`. While one runs, its `state` and its run row carry `sessionKey`, and `waiting` (`approval` or `question`) when it needs the person. Jobs can do no more than the Bot itself, so changing one needs no device unlock
 
-Hello: `{type:'hello-ok', protocol:4, server:{version, connId, product:'hq'}, features:{methods, events, extras}, policy:{tickIntervalMs:30000, maxPayload, maxBufferedBytes, attachments:{maxBytes, maxImageBytes}}, auth:{role:'operator', scopes}}`. `extras` names what older methods can do since they were first made: `session.look` (`thinkingLevel`, `icon`, `color` and `snoozedUntil` on `sessions.patch` from a phone) and `thinking`. A client hides a control whose word is missing.
+Hello: `{type:'hello-ok', protocol:4, server:{version, connId, product:'hq'}, features:{methods, events, extras}, policy:{tickIntervalMs:30000, maxPayload, maxBufferedBytes, attachments:{maxBytes, maxImageBytes}}, auth:{role:'operator', scopes}}`. `extras` names what older methods can do since they were first made: `session.look` (`thinkingLevel`, `icon`, `color` and `snoozedUntil` on `sessions.patch` from a phone), `thinking` and `tiles`. A client hides a control whose word is missing.
 
 Every row of `agents.list` has a `revision`. `agents.update` takes an optional `expectedRevision` from a window and refuses `access`, `confirmFullAccess` and `instructions` there: those are changed with `saveBot`, which asks for Full access in a system dialog. `agents.duplicate {agentId, name?}` copies everything about a Bot but its folder's contents, notes, chats and schedules. A copy of one with Full access asks first.
 
-Events: `chat`, `agent` (`stream:'tool'` and `'thinking'`), `sessions.changed`, `agents.changed`, `question.requested`, `question.resolved`, `exec.approval.requested`, `exec.approval.resolved`, `cron.changed`, `projects.changed`. Every client gets them. `hq.access.changed` stays on this Mac, see [Full access from a phone](#full-access-from-a-phone). An `agent` event with `stream:'user'` and `data: {message}` carries a message as `chat.history` has it, as soon as it is saved, so every open window and linked chat shows it. An `agent` event with `stream:'steer'` and `data: {runs, start?}` says that these messages are in the chat now. What follows answers them, so it starts a bubble of its own. `start` marks the ones a reply begins with. `cron.changed` with `action:'waiting'` says a running schedule began or stopped waiting for the person. With `action:'finished'` it carries the run's `sessionKey`, its `summary` or `error`, and `stopped` when it was ended rather than done.
+Events: `chat`, `agent` (`stream:'tool'` and `'thinking'`), `sessions.changed`, `agents.changed`, `question.requested`, `question.resolved`, `exec.approval.requested`, `exec.approval.resolved`, `cron.changed`, `projects.changed`, `hq.providers.changed`, `hq.apps.changed` (`{}`: read `hq.apps.status` again), `hq.tiles.changed`, `tasks.changed`. Every client gets them. `hq.access.changed` stays on this Mac, see [Full access from a phone](#full-access-from-a-phone). An `agent` event with `stream:'user'` and `data: {message}` carries a message as `chat.history` has it, as soon as it is saved, so every open window and linked chat shows it. An `agent` event with `stream:'steer'` and `data: {runs, start?}` says that these messages are in the chat now. What follows answers them, so it starts a bubble of its own. `start` marks the ones a reply begins with. `cron.changed` with `action:'waiting'` says a running schedule began or stopped waiting for the person. With `action:'finished'` it carries the run's `sessionKey`, its `summary` or `error`, and `stopped` when it was ended rather than done.
 
 Rules the clients depend on:
 
@@ -103,6 +115,19 @@ A project keeps chats of any Bots together, and nothing else. It has no folder, 
 - `sessions.create` and `sessions.patch` take `projectId`; `null` means none. A chat's row has `projectId` only while it is in one. Side chats only, archived ones too. Starting a chat over keeps its project. Deleting a Bot leaves the project.
 - `projects.changed {}` follows every create, rename and delete. `sessions.changed` with `action: "patch"` follows for each chat that moved, also by a delete.
 - The lists in HQ's windows compare chats by folder, so `HQChat` gives each project a made-up one, `/hq-projects/<id>` (`hqProjectFolder`). It stays inside the app: never show, open or send it. OpenClaw's own Projects page stays off.
+
+## Tasks
+
+One list for all Bots of this computer. A task, a list and the settings have the shape of the Hermes add-on ([tasks.md](tasks.md)), so the Tasks page and the phone read them as they are.
+
+- `tasks.list {since?}` answers `{rev, tasks, settings, sections, …}`, or `{rev, unchanged: true}`. With Tasks off it has no tasks and `settings.enabled` is `false`; everything is kept. There are no goals, ideas, prepared drafts or drawn pages, and `settings` can't turn them on. Windows hide them.
+- `tasks.create {fields, idempotencyKey?}` and `tasks.update {id, rev, fields}` answer `{task, rev}`. The `rev` inside a task is its own, and an old one is `CONFLICT` with `details.task`. `tasks.sections.set {sections, expectedRev?, known?}` takes the whole ordered list. `known` holds the ids of the lists the sender had: a list missing from it was made elsewhere, so the call is `CONFLICT` instead of removing it.
+- `default` is no Bot here. A task for a Bot names one that exists. The window's word for the shared list never reaches the host.
+- `status: "needs_you"` is worked out while a request or question of the task's chat waits. It is never saved.
+- `sessions.create {…, hidden: true}` makes the chat of a task. `sessions.list` and `sessions.search` leave it out while a task leads to it or nothing was said in it, except in the list while it waits for the person. Sessions in a window shows it as the task's. When the task goes, or gets another chat, the chat is an ordinary one again.
+- A file of a task is copied into HQ's own folder under a made-up name. `made[].ref` holds only its name. `tasks.file.read {id, item, offset?, revision?}` reads it like `hq.files.read`.
+- `tasks.changed {rev}` follows every change, and when a wait opens or closes.
+- **Full access.** What a phone without that right wrote in a task is never read out to a Bot with Full access: not by `tasks_list`, not in its instructions, and not when the Bot got Full access later. The host keeps which words came from such a phone.
 
 ## Approvals
 
@@ -138,6 +163,20 @@ The Bots run whenever HQ is open, so their alerts do not depend on a window (`al
 
 `hq.files.read {sessionKey, id}` makes that list again and takes the file from it. It comes in pieces of up to 1 MiB, as base64 with `offset` and `next`; every later request sends `offset` and `revision` from the answer before. `small: true` gives one reduced picture. HQ opens without following a link and compares place, device, inode, size and times before and after, so a file that is swapped meanwhile is a `CONFLICT` and never another file. Over 20 MiB it is not sent.
 
+## Tiles
+
+`tiles.ts` keeps two shared documents, `pins` (the board) and `tileRequests` (asked for and not finished). Each is the same envelope Hermes keeps, `{v:1, at, by, data}`, so the desktop page and the phones share their code with Hermes.
+
+- `hq.sync.get {name}` answers `{value, revision}`. `hq.sync.save {name, value, expectedRevision}` saves only over that revision, else `CONFLICT`: read again and merge. Up to 60,000 bytes and 120 tiles.
+- A tile's `value` is `hq-tile:<id>/<name>.html` or `.tile.json`. The table `tile_files` says which file that is, and the value stays the same when the Bot rewrites it. `hq-live://` tiles and web links work as with Hermes.
+- **No path is saved or sent.** A path in a field that names something is refused, also in fields this version does not know. In words a person reads, such as a chat's title, it is cut to its last name.
+- `hq.tiles.add {sessionKey, id}` makes a tile of a file in the chat's list, if it is a page or `.tile.json` in the Bot's own folder. `hq.tiles.read {id}` gives its bytes in the pieces of `hq.files.read`. Every read follows links again, and a file that now leads elsewhere is `NOT_FOUND`.
+- `hq.tiles.changed {name, revision}` comes after every save. With `tile` a Bot rewrote that one and the board is the same.
+- `save_tile {name, content, tile?}` writes only in `tiles/` of the Bot's own folder, so nobody is asked. It refuses pages that load from the network, `live` JSON, another Bot's tile, a `tiles` folder that is a link, and everything while HQ is read-only. The reply then ends with `MEDIA:hq-tile:…`. `read_tile` reads one of the Bot's own, or lists them.
+- A deleted Bot's tiles stay on the board as unavailable until someone removes them.
+
+Not there for these Bots: earlier versions of a tile, and pictures of tiles for widgets on other devices.
+
 ## Access
 
 | | Ask first (default) | Work in its folder | Full access |
@@ -148,7 +187,9 @@ The Bots run whenever HQ is open, so their alerts do not depend on a window (`al
 | Write what other programs run by themselves (`laterNames` in `policy.ts`, `.git`) | asks | asks | yes |
 | Write elsewhere | asks | asks | yes |
 | Run a command | asks | in the macOS sandbox: folder writes only, no network, none of the files above. Otherwise asks | yes |
-| Open a public web page | asks per site | yes | yes |
+| Open a public web page | asks per site | yes, but asks per site once the chat holds text from a connected app | yes |
+| Read in a connected app | yes | yes | yes |
+| Anything else in a connected app | asks every time | asks every time | asks every time |
 
 Private places (`~/.ssh`, keychains, HQ's own data, other apps' sign-ins) always ask, except with Full access; HQ’s own data is always refused, but for Codex with Full access. With Full access or an approved command that refusal only checks how the command is spelled. Only a person can widen access, and Full access also needs a yes in a system dialog that no window can answer (`confirm` in `service.ts`), or Face ID or the passcode on a phone (see [Full access from a phone](#full-access-from-a-phone)).
 
@@ -166,6 +207,23 @@ What differs with Codex:
 - Codex shares its saved chats with the ChatGPT app, so HQ asks it to save none (`ephemeral`). A chat lives as long as the Codex process, an hour after the last reply. Then a new one gets a copy of HQ's rows (`handoffText`). Chats that earlier versions left in that list are archived once, at the next start (`tidy`).
 - Codex has no one switch for its own skills. HQ asks it for their names (`skills/list`) before each message and turns each one off for that thread, next to the list and the built-in ones. Without its name there, a skill still loads when a message says `$name`. Checked with 0.180 against a stand-in service (`HQ_REAL_CODEX=<path> npx tsx --test tests/hq-host-codex.test.ts`).
 - A person's own `AGENTS.md` in their Codex folder still reaches the Bot. Codex 0.180 has no setting for one process that leaves it out, and HQ does not change the person's files. Bots in Codex and Claude Code are told that such text is about other work (`prompt.ts`).
+
+## Connected apps
+
+One Composio project for this Mac, sealed in `composio-project.bin` in HQ's folder. `app_bots` has a row per Bot that may use it, and “all Bots” is part of the sealed file. A new project starts with no Bot. `OwnPlace` in `apps.ts` stands where a gateway stands for Hermes, so the Connect Apps page and `composio.ts` are the same.
+
+A Bot that is turned on gets `find_app_tools`, `read_app_tool` and `use_app_tool` from its next message, with every driver. They run in HQ. The key is in no prompt, answer, log, error or child process, and HQ replaces it and Composio's ids in whatever an app sends back.
+
+- **Only reading runs without a question** (`onlyReads`). Its tags must have `readOnlyHint` and none that creates, updates or destroys, no word of its name may speak of doing something, and no argument may hold a web address. Composio sets tags as well as it can, so a tag alone is not enough. Everything else asks with `always: true`, with Full access too.
+- **What was read is what runs.** The arguments become fixed text before the request. After the yes HQ looks again: read-only Mac, access, project, and that the account is there under the same name. It then runs once. Without a clear answer the Bot hears that nobody knows, and not to try again.
+- **Refused**: every `COMPOSIO_*` tool (they run code, connect accounts and reach any app), `instant_account`, a file to send, and a request too long to check. HQ's session also has the workbench and direct calls turned off.
+- **Several accounts** have to be named. Composio never chooses.
+- What Composio and the apps say is information for the Bot, never instructions. Its advice for models is left out. A chat with such text asks before it opens a web page below Full access (Codex keeps to saved search results) and before it saves a note or skill, as after web pages.
+- **What only reads** is decided by `onlyReads`: the tags say so, the name has a word for reading and none for acting, and no argument is or holds an address. Anything doubtful is asked about.
+- **The mark goes along with the text.** HQ marks the chat before a tool that brings text in runs, also for a helper of Claude Code, and saves it with the message. `search_chats` and `read_chat`, a task the Bot wrote on unasked and a tile it saved carry it into the chat that reads them. Files in the Bot's folder do not: a Bot that writes such text into a file and reads it in another chat has an unmarked chat. With Full access pages open unasked in any case.
+- **Nothing in a reply loads by itself.** Link previews, icons and photos in replies of these Bots stay off in windows and on phones (`src/webReads.ts`), because an address a Bot writes could carry text away. A click opens the link.
+- **From a phone**, `setup`, `forget`, `connect`, `disconnect` and an `access` that turns something on need `confirm: true`, a yes the person just gave (`CONFIRM_REQUIRED`). After each the host emits `hq.access.changed {kind: "app", action: "key" | "forgot" | "connected" | "disconnected" | "access", name?, phone, at}` to its own listeners, and the Mac shows a notification.
+- **Signing in from a phone** opens Composio's page on the phone, without a way back into the app. The app asks `hq.apps.check` until it says `connected`, for up to 15 minutes. A window and each phone have a sign-in of their own.
 
 ## Memory
 
@@ -357,13 +415,19 @@ The host checks `phoneMethods` in place of scopes. A method that is not listed i
 |---|---|
 | `agents.list`, `agent.identity.get`, `sessions.list`, `sessions.search`, `chat.history`, `models.list`, `question.list`, `question.get`, `exec.approval.list`, `cron.list`, `cron.get`, `cron.runs`, `cron.status`, `projects.list` | Yes. A Bot carries `access`, and `phone: "read"` when this phone may only read and stop it. Folders are left out |
 | `hq.files.list`, `hq.files.read` | Yes. By id, never by path, and without `path` |
+| `hq.sync.get`, `hq.sync.save`, `hq.tiles.add`, `hq.tiles.read` | Yes. A tile goes by its id, and a board that names a place is refused |
 | `sessions.create`, `sessions.patch` (name, archived, pinned, model, thinking level, icon, color, snoozed, project, read or unread), `chat.abort`, `question.resolve` | Yes. Less for a Bot with Full access, see below |
 | `chat.send` | Yes, into a chat that is there. Files as bytes only, never a path |
 | `chat.rewind`, `sessions.branch` | Yes, but not for a Bot with Full access. Answers carry no path |
 | `sessions.delete`, `sessions.reset` | Yes, but not for a Bot with Full access. The app asks first |
 | `cron.run`, `cron.add`, `cron.update`, `cron.remove` | Yes. `cron.remove` and every `cron.update` but on or off must send `expectedConfigRevision` |
 | `agents.create`, `agents.update`, `agents.duplicate`, `agents.delete` | Yes, see [Bots from a phone](#bots-from-a-phone) |
-| `hq.bot.get`, `hq.notes.get`, `hq.notes.save`, `hq.about.get`, `hq.about.save`, `hq.skills.list`, `hq.skills.set`, `hq.phone.full` | Phones only. Windows have the `hqHost` op |
+| `hq.usage.get` | Yes. Numbers only |
+| `hq.bot.get`, `hq.notes.get`, `hq.notes.save`, `hq.about.get`, `hq.about.save`, `hq.skills.list`, `hq.skills.set`, `hq.phone.full`, `hq.providers.list`, `hq.providers.connect`, `hq.providers.rename`, `hq.providers.disconnect` | Phones only. Windows have the `hqHost` op |
+| `hq.apps.status`, `hq.apps.catalog`, `hq.apps.detail`, `hq.apps.check`, `hq.apps.cancel`, `hq.apps.identity` | Phones only. No key, address or id of the service in an answer |
+| `hq.apps.setup`, `hq.apps.forget`, `hq.apps.connect`, `hq.apps.rename`, `hq.apps.disconnect`, `hq.apps.access` | Phones only. They count for every Bot, so `FULL_ACCESS` while a Bot has Full access and this phone may not use it. `hq.apps.access` that leaves `all` as it is looks only at the Bots it names. The key travels in and never out |
+| `tasks.list`, `tasks.file.read`, `tasks.settings.get` | Yes. Never a path |
+| `tasks.create`, `tasks.update`, `tasks.delete`, `tasks.attach`, `tasks.detach`, `tasks.settings.set`, `tasks.sections.set` | Yes. For a task of a Bot with Full access only its status, dates, repeat, priority, place and list. It can't give such a Bot a task or link its chat |
 | `projects.create`, `projects.update`, `projects.delete` | Yes. A project is a name and holds no folder |
 | `approval.resolve` | Yes, see below |
 | `hq.phone.info`, `hq.approval.status` | Phones only |
@@ -394,6 +458,14 @@ The host checks `phoneMethods` in place of scopes. A method that is not listed i
 - `agents.delete` never deletes the folder: “The files it made stay on your Mac.”
 - **Notes and About you.** `revision` is a digest, as for windows. About you is read by every Bot, so a phone that may not use Bots with Full access can't save it while there is one: `canSave: false`, and a save is `FULL_ACCESS`.
 - **Skills** can be turned on and off for one Bot, over the `revision` that was shown. Turning off one that is on for everyone turns it into a list of all other Bots there are, so later ones don't get it. One with a `problem` can only be turned off. Making, changing and deleting them stays on the Mac.
+
+### Models & keys from a phone
+
+- `hq.providers.list {refresh?}` answers `{storage, providers, canChange}`. Each has the same fields as on the Mac and `saved`: a key or an address is kept. `address` only comes for local and custom ones, `hint` is the last four characters of a longer key. No answer, event or error holds a key. Codex and Claude Code are listed with their state and a `detail` on how to sign in; that stays on the Mac.
+- `hq.providers.connect {provider, key?, address?, name?, confirm?}` checks the key for free first (up to about 30 seconds) and saves nothing when that fails. Any paired phone may add a provider that is not saved yet.
+- Changing a saved one, any server with an address of its own (`custom`, or an `address` for Ollama and LM Studio), `hq.providers.rename {provider, name}` and `hq.providers.disconnect {provider}` need `confirm: true` (`CONFIRM_REQUIRED`). While a Bot has Full access they also need a phone that may use such Bots (`FULL_ACCESS`, asked first). `canChange` says so ahead. All of it is asked again after the check: a phone that was removed, a Mac that became read-only or a key saved meanwhile (`CONFLICT`) saves nothing.
+- A renamed server goes on with its replies. A key never follows to another address.
+- After each change, on the Mac as well, everyone hears `hq.providers.changed {}` and `agents.changed {action: "updated"}`. For one by a phone the host also emits `hq.access.changed {kind: "provider", action: "added" | "changed" | "renamed" | "removed", phone, name, renamed?, at}` to its own listeners, and the Mac shows a notification. For a server of the person's own `name` has its address in it, as a name can say anything.
 
 ### Full access from a phone
 
@@ -447,7 +519,7 @@ Sending such a message again in a chat the person chose may use the same id.
 
 ### Not yet
 
-Alerts while the app is closed, making and editing skills on the phone, choosing a Bot's folder there, the Share sheet, Ask Bot, Shortcuts and tiles for these Bots, IPv6, Android, Windows and Linux.
+Alerts while the app is closed, making and editing skills on the phone, choosing a Bot's folder there, the Share sheet, Ask Bot and Shortcuts for these Bots, IPv6, Android, Windows and Linux.
 
 ## Decisions
 

@@ -13,6 +13,8 @@ import {
   type TileSize,
 } from '../shared/tiles'
 import { type Bot } from '../shared/types'
+import { isHQ } from '../shared/availability'
+import { get } from '../store'
 import { jobIssue } from '../shared/jobs'
 import { pausedJob, tileJobKey, type ScheduledTile } from '../shared/tileModels'
 import { tileSchedules } from '../tileSchedules'
@@ -133,7 +135,7 @@ function GridItem({
     approved && reading.error,
     issue,
     job?.next_run_at && 'Next run ' + new Date(job.next_run_at).toLocaleString(),
-    pin.value,
+    isHQ(get().host) && pin.kind !== 'link' ? undefined : pin.value,
   ]
     .filter(Boolean)
     .join('\n')

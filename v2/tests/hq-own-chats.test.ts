@@ -3,24 +3,26 @@ import test from 'node:test'
 import { hqFileList } from '../electron/hqFileList'
 import type { ClawWire } from '../electron/claw/page'
 import type { ProjectInfo } from '../vendor/hermes/gateway-contract.generated'
-import { clawList, hasProjects } from '../src/shared/availability'
+import { canOpenAgent, canOpenWork, clawList, hasProjects } from '../src/shared/availability'
 import { hqCan } from '../src/shared/hqCan'
 import { madeUpFolder, shownFolder } from '../src/shared/hqProjects'
 import { emptyThread, eventIn } from '../src/shared/messages'
 import { projectLabel, savedProjects } from '../src/shared/sessionProjects'
+import { railAvailable } from '../src/shared/rail'
+import { allowsRead } from '../src/shared/readOnly'
 import { ownAgain, turnBoundary } from '../src/shared/sessionTurns'
 import type { DesktopEvent, HostInfo, Message, Thread } from '../src/shared/types'
 
 const host = (more: object) => ({ engine: 'openclaw', ...more }) as HostInfo
 const hq = (projects: boolean) =>
-  host({ harness: 'hq', hqCan: { projects, rewind: false, branch: false, files: false, thinking: false } })
+  host({ harness: 'hq', hqCan: { projects, rewind: false, branch: false, files: false, thinking: false, usage: false, tiles: false } })
 
 test('what these Bots can do is read from their greeting, and an older one offers nothing new', () => {
-  assert.deepEqual(hqCan({ methods: ['chat.send'] }), { projects: false, rewind: false, branch: false, files: false, thinking: false })
-  assert.deepEqual(hqCan(undefined), { projects: false, rewind: false, branch: false, files: false, thinking: false })
+  assert.deepEqual(hqCan({ methods: ['chat.send'] }), { projects: false, rewind: false, branch: false, files: false, tasks: false, thinking: false, usage: false, tiles: false })
+  assert.deepEqual(hqCan(undefined), { projects: false, rewind: false, branch: false, files: false, tasks: false, thinking: false, usage: false, tiles: false })
   assert.deepEqual(
-    hqCan({ methods: ['projects.list', 'chat.rewind', 'sessions.branch', 'hq.files.list'], extras: ['thinking'] }),
-    { projects: true, rewind: true, branch: true, files: true, thinking: true },
+    hqCan({ methods: ['projects.list', 'chat.rewind', 'sessions.branch', 'hq.files.list', 'hq.usage.get', 'hq.sync.save', 'tasks.list'], extras: ['thinking'] }),
+    { projects: true, rewind: true, branch: true, files: true, tasks: true, thinking: true, usage: true, tiles: true },
   )
 })
 
@@ -34,6 +36,20 @@ test('HQ’s own Bots have the Hermes list, and projects only once they can keep
   assert.equal(hasProjects(host({})), false)
   assert.equal(clawList({ engine: 'hermes' } as unknown as HostInfo), false)
   assert.equal(hasProjects({ engine: 'hermes' } as unknown as HostInfo), true)
+})
+
+test('Token Usage and Files open once these Bots have them, and OpenClaw keeps its own', () => {
+  const can = (more: object) => host({ harness: 'hq', hqCan: { ...hqCan(undefined), ...more } })
+  for (const [one, open] of [[can({}), false], [can({ usage: true, files: true }), true]] as const) {
+    assert.equal(canOpenAgent(one, 'system', 'gateway-usage'), open)
+    assert.equal(canOpenWork(one, 'files'), open)
+    assert.equal(railAvailable('usage', one), open)
+    assert.equal(railAvailable('files', one), open)
+  }
+  assert.equal(allowsRead('hqUsage', { profile: 'otto', days: 30 }), true)
+  // Plan limits, bills and the rest of that page belong to other Bots.
+  assert.equal(canOpenAgent(can({ usage: true }), 'system', 'usage'), false)
+  assert.equal(canOpenWork(host({}), 'files'), false)
 })
 
 const id = (n: number) => `0a1b2c3d-0000-4000-8000-00000000000${n}`

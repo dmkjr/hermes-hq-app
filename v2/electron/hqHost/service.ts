@@ -9,6 +9,8 @@ import type { GatewayAccounts } from '../accounts'
 import type { Files } from '../files'
 import type { SecureCipher } from '../privateRecord'
 import { MacCertificate, pinOf, type MacIdentity } from './certificate'
+import { projectFile, type ComposioQuery } from '../composio'
+import { HostApps } from './apps'
 import { BotFiles } from './botFiles'
 import { HQChat } from './chat'
 import { findApp, type AppName } from './cli'
@@ -19,11 +21,15 @@ import { HQHost } from './host'
 import { HostJobs } from './jobs'
 import { PhoneDoor, phonePort, type DoorDeps } from './listener'
 import { fullMethod, skillMethods } from './phoneBots'
+import { providerMethods, providersChanged } from './phoneProviders'
 import { addressesOf, Phones, type ConfirmPhone, type Interfaces } from './phones'
 import { isPrivate, locate, nearSkills, realPlace, realRules, Refusal, visible, within, type Place, type Rules } from './policy'
 import { HostProviders } from './providers'
 import { recallTools } from './recall'
 import { HostSkills } from './skills'
+import { usageMethods } from './usage'
+import { HostTiles } from './tiles'
+import { taskTools } from './taskTools'
 import { hostTools } from './tools'
 import { HostError, type Driver, type DriverRegistry, type HostDeps, type HostListener } from './types'
 import { hostWire } from './wire'
@@ -45,6 +51,8 @@ export type HQHostServiceDeps = {
   trash(folder: string): Promise<void>
   /** Shows a folder in Finder or File Explorer. */
   showItemInFolder(folder: string): void
+  /** Opens a page in this computer's browser. */
+  openExternal?(url: string): Promise<void>
   /** Where other apps say they keep their files. A test looks in its own home folder only. */
   skillEnvironment?(): NodeJS.ProcessEnv
   /** Hears everything the host tells its clients, whether or not a window is open. */
@@ -81,7 +89,7 @@ export type PhoneOptions = {
   linger?: number
 }
 type Confirm = (name: string) => Promise<boolean>
-type Core = { host: HQHost; jobs: HostJobs; skills: HostSkills; files: BotFiles }
+type Core = { host: HQHost; jobs: HostJobs; skills: HostSkills; files: BotFiles; apps: HostApps; tiles: HostTiles }
 
 const lingerMs = 20_000
 const failed = 'HQ couldn’t do that. Try again.'
@@ -113,6 +121,7 @@ export class HQHostService {
   private started = false
   private sources?: HostProviders
   private readonly names = new Map<string, string>()
+  private readonly modelNames = new Map<string, string>()
   /** Folders a person picked in the system's own dialog since HQ opened. */
   private readonly picked = new Set<string>()
   private starting?: Promise<HQHostReply>
@@ -147,6 +156,7 @@ export class HQHostService {
           if (this.door?.here(id)) this.trimDoor(true)
           this.door?.drop(id)
           this.core?.host.forgetPhone(id)
+          this.core?.apps.forgetPhone(id)
         },
         fewer: (talking) => this.trimDoor(talking),
       })
@@ -166,6 +176,7 @@ export class HQHostService {
   /** HQ became read-only: replies end here, with the commands and apps behind them. */
   halt() {
     this.core?.host.stopAll()
+    this.core?.apps.clear()
     // Nobody new gets in, also not with a yes that comes later.
     this.phones?.cancelCodes(true)
     this.door?.changed()
@@ -215,6 +226,14 @@ export class HQHostService {
     const found = files.find(sid, id)
     if (found.agentId !== botID(profile)) throw new HostError('NOT_FOUND', 'This file is no longer in this chat.')
     return { folder: found.folder, path: found.path }
+  }
+  /** The tiles of these Bots, for windows. */
+  get tiles() {
+    return this.on(false).tiles
+  }
+  /** The place of a file on a task. */
+  taskFile(id: string, item: string) {
+    return this.on(false).host.tasks.file(id, item)
   }
   /** Where this Bot works, for reading the paths in its chats. */
   botFolder(profile: string) {
@@ -279,20 +298,24 @@ export class HQHostService {
       models: async (refresh) => {
         const all = await providers.models(refresh)
         this.named(all.map((one) => one.provider))
+        for (const { provider, models } of all) for (const { id, name } of models) this.modelNames.set(provider.id + '/' + id, name)
         return all
       },
       close: () => providers.close(),
     }
     const work = hostTools({ home: deps.home, dataDir: this.dir, env: deps.environment(), platform: this.platform, readOnly: deps.readOnly })
-    const host = new HQHost({
+    const host: HQHost = new HQHost({
       dir: this.dir, folders: deps.folders, version: deps.version, drivers, readOnly: deps.readOnly, log: deps.log, awake: deps.awake, shrink: deps.shrink,
       macName: () => this.mac.name,
       phone: (id) => (this.phones?.has(id) ? this.phones.asHost(id) : undefined),
-      tools: (context) => [...work(context), ...recallTools(context), ...skills.tools(context), ...jobs.tools(context)],
+      tools: (context) => [...work(context), ...recallTools(context), ...skills.tools(context), ...jobs.tools(context), ...apps.tools(context), ...tiles.tools(context), ...taskTools(context, { tasks: host.tasks, store: host.store, now: Date.now, checkWritable: () => this.checkWritable() })],
       skills: (bot) => skills.forBot(bot),
-      copied: (from, to) => skills.copyBot(from, to),
+      copied: (from, to) => {
+        skills.copyBot(from, to)
+        apps.copyBot(from, to)
+      },
     })
-    let jobs: HostJobs, skills: HostSkills
+    let jobs: HostJobs, skills: HostSkills, apps: HostApps, tiles: HostTiles
     const files = new BotFiles({ store: host.store, home: deps.home, dataDir: this.dir, platform: this.platform, shrink: deps.shrink })
     try {
       jobs = new HostJobs({ db: host.store.db, runner: host.runner, readOnly: deps.readOnly })
@@ -300,9 +323,29 @@ export class HQHostService {
         db: host.store.db, dir: this.skillsDir, home: deps.home, platform: this.platform, readOnly: deps.readOnly,
         bots: () => host.bots.list(), trash: deps.trash, reveal: deps.showItemInFolder, env: deps.skillEnvironment ?? deps.environment,
       })
+      apps = new HostApps({
+        db: host.store.db, file: projectFile(this.dir, deps.cipher), bots: () => host.bots.list(), readOnly: deps.readOnly, fetch: deps.fetch,
+        open: async (url) => {
+          if (!deps.openExternal) throw Error('Could not open the sign-in page. Check your default browser.')
+          await deps.openExternal(url)
+        },
+        changed: () => host.runner.emit('hq.apps.changed', {}),
+        told: (what, { id, name }) => host.runner.emit('hq.access.changed', { ...what, kind: 'app', phone: { id, name }, at: (deps.phones?.now ?? Date.now)() }),
+      })
       host.addMethods(jobs.methods)
+      host.addMethods(apps.methods)
       host.addMethods(skillMethods(host, skills))
       host.addMethods(files.methods)
+      host.addMethods(usageMethods({ store: host.store, now: deps.phones?.now ?? Date.now, modelName: (id) => this.modelNames.get(id) }))
+      host.addMethods(providerMethods(providers, {
+        bots: () => host.bots.list(), checkWritable: () => this.checkWritable(), emit: host.runner.emit, now: deps.phones?.now ?? Date.now,
+        named: (list) => void this.named(list),
+      }))
+      tiles = new HostTiles({
+        store: host.store, files, home: deps.home, dataDir: this.dir, platform: this.platform, readOnly: deps.readOnly, emit: host.runner.emit,
+      })
+      host.addMethods(tiles.methods)
+      host.tasks.use(files.forTasks)
       host.addMethods(fullMethod({
         is: (phone) => this.supported().asHost(phone).full, set: (phone, full) => this.setFull(phone, full),
         checkWritable: () => this.checkWritable(), emit: host.runner.emit, now: deps.phones?.now ?? Date.now,
@@ -311,6 +354,8 @@ export class HQHostService {
         if (event !== 'agents.changed' || payload.action !== 'deleted') return
         jobs.removeBot(string(payload.agentId))
         skills.removeBot(string(payload.agentId))
+        apps.removeBot(string(payload.agentId))
+        tiles.removeBot(string(payload.agentId))
       })
       if (deps.events) host.listen(deps.events)
     } catch (error) {
@@ -318,7 +363,7 @@ export class HQHostService {
       void host.close()
       throw error
     }
-    return (this.core = { host, jobs, skills, files })
+    return (this.core = { host, jobs, skills, files, apps, tiles })
   }
   /** Lets replies and schedules run. */
   private begin() {
@@ -566,18 +611,19 @@ export class HQHostService {
       case 'connect': {
         this.checkWritable()
         const provider = q.provider === 'custom' ? 'custom' : providerID(q.provider)
-        return {
-          provider: await this.providers().connect({
-            provider,
-            key: words(q.key, 8192, 'Paste the whole key and nothing else.'),
-            address: words(q.address, 2048, 'Check the address.'),
-            name: words(q.name, 200, 'Choose a shorter name.'),
-          }),
-        }
+        const saved = await this.providers().connect({
+          provider,
+          key: words(q.key, 8192, 'Paste the whole key and nothing else.'),
+          address: words(q.address, 2048, 'Check the address.'),
+          name: words(q.name, 200, 'Choose a shorter name.'),
+        })
+        this.providersChanged()
+        return { provider: saved }
       }
       case 'disconnect':
         this.checkWritable()
         await this.providers().disconnect(providerID(q.provider))
+        this.providersChanged()
         return {}
       case 'start':
         // A second click joins the first.
@@ -635,6 +681,15 @@ export class HQHostService {
       default:
         throw invalid('This action isn’t available for Bots that run in HQ.')
     }
+  }
+
+  /** Phones read their list again. */
+  private providersChanged() {
+    if (this.core) providersChanged(this.core.host.runner.emit)
+  }
+  /** Connect Apps, in a window. */
+  composio(q: ComposioQuery) {
+    return this.on(!['status', 'catalog', 'detail', 'cancel'].includes(q.action)).apps.run(q)
   }
 
   private async status(refresh: boolean): Promise<HQHostStatus> {

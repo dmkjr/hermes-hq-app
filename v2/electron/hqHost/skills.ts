@@ -668,7 +668,7 @@ export class HostSkills {
         if (detail.length > most.shown) throw new Refusal('This is too long for the person to check. Make the skill shorter.')
         const answer = await guard.approve({
           kind: 'tool', title, detail, command: title, always: true,
-          note: context.web?.() ? 'This chat holds text from web pages. Every Bot that has this skill follows what it says from now on.' : skillNote,
+          note: guard.apps?.() ? 'This chat holds text from connected apps. Every Bot that has this skill follows what it says from now on.' : context.web?.() ? 'This chat holds text from web pages. Every Bot that has this skill follows what it says from now on.' : skillNote,
         }, call.signal)
         call.signal.throwIfAborted()
         if (!allowed(answer))

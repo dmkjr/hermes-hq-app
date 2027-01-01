@@ -10,6 +10,7 @@ import { phonePictures } from './phoneRules'
 import { SmallPictures } from './pictures'
 import { lexical, locate, realRules, type Rules } from './policy'
 import type { HostStore, StoredChat } from './store'
+import type { TaskFiles } from './tasks'
 import { HostError, type Fields, type HostFile, type HostMessage, type ShrinkPicture } from './types'
 
 // The files of a chat: what its Bot made or named, and what the person sent. The chat's own rows say which. A phone gets an
@@ -125,6 +126,29 @@ export class BotFiles {
       more: found.length > page.length,
     }
   }
+  /** For Tasks, which keeps lists of files of its own. */
+  readonly forTasks: TaskFiles = {
+    /** Only what a Bot keeps in its own folder can be on a task. */
+    own: (bot, raw) => {
+      const folder = this.deps.store.getBot(bot)?.folder
+      const rules = folder && this.rules(folder)
+      const found = rules && this.place(raw, 'named', rules)
+      if (!rules || !found || found.state === 'missing') throw new HostError('NOT_FOUND', 'This file isn’t in the Bot’s own folder. Put a copy there first.')
+      if (found.state === 'tooLarge') throw large()
+      return { folder: rules.folder, path: found.path, name: basename(found.path), size: found.size }
+    },
+    part: async (path, p, by, still) => {
+      const { offset, revision } = p
+      if ((offset === undefined) !== (revision === undefined) || (offset !== undefined && (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0 || typeof revision !== 'string')))
+        throw invalid('This part of the file can’t be opened. Open the file again.')
+      const start = (offset as number | undefined) ?? 0
+      const got = await this.bytes(path, start, limits.piece, revision as string | undefined)
+      by?.here()
+      if (still() !== path) throw changed()
+      const next = start + got.data.length
+      return { size: got.size, revision: got.revision, offset: start, data: got.data.toString('base64'), next: next < got.size ? next : null }
+    },
+  }
   /** The real place of a file that this chat has now. */
   find(sid: string, id: string) {
     const file = this.inChat(this.chat(sid)).find((one) => one.id === id)
@@ -161,7 +185,7 @@ export class BotFiles {
   }
 
   /** Reads one ordinary file at exactly this place. A link that appears meanwhile, or another file, ends it. */
-  private async bytes(path: string, start: number, most: number, expected?: string) {
+  async bytes(path: string, start: number, most: number, expected?: string) {
     const before = await lookAt(path)
     if (!before?.isFile()) throw gone()
     if (before.size > limits.file) throw large()

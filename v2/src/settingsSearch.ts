@@ -2,7 +2,7 @@ import { macOrWindows } from './shared/computer'
 import { uiText } from './shared/localization'
 import {categories as notificationCategories} from './shared/notifications'
 import { agentResults, categories, knownFields, fieldLabel, matchWords, pages, settingsPageLabels, words } from './shared/agent'
-import { canOpenAgent, canOpenPreference, canUseMicrophone, clawLook, isHQ, isOpenClaw, isRemote } from './shared/availability'
+import { canOpenAgent, canOpenPreference, canOpenWork, canUseMicrophone, clawLook, isHQ, isOpenClaw, isRemote } from './shared/availability'
 import { paymentsAvailable } from './shared/payments'
 import { clawSearchText, clawSections, type ClawSection } from './shared/clawSections'
 import type { HostInfo } from './shared/types'
@@ -450,7 +450,7 @@ type ConfigurationResult = {
   /** Opens Edit Bot instead of a page. */
   edit?: true
   /** Opens a page of More. */
-  work?: 'memory' | 'skills'
+  work?: 'memory' | 'skills' | 'tiles'
   section: 'HQ' | 'OpenClaw' | 'Interactive setup' | 'Hermes' | 'Advanced settings' | 'Settings' | 'Chat'
 }
 
@@ -458,10 +458,12 @@ export function fieldRoute(query: string): ConfigurationResult['route'] {
   return { page: 'settings', query: query || undefined }
 }
 
-/** What Memory and Skills hold when HQ runs the Bots. */
-export const hqWork: Record<'memory' | 'skills', { detail: string; aliases: string }> = {
+/** What Files, Memory and Skills hold when HQ runs the Bots. */
+export const hqWork: Record<'files' | 'memory' | 'skills' | 'tiles', { detail: string; aliases: string }> = {
+  files: { detail: 'What your Bots made, and what you sent them', aliases: 'documents pictures attachments made downloads' },
   memory: { detail: 'What your Bots remember, and what they know about you', aliases: 'notes remember forget about you facts' },
   skills: { detail: 'Steps your Bots follow when a task calls for them', aliases: 'instructions abilities add install new SKILL.md Claude Code Codex' },
+  tiles: { detail: 'Pages your Bots make for you, on one board', aliases: 'dashboard widgets board live data' },
 }
 export function configurationResults(query: string, host?: HostInfo, fields?: FieldInfo[]) {
   const matches: ConfigurationResult[] = []
@@ -471,10 +473,13 @@ export function configurationResults(query: string, host?: HostInfo, fields?: Fi
       matches.push({ section: 'HQ', name: 'Models & keys', detail: 'What runs your Bots', route: { page: 'model' } })
     if (matchWords(uiText('What it may do') + ' ' + uiText('Bot instructions') + ' What it may do permissions access approvals ask first full access folder instructions personality', query))
       matches.push({ section: 'HQ', name: 'Edit Bot', detail: 'Instructions, folder and what it may do', route: { page: 'profile' }, edit: true })
-    for (const work of ['memory', 'skills'] as const) {
+    if (canOpenAgent(host, 'system', 'gateway-usage') && matchWords(uiText('Token Usage') + ' Token Usage history replies statistics how much', query))
+      matches.push({ section: 'HQ', name: 'Token Usage', detail: 'Tokens your Bots used', route: { page: 'system', query: 'gateway-usage' } })
+    for (const work of ['memory', 'skills', 'tiles'] as const) {
+      if (!canOpenWork(host, work)) continue
       const name = destinations[work].label
       if (matchWords([uiText(name), name, hqWork[work].aliases].join(' '), query))
-        matches.push({ section: 'HQ', name, detail: hqWork[work].detail, route: { page: work === 'memory' ? 'memory' : 'extensions' }, work })
+        matches.push({ section: 'HQ', name, detail: hqWork[work].detail, route: { page: work === 'skills' ? 'extensions' : 'memory' }, work })
     }
     return matches
   }

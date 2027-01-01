@@ -27,6 +27,8 @@ export type PromptInput = {
   about?: string
   /** The names and descriptions of its skills. */
   skills?: string
+  /** About the shared list of tasks, when the Bot can use it. */
+  tasks?: string
   folder: string
   access: HQAccess
   /** It runs in Codex or Claude Code, which may bring instructions of the person's own along. */
@@ -69,6 +71,11 @@ export function botInstructions(q: PromptInput): string {
     q.skills
       ? '# Your skills\nA skill is a set of instructions for one kind of work. When a task fits one, call use_skill with its name before you start.\n\n' + q.skills
       : '',
+    '# Tiles\nThe person has a Tiles page for things they want to see at a glance. When asked for a tile, call save_tile with one self-contained page or tile JSON. ' +
+      'Load nothing from the network. Fill any size from 160×160 to 800×600, light and dark. Use only real data; never invent a value, say what is missing. ' +
+      'To change a tile, call read_tile, then save_tile with the same tile. If it should stay current, make a schedule that does this. ' +
+      'End your reply with the MEDIA line save_tile gave you.',
+    q.tasks ? '# Tasks\n' + q.tasks : '',
     `# Your folder\n${q.folder}\nRelative paths start here. Files the person attaches are saved inside it, under .hq/attachments.`,
     q.app
       ? '# Text that is not for you\nThis person also uses Codex or Claude Code for other work. Text from their own instruction files for those apps, such as AGENTS.md or CLAUDE.md in their home folder, can reach you as well. ' +

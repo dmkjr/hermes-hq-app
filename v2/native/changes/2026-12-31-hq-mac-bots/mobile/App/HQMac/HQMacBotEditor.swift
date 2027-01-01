@@ -78,6 +78,13 @@ final class HQMacBotEditorModel {
         }
     }
 
+    /// A provider was added or removed: its models come and go while the page is open.
+    func readModels() async {
+        guard state == .ready, let now = try? await mac.models() else { return }
+        models = now
+        if isNew, model.isEmpty, let first = now.first { model = first.id }
+    }
+
     private func show(_ bot: HQMacBot, keeping mine: HQMacBotChange) {
         loaded = bot
         name = mine.name ?? bot.name
@@ -310,10 +317,13 @@ final class HQMacBotEditorController: UIHostingController<HQScaledRoot<HQMacBotE
     }
 
     private func chooseModel() {
-        let page = UIHostingController(rootView: HQScaledRoot(HQMacModelList(model: model) { [weak self] in
+        let page = UIHostingController(rootView: HQScaledRoot(HQMacModelList(model: model, done: { [weak self] in
             guard let self else { return }
             self.navigationController?.popToViewController(self, animated: true)
-        }))
+        }, addProvider: { [weak self] in
+            guard let self else { return }
+            self.navigationController?.pushViewController(HQMacProviderPages.list(model.mac, startAdding: true), animated: true)
+        })))
         page.title = hqText("Model")
         page.navigationItem.largeTitleDisplayMode = .never
         navigationController?.pushViewController(page, animated: true)
@@ -379,7 +389,7 @@ struct HQMacBotEditorView: View {
                         SettingsChevron()
                     }.contentShape(Rectangle())
                 }
-                .disabled(model.models.isEmpty)
+                .disabled(model.models.isEmpty && !model.mac.canAddProviders)
                 .accessibilityIdentifier("hq-bot.model")
                 if !model.levels.isEmpty {
                     Picker(hqText("Thinking level"), selection: $model.thinking) {
@@ -488,6 +498,7 @@ enum HQMacThinking {
 struct HQMacModelList: View {
     @Bindable var model: HQMacBotEditorModel
     var done: () -> Void
+    var addProvider: () -> Void = {}
     @State private var query = ""
 
     private var groups: [(id: String, name: String, models: [HQMacModel])] {
@@ -523,11 +534,21 @@ struct HQMacModelList: View {
                     }
                 } header: { HQSectionLabel { Text(group.name) } }
             }
+            if query.isEmpty, model.mac.canAddProviders {
+                Section {
+                    Button(action: addProvider) { Label(hqText("Add Provider…"), systemImage: "plus") }.accessibilityIdentifier("hq-bot.add-provider")
+                }
+            }
+        }
+        .task {
+            let news = model.mac.client.events(matching: [OpenClawGatewayClient.providersChanged])
+            await model.readModels()
+            for await _ in news { await model.readModels() }
         }
         .listStyle(.insetGrouped)
         .hqGroupedPage()
         .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .automatic), prompt: Text(hqText("Search models")))
-        .overlay { if groups.isEmpty { ContentUnavailableView.search(text: query) } }
+        .overlay { if groups.isEmpty, !query.isEmpty { ContentUnavailableView.search(text: query) } }
     }
 }
 

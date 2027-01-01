@@ -29,6 +29,7 @@ function chat() {
   const session = resume ?? after('--session-id') ?? 'none'
   const saved = join(dir, session + '.session')
   log({ start: { args, cwd: process.cwd(), pid: process.pid, resume } })
+  if (process.env.FAKE_TELL) log({ environment: process.env })
   const send = (value) => process.stdout.write(JSON.stringify({ session_id: session, ...value }) + '\n')
   if (resume && !existsSync(saved)) {
     send({

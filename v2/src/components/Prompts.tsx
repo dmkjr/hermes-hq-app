@@ -67,6 +67,9 @@ import { load } from '../lazy'
 const ConnectionCard = lazy(() => load.connectionCard().then((m) => ({ default: m.ConnectionCard })))
 const DeviceRequest = lazy(() => load.deviceRequest().then((m) => ({ default: m.DeviceRequest })))
 
+/** What an app is about to do is read like a letter, not like a command. */
+const appAsk = 'Use a connected app'
+
 /** Counts down in place. The clock time stays in the tooltip. */
 function Expiry({ at }: { at: number }) {
   const [now, tick] = useState(Date.now)
@@ -595,7 +598,7 @@ function Request({ q, t, chatKey, dictating, onCall, listed, host }: PromptProps
       {approval && <ApprovalFacts card={q.approval} />}
       {schedule && q.detail && <JobText key={reviewKey} text={q.detail} />}
       {!clarify && !schedule && !repeatsHost && q.detail && q.detail !== q.title && q.detail !== q.site && (
-        <RequestText key={reviewKey} text={skill ? skillRequest(q.detail) : q.detail} whole={!!hq && approval} words={skill} />
+        <RequestText key={reviewKey} text={skill ? skillRequest(q.detail) : q.detail} whole={!!hq && approval} words={skill || (!!hq && approval && q.title === appAsk)} />
       )}
       {q.notes?.map(([words, ...names]) => (
         <small className="prompt-note" key={words}>

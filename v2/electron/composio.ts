@@ -3,11 +3,12 @@ import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { PrivateRecord, type SecureCipher } from './privateRecord'
 import { ComposioApi, aliasName, isProject, plausibleKey, type Project } from './composioApi'
-import { changed, ComposioGateway, GrantError, safeGrantError, type GatewayRecord, type Grant, type GrantKind } from './composioGateway'
+import { changed, GrantError, safeGrantError, type GatewayRecord, type Grant, type GrantKind, type ComposioPlace } from './composioGateway'
 import { openAuthorizationPage } from './authorizationPage'
+import { HostError } from './hqHost/types'
 import { record, string } from '../src/shared/identity'
 type Ticket = { ticket: string; host: string }
-type State = {
+export type State = {
   revision: string
   configured: boolean
   linked: boolean
@@ -17,9 +18,9 @@ type State = {
   grants: Grant[]
 }
 type Catalog = Awaited<ReturnType<ComposioApi['catalog']>>
-type Detail = Awaited<ReturnType<ComposioApi['detail']>> & { revision: string }
-type Result = { state?: State; catalog?: Catalog; details?: Detail; flow?: Ticket; message?: string }
-type Query =
+export type AppDetail = Awaited<ReturnType<ComposioApi['detail']>> & { revision: string }
+type Result = { state?: State; catalog?: Catalog; details?: AppDetail; flow?: Ticket; message?: string }
+export type ComposioQuery =
   | { action: 'status' }
   | { action: 'cancel'; ticket: string }
   | ({ revision: string } & (
@@ -36,7 +37,7 @@ type Query =
       | { action: 'open'; ticket: string; host: string }
       | { action: 'check'; ticket: string }
     ))
-export type ComposioOps = { composio: [Query, Result] }
+export type ComposioOps = { composio: [ComposioQuery, Result] }
 export const projectFile = (root: string, cipher: SecureCipher) =>
   new PrivateRecord(join(root, 'composio-project.bin'), cipher, isProject)
 type Link = Awaited<ReturnType<ComposioApi['link']>> & {
@@ -50,6 +51,13 @@ function matches(p: Project | undefined, g: GatewayRecord): p is Project {
     !!p && p.identity === g.identity && p.userId === g.shared?.userId && p.sessionId === g.shared.sessionId
   )
 }
+/** What HQ says of a project that a gateway shares between computers. HQ's own Bots have it to themselves. */
+const words = {
+  link: 'Connect the gateway’s project on this Mac first.',
+  forgot: 'Forgot the key on this Mac. Bot access and connected apps are unchanged.',
+  access: 'Bot access verified. Start a new chat to use the updated tools.',
+}
+export type ComposioWords = typeof words
 const BULK_LIMIT = 479
 const keyRemains = 'The Composio key remains in Vault & keys.'
 const keyUnknown = 'The Composio key could not be checked. Check Vault & keys.'
@@ -98,8 +106,15 @@ function bulkFailure(items: BulkItem[], isLimited: boolean) {
 export class Composio {
   private busy = false
   private epoch = 0
-  private link?: Link
+  /** One sign-in for each caller: '' is a window, anything else the id of a phone. */
+  private links = new Map<string, Link>()
   private stopCallback?: () => void
+  /** Ends the sign-in of one caller, or every one. */
+  private drop(caller?: string) {
+    if (!caller) this.stopCallback?.()
+    if (caller === undefined) this.links.clear()
+    else this.links.delete(caller)
+  }
   private async callback() {
     this.stopCallback?.()
     const path = '/composio/' + randomUUID()
@@ -128,17 +143,30 @@ export class Composio {
     }
   }
   constructor(
-    private gateway: ComposioGateway,
+    private gateway: ComposioPlace,
     private api: ComposioApi,
     private file: Pick<PrivateRecord<Project>, 'read' | 'write' | 'clear' | 'check'>,
     private approve: () => Promise<void>,
     private open: (url: string) => Promise<void>,
     private writable: () => boolean,
-  ) {}
+    /** For HQ's own Bots: who they are to Composio, and what is true for them. */
+    private own?: { user(): string; words: ComposioWords },
+  ) {
+    this.words = own?.words ?? words
+  }
+  private words: ComposioWords
   clear() {
-    this.stopCallback?.()
-    this.link = undefined
+    this.drop()
     this.epoch++
+  }
+  /** A phone was removed, or stopped waiting. */
+  leave(caller: string) {
+    this.drop(caller)
+  }
+  /** Where a phone signs in. A window never gets the address: this computer opens it there. */
+  page(caller: string, ticket: string) {
+    const link = this.links.get(caller)
+    if (link?.ticket === ticket) return { url: link.page.url, expiresAt: link.expires }
   }
   private async state(g: GatewayRecord, stored: Project | undefined): Promise<State> {
     const grants = g.shared ? await this.gateway.access(g) : []
@@ -175,9 +203,9 @@ export class Composio {
       this.busy = false
     }
   }
-  async run(q: Query): Promise<Result> {
+  async run(q: ComposioQuery, caller = '', still?: () => void): Promise<Result> {
     if (q.action === 'cancel') {
-      if (this.link?.ticket === q.ticket) { this.stopCallback?.(); this.link = undefined }
+      if (this.links.get(caller)?.ticket === q.ticket) this.drop(caller)
       return {}
     }
     const reading = ['status', 'catalog', 'detail'].includes(q.action)
@@ -186,6 +214,7 @@ export class Composio {
     const epoch = this.epoch
     const guard = () => {
       if (epoch !== this.epoch || (!reading && !this.writable())) throw Error(changed)
+      still?.()
     }
     const secrets = [typeof (q as { key?: unknown }).key === 'string' ? (q as { key: string }).key.trim() : '']
     try {
@@ -218,7 +247,7 @@ export class Composio {
         }
         if (!plausibleKey(key) || label.includes(key))
           throw Error('Enter a valid Composio key and a separate project name.')
-        const verified = await this.api.verify(key, g.shared, matches(stored, g) && stored.multi)
+        const verified = await this.api.verify(key, g.shared, matches(stored, g) && stored.multi, this.own?.user())
         await verify()
         const project: Project = {
           ...verified,
@@ -231,8 +260,7 @@ export class Composio {
         guard()
         const previous = matches(stored, g) && stored.key !== key ? stored.key : ''
         this.file.write(project)
-        this.stopCallback?.()
-        this.link = undefined
+        this.drop()
         // A replaced key also has to reach the Bots that were using the old one.
         const failed: string[] = []
         for (const grant of previous ? current.grants : []) {
@@ -246,9 +274,8 @@ export class Composio {
       }
       if (q.action === 'forget') {
         this.file.clear()
-        this.stopCallback?.()
-        this.link = undefined
-        return { message: 'Forgot the key on this Mac. Bot access and connected apps are unchanged.' }
+        this.drop()
+        return { message: this.words.forgot }
       }
       if (q.action === 'unlink') {
         if (!g.shared || g.shared.allBots || current.grants.some((t) => t.state !== 'off'))
@@ -258,11 +285,10 @@ export class Composio {
         if (reviewed.revision !== current.revision) throw Error(changed)
         await this.gateway.write(g)
         this.file.clear()
-        this.stopCallback?.()
-        this.link = undefined
+        this.drop()
         return { message: 'Project unlinked. The accounts remain in your Composio dashboard.' }
       }
-      if (!matches(stored, g)) throw Error('Connect the gateway’s project on this Mac first.')
+      if (!matches(stored, g)) throw Error(this.words.link)
       const p = stored
       if (q.action === 'access') {
         const changes = Object.entries(record(q.changes))
@@ -323,7 +349,7 @@ export class Composio {
           if (!g.shared!.allBots) await this.gateway.write(g, { ...g.shared!, allBots: true })
           this.file.write({ ...p, allBots: true })
         }
-        return { message: 'Bot access verified. Start a new chat to use the updated tools.' }
+        return { message: this.words.access }
       }
       if (q.action === 'catalog') {
         const catalog = await this.api.catalog(p, q.search, q.cursor, q.connected)
@@ -356,7 +382,7 @@ export class Composio {
         }
       }
       if (q.action === 'open' || q.action === 'check') {
-        const f = this.link
+        const f = this.links.get(caller)
         if (!f || f.ticket !== q.ticket || f.revision !== current.revision || f.expires <= Date.now())
           throw Error('The sign-in expired. Check connected accounts.')
         const flow = { ticket: f.ticket, host: f.page.host }
@@ -368,8 +394,7 @@ export class Composio {
         const read = await detail(f.slug)
         if (!read.details.accounts.some((a) => read.ids.get(a.id) === f.account && a.status === 'ACTIVE'))
           return { flow, message: 'Waiting for this account to connect.' }
-        this.stopCallback?.()
-        this.link = undefined
+        this.drop(caller)
         return { details: read.details, message: 'Account connected.' }
       }
       const { ids, details } = await detail(q.slug)
@@ -392,21 +417,24 @@ export class Composio {
         if (details.accounts.some((a) => a.status === 'ACTIVE') && (!p.multi || !alias))
           throw Error('Choose a new account name or disconnect the current account first.')
         if (!p.multi && alias) throw Error('This session only supports one account per app.')
-        const callback = await this.callback().catch(() => undefined)
+        this.drop(caller)
+        // A phone can't come back to a page on this computer.
+        const callback = caller ? undefined : await this.callback().catch(() => undefined)
         guard()
         const link = await this.api.link(p, q.slug, alias, callback).catch(error => {
-          this.stopCallback?.()
+          if (!caller) this.stopCallback?.()
           throw error
         })
         guard()
         const ticket = randomUUID()
-        this.link = {
+        const entry = {
           ...link,
           ticket,
           slug: q.slug,
           expires: Date.now() + 15 * 60000,
           revision: current.revision,
         }
+        this.links.set(caller, entry)
         return { flow: { ticket, host: link.page.host } }
       }
       const account = ids.get(q.id)
@@ -423,6 +451,8 @@ export class Composio {
         details: next,
       }
     } catch (error) {
+      // A phone that was removed, or a Bot it may not change, has a sentence of its own.
+      if (error instanceof HostError) throw error
       throw Error(safeGrantError(error, secrets, 479))
     } finally {
       if (!reading) this.busy = false

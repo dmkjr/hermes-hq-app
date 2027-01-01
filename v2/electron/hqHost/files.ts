@@ -1,4 +1,5 @@
 import { lstat } from 'node:fs/promises'
+import { hqTile } from '../../src/shared/hqTile'
 import type { FilePreview } from '../../src/shared/types'
 import type { Files } from '../files'
 import type { HQChat } from './chat'
@@ -6,7 +7,7 @@ import type { HQHostService } from './service'
 
 export type HQFileRequest = { profile: string; sid: string; /** As the chat writes it, or `id` from the chat's list of files. */ path?: string; id?: string; action: 'preview' | 'reveal' }
 type Deps = {
-  bots: Pick<HQHostService, 'file' | 'botFolder' | 'chatFile'>
+  bots: Pick<HQHostService, 'file' | 'botFolder' | 'chatFile' | 'tiles'>
   chat: Pick<HQChat, 'mentions'>
   files: Pick<Files, 'inspectTile'>
   reveal(path: string): void
@@ -26,8 +27,9 @@ export async function hqFile(q: HQFileRequest, { bots, chat, files, reveal }: De
   const named = q.id ?? q.path
   if ([q.profile, q.sid, named].some((value) => typeof value !== 'string' || !value) || named!.length > 4096 ||
       (q.action !== 'preview' && q.action !== 'reveal')) throw Error(unnamed)
-  if (q.id === undefined && !(await chat.mentions(q.profile, q.sid, named!, bots.botFolder(q.profile)))) throw Error(unnamed)
-  const find = () => (q.id === undefined ? bots.file(q.profile, named!) : bots.chatFile(q.profile, q.sid, q.id))
+  const tile = q.id === undefined && !!hqTile(named)
+  if (q.id === undefined && !(await chat.mentions(q.profile, q.sid, named!, tile ? '' : bots.botFolder(q.profile)))) throw Error(unnamed)
+  const find = () => (tile ? bots.tiles.file(q.profile, named!) : q.id === undefined ? bots.file(q.profile, named!) : bots.chatFile(q.profile, q.sid, q.id))
   const { path, folder } = find()
   const before = await same(path)
   if (q.action === 'reveal') return reveal(path) as undefined

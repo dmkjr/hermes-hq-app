@@ -91,7 +91,7 @@ class Recent {
  * the host decides what a phone may do.
  */
 /** What makes a Bot answer or fills the disk. A copy of a chat has a copy of each of its files. */
-const sends = ['chat.send', 'chat.rewind', 'sessions.branch']
+const sends = ['chat.send', 'chat.rewind', 'sessions.branch', 'tasks.attach']
 
 export class PhoneDoor {
   private readonly limits: typeof doorLimits

@@ -302,5 +302,7 @@ export const openClawOperations = new Set<keyof Ops>([
 const openClawOnly: (keyof Ops)[] = [
   'clawUpdates', 'clawTheme', 'clawSide', 'clawAsk', 'clawFrame', 'clawLive',
 ]
-export const hqOperations = new Set<keyof Ops>([...[...openClawOperations].filter((key) => !openClawOnly.includes(key)), 'hqFile', 'hqFiles', 'waitingChats',
-  'branch', 'createProject', 'moveProjectChat'])
+export const hqOperations = new Set<keyof Ops>([...[...openClawOperations].filter((key) => !openClawOnly.includes(key)), 'hqFile', 'hqFiles', 'hqUsage', 'waitingChats',
+  'branch', 'createProject', 'moveProjectChat', 'composio', 'tiles', 'tilePreview', 'tileWork', 'tileSnapshot', 'tileWindow',
+  'tasks', 'taskCreate', 'taskUpdate', 'taskChange', 'taskListCreate', 'taskReminders', 'taskPage', 'taskChat', 'taskChatIndex', 'taskDocument',
+  'discardTaskEdit', 'reminderSchedule', 'combinedTaskSources', 'combinedTaskRead', 'combinedTaskOpen', 'combinedTaskClose'])

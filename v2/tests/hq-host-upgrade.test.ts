@@ -50,8 +50,8 @@ for (const version of versions)
     const bot = store.getBot('otto')!
     assert.deepEqual([bot.name, bot.instructions, bot.access, bot.revision, bot.memory, bot.model?.effort], ['Otto', 'Water the plants.', 'folder', 3, '- Likes tea', 'high'])
     const chat = store.getChat(side)!
-    assert.deepEqual([chat.sessionId, chat.label, chat.model, chat.pinned, chat.extra, chat.count, chat.resets, chat.summary, chat.project, chat.namedBy],
-      ['s2', 'Garden', 'openai/other', true, { icon: 'leaf' }, 2, 1, 'About peas', '', version > 3 ? 'phone-1' : ''])
+    assert.deepEqual([chat.sessionId, chat.label, chat.model, chat.pinned, chat.extra, chat.count, chat.resets, chat.summary, chat.project, chat.namedBy, chat.hidden],
+      ['s2', 'Garden', 'openai/other', true, { icon: 'leaf' }, 2, 1, 'About peas', version > 4 ? 'p-1' : '', version > 3 ? 'phone-1' : '', false])
     assert.deepEqual(store.messages(side).map((row) => [row.id, row.text]), [['m-1', 'What first?'], ['m-2', 'Peas']])
     assert.deepEqual(['r1', 'r2'].map((run) => [store.getRun(run)!.state, store.getRun(run)!.heard, store.getRun(run)!.phone]),
       [['done', true, ''], ['waiting', false, version > 2 ? 'phone-1' : '']])
@@ -93,13 +93,13 @@ for (const version of versions)
     const { dir, path } = folder(t)
     const db = writeOldHost(path, version)
     // The last step stumbles over this one.
-    db.exec('CREATE INDEX chats_project ON chats(bot)')
+    db.exec('CREATE INDEX tasks_chat ON chats(bot)')
     db.close()
     const before = everything(path)
     for (let i = 0; i < 2; i++) assert.throws(() => new HostStore(dir), damaged)
     assert.deepEqual(everything(path), before)
     const open = new DatabaseSync(path)
-    open.exec('DROP INDEX chats_project')
+    open.exec('DROP INDEX tasks_chat')
     open.close()
     const store = new HostStore(dir)
     assert.equal(store.getChat(side)?.label, 'Garden')

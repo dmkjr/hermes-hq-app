@@ -40,6 +40,8 @@ export type Grant = {
   state: 'on' | 'off' | 'disabled' | 'conflict' | 'unavailable'
   revision: string
 }
+/** Where a project is shared and Bots get access to it. */
+export type ComposioPlace = Pick<ComposioGateway, 'token' | 'gateway' | 'write' | 'access' | 'importKey' | 'replaceKey' | 'apply'>
 export class ComposioGateway {
   private salt = randomBytes(32)
   constructor(

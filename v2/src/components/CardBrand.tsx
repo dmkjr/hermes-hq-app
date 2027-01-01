@@ -15,7 +15,7 @@ import {
   type LucideIcon,
 } from 'lucide-react'
 import type { AppBrand, AppKind } from '../shared/appBrand'
-import { useHQ } from '../store'
+import { useWebReads } from '../webReads'
 import { Brand, brandFor } from './Brand'
 
 // Colours of the system's own kinds of app, as on iPhone. They are artwork, so they don't follow the theme.
@@ -36,7 +36,7 @@ const kinds: Record<AppKind, [LucideIcon, string]> = {
 
 /** An app HQ has no logo for shows the icon of its own site, as link previews do. */
 function SiteMark({ site, icon: Icon }: { site?: string; icon: LucideIcon }) {
-  const enabled = useHQ((s) => s.prefs.linkPreviews)
+  const enabled = useWebReads()
   const [found, show] = useState<{ site: string; icon?: string }>()
   useEffect(() => {
     if (!site || !enabled) return

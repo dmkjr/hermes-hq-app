@@ -1,6 +1,8 @@
 import { errorWords } from './shared/errorWords'
 import { create } from 'zustand'
+import { isHQ } from './shared/availability'
 import { errorText, keyFor } from './shared/identity'
+import { hqTile } from './shared/hqTile'
 import { uiText } from './shared/localization'
 import { emptyThread } from './shared/messages'
 import {
@@ -59,7 +61,7 @@ type Ask = Pick<TileWorkItem, 'profile' | 'kind' | 'page' | 'size' | 'sourceKey'
 /** Asks the Bot in a new chat of its own. The chat on screen, its draft and its files stay as they are. */
 export async function makeTile({ prompt, maker, favoritePage, ...ask }: Ask) {
   const { status, host, bots } = get()
-  if (host?.readOnly) throw Error('This gateway is read-only.')
+  if (host?.readOnly) throw Error(isHQ(host) ? uiText('HQ is read-only on this Mac. Allow changes in Gateways first.') : 'This gateway is read-only.')
   if (status !== 'online') throw Error(uiText('Reconnect before sending.'))
   if (!bots.some((b) => b.id === ask.profile && !b.members)) throw Error('Choose an available Bot.')
   const id = crypto.randomUUID()
@@ -380,7 +382,26 @@ function watch() {
   }
   stopTimer ??= startVisibleInterval(pollMakers, 12_000, { runOnVisible: true })
 }
+/** Another window, a phone or a Bot changed the board or the page of one of its tiles. */
+let telling: number | undefined
+const retold = new Set<string>()
+async function changedElsewhere() {
+  telling = undefined
+  const tiles = [...retold]
+  retold.clear()
+  drawAgain()
+  if (!tiles.length) return
+  // An opened tile is not part of the board on screen.
+  const board = await window.hq.call('tiles', { action: 'list' }).catch(() => undefined)
+  for (const pin of board?.pins ?? [])
+    if (tiles.includes(hqTile(pin.value)?.id ?? '')) document.dispatchEvent(new CustomEvent('hq-tile-refresh', { detail: pin.id }))
+}
 if (typeof window !== 'undefined') {
+  window.addEventListener('hq.tiles.changed', (event) => {
+    const { tile } = (event as CustomEvent<{ tile?: string }>).detail
+    if (tile) retold.add(tile)
+    telling ??= window.setTimeout(() => void changedElsewhere(), 250)
+  })
   subscribeTiles(watch)
   watch()
   useHQ.subscribe((s, old) => {

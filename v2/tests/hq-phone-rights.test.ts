@@ -6,14 +6,20 @@ import test, { type TestContext } from 'node:test'
 import { HQChat } from '../electron/hqHost/chat'
 import { HQHost } from '../electron/hqHost/host'
 import { BotFiles } from '../electron/hqHost/botFiles'
+import { HostApps } from '../electron/hqHost/apps'
 import { HostJobs } from '../electron/hqHost/jobs'
 import { fullMethod, skillMethods } from '../electron/hqHost/phoneBots'
 import { phoneEvents, phoneMethods, phoneOnly } from '../electron/hqHost/phoneRules'
+import { providerMethods } from '../electron/hqHost/phoneProviders'
+import { HostProviders } from '../electron/hqHost/providers'
+import { usageMethods } from '../electron/hqHost/usage'
 import { HostSkills } from '../electron/hqHost/skills'
+import { HostTiles } from '../electron/hqHost/tiles'
 import { HostError, type ApprovalAnswer, type ApprovalAsk, type Driver, type DriverEnd, type Fields, type HostPhone, type Principal, type RunInput } from '../electron/hqHost/types'
 import { hostWire, localPrincipal } from '../electron/hqHost/wire'
 import { promptReview } from '../src/shared/questions'
 import type { DesktopEvent, Question } from '../src/shared/types'
+import { plainCipher } from './support/fake-phone'
 
 const main = 'agent:otto:main'
 const side = 'agent:otto:hq-side'
@@ -60,7 +66,17 @@ function setup(t: TestContext) {
   host.addMethods(jobs.methods)
   t.after(() => jobs.close())
   host.addMethods(skillMethods(host, new HostSkills({ db: host.store.db, dir: join(root, 'Skills'), home: root, bots: () => host.bots.list(), trash: async () => {}, reveal: () => {} })))
-  host.addMethods(new BotFiles({ store: host.store, home: root, dataDir: join(root, 'data'), platform: 'darwin' }).methods)
+  host.addMethods(new HostApps({
+    db: host.store.db, file: { read: () => undefined, write() {}, clear() {}, check() {} }, bots: () => host.bots.list(), readOnly: () => state.readOnly,
+    open: async () => assert.fail('No page expected'), fetch: async () => assert.fail('No request expected'), changed() {},
+  }).methods)
+  const files = new BotFiles({ store: host.store, home: root, dataDir: join(root, 'data'), platform: 'darwin' })
+  host.addMethods(files.methods)
+  host.addMethods(new HostTiles({ store: host.store, files, home: root, dataDir: join(root, 'data'), platform: 'darwin', readOnly: () => state.readOnly, emit: host.runner.emit }).methods)
+  const providers = new HostProviders({ dir: join(root, 'data'), cipher: plainCipher, fetch: (async () => { throw Error('offline') }) as never, apps: [] })
+  t.after(() => providers.close())
+  host.addMethods(usageMethods({ store: host.store, now: Date.now, modelName: () => undefined }))
+  host.addMethods(providerMethods(providers, { bots: () => host.bots.list(), checkWritable: () => {}, emit: host.runner.emit, now: Date.now, named: () => {} }))
   host.addMethods(fullMethod({ is: () => phone.full, set: (_, full) => void (phone.full = full), checkWritable: () => {}, emit: host.runner.emit, now: Date.now }))
   host.bots.create({ name: 'Otto', model: { provider: 'openai', model: 'sample' }, instructions: '' })
   host.start()
@@ -100,11 +116,15 @@ test('every method is sorted for phones, and what is not listed is refused', asy
   // A method added to the host belongs in one of these two lists. Think about a stolen phone first.
   const refused = ['agents.files.list', 'agents.files.get', 'agents.files.set']
   const allowed = [
-    'agent.identity.get', 'agents.create', 'agents.delete', 'agents.duplicate', 'agents.list', 'agents.update', 'approval.resolve', 'chat.abort',
-    'chat.history', 'chat.rewind', 'chat.send', 'cron.add', 'cron.get', 'cron.list', 'cron.remove', 'cron.run', 'cron.runs', 'cron.status', 'cron.update',
-    'exec.approval.list', 'hq.about.get', 'hq.about.save', 'hq.approval.status', 'hq.bot.get', 'hq.files.list', 'hq.files.read', 'hq.notes.get',
-    'hq.notes.save', 'hq.phone.full', 'hq.phone.info', 'hq.skills.list', 'hq.skills.set', 'models.list', 'projects.create', 'projects.delete', 'projects.list', 'projects.update', 'question.get', 'question.list',
-    'question.resolve', 'sessions.branch', 'sessions.create', 'sessions.delete', 'sessions.list', 'sessions.patch', 'sessions.reset', 'sessions.search',
+    'agent.identity.get', 'agents.create', 'agents.delete', 'agents.duplicate', 'agents.list', 'agents.update', 'approval.resolve', 'chat.abort', 'chat.history',
+    'chat.rewind', 'chat.send', 'cron.add', 'cron.get', 'cron.list', 'cron.remove', 'cron.run', 'cron.runs', 'cron.status', 'cron.update', 'exec.approval.list',
+    'hq.about.get', 'hq.about.save', 'hq.approval.status', 'hq.apps.access', 'hq.apps.cancel', 'hq.apps.catalog', 'hq.apps.check', 'hq.apps.connect',
+    'hq.apps.detail', 'hq.apps.disconnect', 'hq.apps.forget', 'hq.apps.identity', 'hq.apps.rename', 'hq.apps.setup', 'hq.apps.status', 'hq.bot.get',
+    'hq.files.list', 'hq.files.read', 'hq.notes.get', 'hq.notes.save', 'hq.phone.full', 'hq.phone.info', 'hq.providers.connect', 'hq.providers.disconnect',
+    'hq.providers.list', 'hq.providers.rename', 'hq.skills.list', 'hq.skills.set', 'hq.sync.get', 'hq.sync.save', 'hq.tiles.add', 'hq.tiles.read', 'hq.usage.get',
+    'models.list', 'projects.create', 'projects.delete', 'projects.list', 'projects.update', 'question.get', 'question.list', 'question.resolve', 'sessions.branch',
+    'sessions.create', 'sessions.delete', 'sessions.list', 'sessions.patch', 'sessions.reset', 'sessions.search',
+    'tasks.attach', 'tasks.create', 'tasks.delete', 'tasks.detach', 'tasks.file.read', 'tasks.list', 'tasks.sections.set', 'tasks.settings.get', 'tasks.settings.set', 'tasks.update',
   ]
   assert.deepEqual(Object.keys(phoneMethods).sort(), allowed)
   const all = (host.hello().features as Reply).methods as string[]

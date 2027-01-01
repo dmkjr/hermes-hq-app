@@ -1,4 +1,6 @@
 import { useState } from 'react'
+import { hasTiles } from '../shared/availability'
+import { hqTile } from '../shared/hqTile'
 import { errorText } from '../shared/identity'
 import { uiText } from '../shared/localization'
 import { tileFiles } from '../shared/tileFiles'
@@ -13,7 +15,7 @@ export function TileOffer({ threadKey, message }: { threadKey: string; message: 
   const can = useHQ(
     (s) =>
       s.status === 'online' &&
-      s.host?.engine !== 'openclaw' &&
+      hasTiles(s.host) &&
       !s.host?.readOnly &&
       !!s.threads[threadKey]?.sid &&
       !s.threads[threadKey].cachedAt &&
@@ -23,8 +25,8 @@ export function TileOffer({ threadKey, message }: { threadKey: string; message: 
   const [review, ask] = useState<{ board: TileBoard; page: string; values: string[] }>()
   const [busy, wait] = useState(false)
   const files = tileFiles(message)
-  if (!can || !profile || message.stopped || files.length < 2 || files.length > 12) return null
-  const label = (count: number) => uiText('Add %d to Tiles').replace('%d', String(count))
+  if (!can || !profile || message.stopped || files.length < (hqTile(files[0]) ? 1 : 2) || files.length > 12) return null
+  const label = (count: number) => count === 1 ? uiText('Add to Tiles') : uiText('Add %d to Tiles').replace('%d', String(count))
   async function start() {
     wait(true)
     try {
@@ -110,7 +112,7 @@ export function TileOffer({ threadKey, message }: { threadKey: string; message: 
           <div className="dialog-body">
             {review.values.map((value) => (
               <p className="tile-path" key={value}>
-                {value}
+                {hqTile(value)?.name ?? value}
               </p>
             ))}
           </div>

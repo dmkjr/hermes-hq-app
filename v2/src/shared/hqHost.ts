@@ -245,3 +245,15 @@ export type HQHostReply = {
   failed?: { name: string; reason: string }[]
 }
 export type HQHostOps = { hqHost: [HQHostRequest, HQHostReply] }
+
+type HQTokens = { input: number; output: number; messages: number }
+/** What `hq.usage.get` answers. `messages` are replies that came with a count, `models` and `bots` start with the most tokens. */
+export type HQUsage = {
+  days: number
+  /** One for every day, the oldest first. */
+  daily: ({ day: string } & HQTokens)[]
+  /** `model` is `provider/model`. */
+  models: ({ model: string; name: string } & HQTokens)[]
+  bots: ({ agentId: string } & HQTokens)[]
+  total: HQTokens & { chats: number }
+}

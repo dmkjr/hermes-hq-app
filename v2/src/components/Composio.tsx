@@ -1,10 +1,11 @@
-import { computerWords } from '../computerText'
+import { computerText, computerWords } from '../computerText'
 import { uiText } from '../shared/localization'
 import { useFirstMatch } from './useFirstMatch'
 import { PageActionField } from './PageActionField'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { ArrowUpRight, ChevronLeft, ChevronRight } from 'lucide-react'
 import { set, toast, useHQ } from '../store'
+import { isHQ } from '../shared/availability'
 import type { Ops } from '../shared/types'
 import { Button, Feedback, Row, Section, Select, Toggle, useResource } from './ui'
 import { useAction, Refresh } from './agent/Workspace'
@@ -17,6 +18,13 @@ type Answer = Ops['composio'][1]
 type State = NonNullable<Answer['state']>
 type Detail = NonNullable<Answer['details']>
 const call = (q: Query) => window.hq.call('composio', q)
+/** HQ's own Bots go by their names, and have no gateway, server or environment to speak of. */
+function useOwn() {
+  const own = useHQ((s) => isHQ(s.host))
+  const bots = useHQ((s) => s.bots)
+  const called = (id: string) => (own ? bots.find((bot) => bot.id === id)?.name || id : '@' + id)
+  return { own, called }
+}
 
 export function Composio() {
   const data = useResource(async () => (await call({ action: 'status' })).state!, [])
@@ -67,6 +75,8 @@ function Project({
 }) {
   const { revision, grants } = state
   const locked = useHQ((s) => s.host?.readOnly)
+  const { own, called } = useOwn()
+  const readOnly = own ? computerText('HQ is read-only on this Mac. You can browse apps here.') : uiText('This gateway is read-only. You can browse apps here.')
   const [mode, show] = useState<'access' | 'setup' | 'forget' | 'unlink'>()
   const [app, selectApp] = useState('')
   const action = useAction()
@@ -86,13 +96,13 @@ function Project({
   const run = (q: Query) =>
     void action.run(async () => reload((await call(q)).message, q.action === 'setup' ? app : ''))
   const on = grants.filter((g) => g.state === 'on' || g.state === 'disabled')
-  const copy = on.map((g) => '@' + g.profile).join(', ')
+  const copy = on.map((g) => called(g.profile)).join(', ')
   if (mode === 'access') return <Access state={state} close={cancel} reload={reload} />
   return (
     <>
       {!state.linked && (
         <div hidden={!!mode}>
-          {locked && <p className="agent-banner">{uiText("This gateway is read-only. You can browse apps here.")}</p>}
+          {locked && <p className="agent-banner">{readOnly}</p>}
           <Catalog
             connect={
               locked
@@ -138,8 +148,8 @@ function Project({
               {!locked && (
                 <>
                   {state.linked && <Row action={() => show('setup')}>{uiText("Update project key")}</Row>}
-                  {state.linked && <Row action={() => show('forget')}>{uiText("Forget key on this Mac")}</Row>}
-                  {state.configured && <Row action={() => show('unlink')}>{uiText("Unlink gateway project")}</Row>}
+                  {state.linked && <Row action={() => show('forget')}>{uiText(own ? 'Remove key' : 'Forget key on this Mac')}</Row>}
+                  {state.configured && !own && <Row action={() => show('unlink')}>{uiText("Unlink gateway project")}</Row>}
                 </>
               )}
             </>
@@ -160,7 +170,7 @@ function Project({
                   }}
                 />
               </label>
-              {on.length > 0 && (
+              {on.length > 0 && !own && (
                 <Row
                   right={
                     <Select
@@ -197,10 +207,10 @@ function Project({
                 </label>
               )}
               <p>
-                {state.configured
+                {own ? uiText(state.configured ? 'Use a key of the same project. For another project, remove this key first.' : 'Apps you connect are kept in the project of this key.') : state.configured
                   ? 'The key must match the existing project.'
                   : 'This creates a multi-account session in the selected project and saves the shared connection on the gateway.'}{' '}
-                {computerWords('HQ Bot verifies the key with Composio and encrypts it on this Mac. Bot grants are separate.')}
+                {own ? computerText('HQ checks the key with Composio and keeps it encrypted on this Mac. No Bot ever gets it.') : computerWords('HQ Bot verifies the key with Composio and encrypts it on this Mac. Bot grants are separate.')}
               </p>
               {source && <p>{computerWords('Approve on this Mac to use the project key saved for')} @{source}.</p>}
               <button
@@ -231,7 +241,7 @@ function Project({
             <>
               <p>
                 {mode === 'forget'
-                  ? computerWords('Remove the encrypted project key from this Mac? Connected accounts and Bot grants will stay in place.')
+                  ? own ? uiText('Remove the key? No Bot can use connected apps then. The accounts stay in your Composio dashboard, and the same key brings them back.') : computerWords('Remove the encrypted project key from this Mac? Connected accounts and Bot grants will stay in place.')
                   : state.all || grants.some((t) => t.state !== 'off')
                     ? 'Turn off All Bots, revoke current grants and check unavailable or conflicting servers before switching projects.'
                     : 'Remove this gateway’s project record and forget the local key? Accounts stay connected in Composio.'}
@@ -247,7 +257,7 @@ function Project({
                   }
                   onClick={() => run({ action: mode, revision })}
                 >
-                  {mode === 'forget' ? 'Forget local key' : 'Unlink project'}
+                  {mode === 'forget' ? own ? uiText('Remove key') : 'Forget local key' : 'Unlink project'}
                 </button>
               </div>
             </>
@@ -263,7 +273,7 @@ function Project({
           Open Composio dashboard
         </Row>
       )}
-      {locked && state.linked && <p>{uiText("This gateway is read-only.")}</p>}
+      {locked && state.linked && <p>{own ? computerText('HQ is read-only on this Mac.') : uiText("This gateway is read-only.")}</p>}
     </>
   )
 }
@@ -278,6 +288,7 @@ function Access({
 }) {
   const { grants, revision } = state
   const locked = useHQ((s) => s.host?.readOnly) || !state.linked
+  const { own, called } = useOwn()
   const [draft, change] = useState<Record<string, boolean>>({})
   const [review, confirm] = useState(false)
   const [all, include] = useState(state.all)
@@ -334,7 +345,7 @@ function Access({
             right={
               !review ? (
                 <Toggle
-                  label={'Composio for @' + g.profile}
+                  label={own ? uiText('Composio apps for %@').replace('%@', () => called(g.profile)) : 'Composio for @' + g.profile}
                   on={value}
                   disabled={locked || ['conflict', 'unavailable'].includes(g.state)}
                   change={(v) => {
@@ -345,15 +356,16 @@ function Access({
               ) : undefined
             }
           >
-            @{g.profile}
+            {called(g.profile)}
           </Row>
         )
       })}
       <p>
-        Granting access saves the project key in the Bot’s environment and adds a Composio server. The Bot can
-        use all apps in the session. Revoking removes the server and its matching key.
+        {own
+          ? uiText('Bots you turn on can use every app in your Composio project.') + ' ' + uiText('Bots can look things up in these apps. Sending, changing, buying and deleting there always asks you first, also with Full access.')
+          : 'Granting access saves the project key in the Bot’s environment and adds a Composio server. The Bot can use all apps in the session. Revoking removes the server and its matching key.'}
       </p>
-      {all && (
+      {all && !own && (
         <p>
           {computerWords('New Bots will automatically receive the project key when this Mac connects and the gateway includes them.')}
         </p>
@@ -610,6 +622,7 @@ function Toolkit({
   close: (app?: Detail['app']) => void
 }) {
   const { revision } = state
+  const { own, called } = useOwn()
   const locked = useHQ((s) => s.host?.readOnly)
   const entry = useResource(
     async () => (await call({ action: 'detail', revision, slug })).details!,
@@ -642,7 +655,7 @@ function Toolkit({
   }
   const grants = state.grants
     .filter((g) => g.state === 'on')
-    .map((g) => '@' + g.profile)
+    .map((g) => called(g.profile))
     .join(', ')
   if (!details)
     return (
@@ -661,10 +674,10 @@ function Toolkit({
       <Section title={app.name}>
         <p>{app.description}</p>
         <p>
-          {grants
+          {own ? (grants ? uiText('Bots that can use this app: %@').replace('%@', () => grants) : uiText('No Bot can use this app yet. Turn Bots on under Bot access.')) : grants
             ? 'Bots with access include ' + grants + '.'
             : 'Check Bot access on the project to share these apps.'}{' '}
-          Account changes apply to the whole Composio session.
+          {!own && 'Account changes apply to the whole Composio session.'}
         </p>
         {flow ? (
           <div className="agent-actions left">

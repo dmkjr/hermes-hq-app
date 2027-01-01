@@ -52,9 +52,28 @@ export class HostAlerts {
         : uiText(approval ? 'Review an approval request' : 'A question needs your reply'),
     })
   }
+  /** A phone changed where Bots get their answers. */
+  private provider(p: Fields, phone: string) {
+    const said: Record<string, string> = { phone, provider: notificationPreview(string(p.name)), name: notificationPreview(string(p.renamed)) }
+    const words = uiText(
+      p.action === 'removed' ? '{phone} removed {provider}.' : p.action === 'renamed' ? '{phone} renamed {provider} “{name}”.'
+        : p.action === 'changed' ? '{phone} changed {provider}.' : '{phone} added {provider}.')
+    this.deps.tell(uiText('Models & keys'), words.replace(/\{(phone|provider|name)\}/g, (_, name) => said[name]))
+  }
+  /** A phone changed which apps Bots can reach. */
+  private app(p: Fields, phone: string) {
+    const name = notificationPreview(string(p.name))
+    const words = uiText(
+      p.action === 'key' ? '{phone} set up Connect Apps with a Composio key.' : p.action === 'forgot' ? '{phone} removed the Composio key.'
+        : p.action === 'connected' ? '{phone} connected {app}.' : p.action === 'disconnected' ? '{phone} disconnected {app}.'
+          : name ? '{phone} let {app} use connected apps.' : '{phone} let all Bots use connected apps.')
+    this.deps.tell(uiText('Connect Apps'), words.replace(/\{(phone|app)\}/g, (_, key) => (key === 'phone' ? phone : name)))
+  }
   /** A phone gave Full access. Whoever sits here must hear of it, so no switch and no quiet hour holds it back. */
   private gave(p: Fields) {
     const phone = notificationPreview(string(record(p.phone).name)) || uiText('Your phone')
+    if (p.kind === 'provider') return this.provider(p, phone)
+    if (p.kind === 'app') return this.app(p, phone)
     const bot = notificationPreview(string(p.name)) || string(p.agentId)
     const named = notificationPreview(string(p.renamed))
     const words = uiText(

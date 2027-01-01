@@ -5,6 +5,8 @@ import {taskChatTarget, taskWatcher, type HQTask, type TaskChatRequest, type Tas
 export type StoreChatLink = TaskChatRequest & { session_id:string }
 type Services = {
   owner:(profile:string)=>string|undefined
+  /** Who helps with a personal task nobody else watches. Usually the main Bot. */
+  helper?:(bot:string)=>string
   list:(request:{profile:string})=>Promise<TaskList>
   create:(profile:string, request:{title:string;hidden:true;follow_profile_config:true;request_id:string},verify:()=>void)=>Promise<CanonicalSnapshot>
   link:(request:StoreChatLink)=>Promise<HQTask>
@@ -34,7 +36,7 @@ export function taskChats(services:Services) {
       const matches=list.tasks.filter(t=>t.id===id)
       const task=matches[0]
       if (list.enabled===false || matches.length!==1 || !task || task.rev!==rev ||
-          taskChatTarget(task,id=>!!services.owner(id),list.sections)!==bot || task.status==='done') throw Error(changed)
+          taskChatTarget(task,id=>!!services.owner(id),list.sections,services.helper?.(bot))!==bot || task.status==='done') throw Error(changed)
       if (task.chat) {
         if (task.chat.profile!==bot) throw Error(changed)
         return task

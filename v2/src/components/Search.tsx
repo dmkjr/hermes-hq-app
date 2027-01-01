@@ -343,16 +343,16 @@ export const Search = memo(function Search({ profile }: { profile?: Bot }) {
       if(matchWords('Edit pins sidebar layout order tabs separators pinned destinations ' + uiText('Edit pins'),q))hits.push({
         section:'Workspace',name:'Edit pins',detail:'Show, hide or reorder destinations for this gateway',icon:<navigationIcons.pin size={20}/>,action:()=>modal('pins')
       })
-      if (!openClaw && matchWords('Usage gateway history tokens sessions cost analytics ' + uiText('Token Usage'), q)) {
+      if ((!openClaw || hq && railAvailable('usage', host)) && matchWords('Usage gateway history tokens sessions cost analytics ' + uiText('Token Usage'), q)) {
         const Icon = railItem('usage').icon
-        hits.push({ section: 'Workspace', name: 'Token Usage', detail: 'Gateway usage history',
+        hits.push({ section: 'Workspace', name: 'Token Usage', detail: hq ? uiText('Tokens your Bots used') : 'Gateway usage history',
           icon: <Icon size={20}/>, action: () => openRail('usage') })
       }
       for (const id of workPages) {
         if (!workRoute(host, id)) continue
         const { label, icon } = destinations[id]
         const Icon = pinIcon(id, icon)
-        const own = hq && (id === 'memory' || id === 'skills') ? hqWork[id] : undefined
+        const own = hq && (id === 'files' || id === 'memory' || id === 'skills' || id === 'tiles') ? hqWork[id] : undefined
         const detail = own ? own.detail : openClaw && id === 'projects' ? 'Project repositories'
           : remote && id === 'files' ? 'Chat attachments' : destinations[id].detail
         // Specific OpenClaw queries such as “Scheduled jobs” still open their
@@ -392,7 +392,7 @@ export const Search = memo(function Search({ profile }: { profile?: Bot }) {
           action: () => openRail(id),
         })
       }
-      if (!openClaw) {
+      if (!openClaw || isHQ(host)) {
         for (const id of appProviders) {
           const { label } = railItem(id)
           if (!matchWords([label, uiText(label), workspaceAliases[id]].join(' '), q)) continue
@@ -429,7 +429,7 @@ export const Search = memo(function Search({ profile }: { profile?: Bot }) {
       for (const { section, route, name, detail, fieldKey, edit, work } of configurationResults(q, host, fields)) {
         // Already listed with the other pages of More.
         if (work) continue
-        if (!openClaw && route.page==='system' && route.query==='gateway-usage' && hits.some(h => h.name==='Token Usage')) continue
+        if (route.page==='system' && route.query==='gateway-usage' && hits.some(h => h.name==='Token Usage')) continue
         if (openClaw && markets.some(({ id }) => clawPlaces[id] === route.query)) continue
         // Keep richer gateway search terms. Don't duplicate a common work result.
         if (openClaw && (route.query === 'schedules' || route.query === 'jobs' || route.query === 'projects')) {

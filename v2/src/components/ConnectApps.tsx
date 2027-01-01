@@ -1,4 +1,4 @@
-import { computerWords } from '../computerText'
+import { computerText, computerWords } from '../computerText'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { ArrowLeft, ArrowUpRight, Check, ChevronRight, KeyRound, Plus, RefreshCw, Search, X } from 'lucide-react'
@@ -6,6 +6,7 @@ import type { Bot, Ops } from '../shared/types'
 import { uiText } from '../shared/localization'
 import { errorWords } from '../shared/errorWords'
 import { errorText } from '../shared/identity'
+import { isHQ } from '../shared/availability'
 import { modal, openAgent, set, settings, startDraft, useHQ } from '../store'
 import { AppMark } from './AppMark'
 import { Face } from './Face'
@@ -35,7 +36,11 @@ const composio = (q: Ops['composio'][0]) => window.hq.call('composio', q)
 const fill = (text: string, value: string) => uiText(text).replace('%@', () => value)
 const owner = { type: 'account' } as const
 const pageStep = 60
-function explanation({ source, by, host, setup }: AppEntry, bot: string) {
+/** HQ's own Bots have one way to connect, and no gateway behind it. */
+const useOwn = () => useHQ((s) => isHQ(s.host))
+const alwaysAsks = 'Bots can look things up in these apps. Sending, changing, buying and deleting there always asks you first, also with Full access.'
+function explanation({ source, by, host, setup }: AppEntry, bot: string, own: boolean) {
+  if (own) return uiText(setup ? 'Composio is a separate service. Bots you turn on can use every app in your Composio project.' : 'Bots you turn on can use every app in your Composio project.')
   if (by === 'community')
     return uiText('%@ runs this connector, and nobody at HQ has reviewed it. It sees whatever %@ sends it, so connect it only if you trust that site.')
       .replace('%@', () => host ?? '').replace('%@', () => bot)
@@ -49,17 +54,20 @@ function explanation({ source, by, host, setup }: AppEntry, bot: string) {
 
 /** Every way to connect, read together. One that fails never hides the others. */
 function useApps(id: string) {
-  const catalog = useResource(() => window.hq.rpc(id, 'connectors.catalog', {}), [id], true)
-  const accounts = useResource(() => window.hq.rpc(id, 'connectors.list', { owner }), [id], true)
+  const own = useOwn()
+  /** Ways that only a Bot on a gateway has. */
+  const gateway = <T,>(load: () => Promise<T>) => async () => (own ? undefined : await load())
+  const catalog = useResource(gateway(() => window.hq.rpc(id, 'connectors.catalog', {})), [id], true)
+  const accounts = useResource(gateway(() => window.hq.rpc(id, 'connectors.list', { owner })), [id], true)
   const labels = useResource(
-    async () => (await window.hq.call('nous', { action: 'labels', profile: id, slug: 'all' })).labels,
+    gateway(async () => (await window.hq.call('nous', { action: 'labels', profile: id, slug: 'all' })).labels),
     [id],
     true,
   )
-  const presets = useResource(() => window.hq.rpc(id, 'mcp.catalog', {}), [id], true)
-  const servers = useResource(() => window.hq.rpc(id, 'mcp.servers.status', {}), [id], true)
+  const presets = useResource(gateway(() => window.hq.rpc(id, 'mcp.catalog', {})), [id], true)
+  const servers = useResource(gateway(() => window.hq.rpc(id, 'mcp.servers.status', {})), [id], true)
   const installed = useResource(
-    async () => (await window.hq.call('connectorDirectory', { action: 'installed', profile: id })).installed,
+    gateway(async () => (await window.hq.call('connectorDirectory', { action: 'installed', profile: id })).installed),
     [id],
     true,
   )
@@ -160,6 +168,7 @@ function Apps({ bot, picker }: { bot: Bot; picker: ReactNode }) {
   const id = bot.id
   const data = useApps(id)
   const { apps } = data
+  const own = useOwn()
   const locked = !!useHQ((s) => s.host?.readOnly)
   const progress = useConnectFlow()
   const [query, type] = useState('')
@@ -268,7 +277,7 @@ function Apps({ bot, picker }: { bot: Bot; picker: ReactNode }) {
   const mine = useMemo(() => yourApps(apps), [apps])
   const popular = useMemo(() => popularApps(apps, 8), [apps])
   const tries = useMemo(() => ideas(apps, 4), [apps])
-  const community = useCommunity(category ? '' : query, shown)
+  const community = useCommunity(category || own ? '' : query, shown)
   const others = community.rows.map(communityEntry)
   const section = (key: string, title: string, rows: AppEntry[], note?: string) => rows.length > 0 && (
     <section key={key} data-apps={key} aria-label={title}>
@@ -343,7 +352,7 @@ function Apps({ bot, picker }: { bot: Bot; picker: ReactNode }) {
             </div>
           </div>
           <div className="app-list" ref={list}>
-            {locked && <p className="hint">{uiText('This gateway is read-only. You can browse apps here.')}</p>}
+            {locked && <p className="hint">{own ? computerText('HQ is read-only on this Mac. You can browse apps here.') : uiText('This gateway is read-only. You can browse apps here.')}</p>}
             {filtering ? (
               <>
                 {browse && !query.trim() && !category && (
@@ -354,7 +363,7 @@ function Apps({ bot, picker }: { bot: Bot; picker: ReactNode }) {
                 {(results.length > shown || community.total > others.length) && (
                   <button className="link connect-more" onClick={() => more(shown + pageStep)}>{uiText('Show more apps')}</button>
                 )}
-                {query.trim() && !data.loading && !community.waiting && (
+                {query.trim() && !own && !data.loading && !community.waiting && (
                   <section className="connect-fallback" data-apps="fallback">
                     <span>
                       <strong>{uiText('Not here? It can still be done')}</strong>
@@ -377,7 +386,7 @@ function Apps({ bot, picker }: { bot: Bot; picker: ReactNode }) {
             ) : (
               <>
                 {keyIssue}
-                {section('mine', uiText('Your apps'), mine)}
+                {section('mine', uiText('Your apps'), mine, own ? uiText(alwaysAsks) : undefined)}
                 {data.nousReady === false && !locked && !apps.some((app) => app.source === 'nous') && (
                   <section data-provider="nous">
                     <button className="link provider-more" onClick={() => openAgent('model', 'provider-accounts', id)}>
@@ -441,13 +450,15 @@ function AppPage(props: PageProps) {
   const connected = app.state === 'connected'
   const as = account || app.account
   const others = otherWays(props.data.apps, app)
+  const own = useOwn()
   return (
     <div className="app-detail dialog-body">
       <div className="app-hero">
         <AppMark app={app} />
         <h2>{app.name}</h2>
         <strong className="provider-via">{[uiText(viaOf(app)), app.host].filter(Boolean).join(' · ')}</strong>
-        {(app.state === 'available' || app.source === 'composio') && <p>{explanation(app, bot.name)}</p>}
+        {(app.state === 'available' || app.source === 'composio') && <p>{explanation(app, bot.name, own)}</p>}
+        {own && !waiting && <p>{uiText(alwaysAsks)}</p>}
         {connected && !waiting ? (
           <span className="connected-text" role="status">
             <Check size={15} />
@@ -613,7 +624,7 @@ function ComposioDetails({ bot, app, data, fresh, locked, waiting, report }: Pag
   const bots = useGatewayBots()
   const entry = useResource(
     async () => project?.linked ? (await composio({ action: 'detail', revision, slug: app.slug })).details : undefined,
-    [revision, app.slug, app.state],
+    [revision, app.slug, app.state, waiting], // A sign-in that ended may have added an account.
     true,
   )
   const details = entry.value
@@ -714,6 +725,7 @@ function Setup({ bot, app, project, refresh, ready }: {
   ready: (app?: AppEntry) => void
 }) {
   const bots = useGatewayBots()
+  const own = useOwn()
   const using = project?.grants.filter((g) => g.state === 'on' || g.state === 'disabled') ?? []
   const [paste, usePaste] = useState(false)
   const source = !paste && !project?.linked ? using[0]?.profile : undefined
@@ -763,7 +775,7 @@ function Setup({ bot, app, project, refresh, ready }: {
         <h2>{app ? uiText('Set up Composio') : uiText('Update your Composio key')}</h2>
         <p>{app
           ? fill('%@ uses a separate Composio project. Add its key once, then sign in to the app.', name)
-          : uiText('Paste a new key from the same Composio project. HQ also updates the Bots that use it.')}</p>
+          : uiText(own ? 'Paste a new key from the same Composio project.' : 'Paste a new key from the same Composio project. HQ also updates the Bots that use it.')}</p>
       </div>
       <form className="connect-steps" onSubmit={(e) => { e.preventDefault(); if (source || filled) void submit() }}>
         {source ? (
@@ -786,7 +798,7 @@ function Setup({ bot, app, project, refresh, ready }: {
         )}
         {app && (
           <Step n={source ? 2 : 3} title={uiText('Choose your Bots')}>
-            <p>{uiText('Bots you turn on get this key, so they can use every app you connect through Composio.')}</p>
+            <p>{uiText(own ? 'Bots you turn on can use every app you connect through Composio. No Bot ever gets the key.' : 'Bots you turn on get this key, so they can use every app you connect through Composio.')}</p>
             <div className="box">
               <BotToggles bots={bots} all={all} on={on} disabled={(id) => !!step || granted(id)}
                 change={(id, value) => { choose({ ...picked, [id]: value }); if (!value) include(false) }}

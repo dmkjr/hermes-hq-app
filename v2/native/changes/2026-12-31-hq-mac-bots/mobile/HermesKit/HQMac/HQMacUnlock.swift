@@ -28,6 +28,10 @@ nonisolated struct HQMacFullProof: Sendable {
         /// This Bot gets it.
         case bot(String)
         case newBot
+        /// Where the Bots' models come from: a saved key or address changes or goes, or a server someone names is added.
+        case provider(String)
+        /// One change to the apps the Bots can use, named by its call.
+        case apps(String)
     }
     private let actions: Set<Action>
     private let made: ContinuousClock.Instant
@@ -98,9 +102,10 @@ final class HQMacUnlock: NSObject {
     }
 
     /// Asked every time: a check passed for something else a moment ago never gives Full access.
-    func proveFull(_ actions: Set<HQMacFullProof.Action>) async -> FullAnswer {
+    /// `reason`: what the check says it is for, when it is not that.
+    func proveFull(_ actions: Set<HQMacFullProof.Action>, reason: String? = nil) async -> FullAnswer {
         let asked = generation
-        switch await check(hqText("Give full access to your Mac")) {
+        switch await check(reason ?? hqText("Give full access to your Mac")) {
         case .passed: return asked == generation ? .allowed(HQMacFullProof(actions, at: .now)) : .refused
         case .refused: return .refused
         case .noPasscode:

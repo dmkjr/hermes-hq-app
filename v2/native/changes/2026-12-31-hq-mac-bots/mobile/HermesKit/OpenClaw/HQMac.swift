@@ -1,10 +1,23 @@
 // The mark of an account whose Bots run in HQ on the person's own Mac. Everything made for them asks one of these.
 
 import Foundation
+import os
 
 nonisolated enum HQMac {
     static let product = "hq"
     static let cap = "hq-bots-1"
+}
+
+/// Whether links and photos in a reply may load by themselves. A Bot that runs in HQ on the Mac reads mail and files
+/// there, and an address it writes could carry some of that away. So there only a tap opens one, as in the Mac app.
+nonisolated enum WebReads {
+    private static let kept = OSAllocatedUnfairLock(initialState: true)
+    /// A test's own answer, so that tests beside it keep theirs.
+    @TaskLocal static var asked: Bool?
+    static var byThemselves: Bool {
+        get { asked ?? kept.withLock { $0 } }
+        set { kept.withLock { $0 = newValue } }
+    }
 }
 
 extension GatewayCapabilities {

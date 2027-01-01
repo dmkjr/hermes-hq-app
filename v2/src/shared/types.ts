@@ -475,7 +475,7 @@ export type DesktopEvent =
     }
   | { kind: 'callAsked'; profile: string; sid: string; call: string; question?: { id: string; text: string } }
   | { kind: 'updateEnded'; gateway: string; own: boolean; at: number; title: string; detail: string }
-  | { kind: 'refresh'; profile: string; rooms?: boolean; jobs?: boolean; tasks?: boolean; projects?: boolean }
+  | { kind: 'refresh'; profile: string; rooms?: boolean; jobs?: boolean; tasks?: boolean; projects?: boolean; /** The board, or the page of one of its tiles. */ tiles?: { tile?: string } }
   | { kind: 'voice'; profile: string; type: string; text: string }
 
 export const allowedMethods = [
@@ -636,7 +636,7 @@ export type HostInfo = {
     pluginPages: boolean
   }
   /** What HQ's own Bots can do in chats, once connected. Nothing here means the controls are left out. */
-  hqCan?: { projects: boolean; rewind: boolean; branch: boolean; files: boolean; thinking: boolean }
+  hqCan?: { projects: boolean; rewind: boolean; branch: boolean; files: boolean; usage: boolean; tasks: boolean; thinking: boolean; tiles: boolean }
   account?: { user: string; provider: string }
   gatewayPrefill?: { address: string; name: string }
   zone: string
@@ -966,6 +966,8 @@ export type Ops = import('./diagnostics').DiagnosticsOps &
     ]
     /** The files of a chat, or of all chats of a Bot that HQ runs. */
     hqFiles: [{ profile: string; sid?: string }, HQFileList]
+    /** `bot` narrows it to one of them. */
+    hqUsage: [{ profile: string; days: number; bot?: string }, import('./hqHost').HQUsage]
     historyThumbnail: [{ ticket: string }, string | undefined]
     replyImage: [import('./artifacts').ArtifactRef, FilePreview | undefined]
     artifactPreview: [import('./artifacts').ArtifactRef & Followed, FilePreview & { path: string }]
@@ -983,7 +985,7 @@ export type Ops = import('./diagnostics').DiagnosticsOps &
     ]
     tilePreview: [
       { profile: string; id: string; media?: boolean; quiet?: boolean } & Followed,
-      FilePreview & { managedTile?: boolean; usage?: import('./dashboard').TileUsage },
+      FilePreview & { managedTile?: boolean; usage?: import('./dashboard').TileUsage; /** Of a Bot that runs in HQ. */ jobs?: import('../../vendor/hermes/gateway-contract.generated').CronJobRow[] },
     ]
     terminalOpen: [import('./setup').TerminalOpen, void]
     terminalClose: [{ id: string }, void]

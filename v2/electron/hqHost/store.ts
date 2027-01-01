@@ -6,7 +6,7 @@ import type { HQAccess, HQBot, HQModelChoice, HQProviderID } from '../../src/sha
 import { HostError, type Fields, type HostFile, type HostMessage } from './types'
 
 /** Goes up with every change to the tables below. A newer file is refused. */
-export const storeVersion = 5
+export const storeVersion = 6
 
 export type StoredBot = HQBot & {
   /** The order Bots were made in. The first is the default. */
@@ -36,6 +36,8 @@ export type StoredChat = {
   pinned: boolean
   /** The project it is in, or empty. */
   project: string
+  /** Opened from another page, such as a task. Left out of the lists of chats. */
+  hidden: boolean
   unreadAt: number
   /** Icon, colour, group and snooze. HQ keeps them and gives them back. */
   extra: Fields
@@ -96,6 +98,21 @@ const goneRuns = `CREATE TABLE gone(run TEXT PRIMARY KEY, sid TEXT NOT NULL, rea
   at INTEGER NOT NULL) WITHOUT ROWID;`
 const projects = `CREATE TABLE projects(id TEXT PRIMARY KEY, name TEXT NOT NULL, created INTEGER NOT NULL, updated INTEGER NOT NULL);`
 const projectIndex = 'CREATE INDEX chats_project ON chats(project);'
+/**
+ * `documents` are small shared pages, such as the board of Tiles, each with a revision of its own. `tile_files` gives a
+ * file on the board an id, so that no path leaves this computer. `app_bots` are the Bots that may use connected apps.
+ */
+const shared = `CREATE TABLE documents(name TEXT PRIMARY KEY, revision INTEGER NOT NULL, value TEXT NOT NULL, updated INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE tile_files(id TEXT PRIMARY KEY, bot TEXT NOT NULL, path TEXT NOT NULL, created INTEGER NOT NULL, origin TEXT NOT NULL DEFAULT '',
+  UNIQUE(bot, path));
+CREATE TABLE tasks(id TEXT PRIMARY KEY, rev INTEGER NOT NULL, bot TEXT NOT NULL DEFAULT '', chat TEXT NOT NULL DEFAULT '',
+  request TEXT NOT NULL DEFAULT '', value TEXT NOT NULL, created INTEGER NOT NULL, updated INTEGER NOT NULL);
+CREATE INDEX tasks_chat ON tasks(chat);
+CREATE UNIQUE INDEX tasks_request ON tasks(request) WHERE request<>'';
+CREATE TABLE task_files(id TEXT PRIMARY KEY, task TEXT NOT NULL, name TEXT NOT NULL, type TEXT NOT NULL DEFAULT '',
+  size INTEGER NOT NULL DEFAULT 0, path TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL);
+CREATE INDEX task_files_task ON task_files(task);
+CREATE TABLE app_bots(bot TEXT PRIMARY KEY) WITHOUT ROWID;`
 const schema = `
 CREATE TABLE bots(
   ord INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
@@ -111,7 +128,7 @@ CREATE TABLE chats(
   last_seq INTEGER NOT NULL DEFAULT 0, count INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL,
   updated INTEGER NOT NULL, resets INTEGER NOT NULL DEFAULT 0, summary TEXT NOT NULL DEFAULT '',
   summary_upto INTEGER NOT NULL DEFAULT 0, named_by TEXT NOT NULL DEFAULT '',
-  project TEXT NOT NULL DEFAULT '');
+  project TEXT NOT NULL DEFAULT '', hidden INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX chats_bot ON chats(bot, updated DESC);
 ${projectIndex}
 CREATE TABLE messages(
@@ -133,6 +150,7 @@ CREATE TABLE resumes(
 ${settings}
 ${goneRuns}
 ${projects}
+${shared}
 `
 /** What each version added, by the version that has it. A step runs once, for files older than it, and is never changed. */
 const steps: [number, string][] = [
@@ -141,6 +159,7 @@ const steps: [number, string][] = [
   [4, `ALTER TABLE runs ADD COLUMN heard INTEGER NOT NULL DEFAULT 0; UPDATE runs SET heard=1 WHERE state IN ('done','steered');
     ALTER TABLE chats ADD COLUMN named_by TEXT NOT NULL DEFAULT ''; ${goneRuns}`],
   [5, `${projects} ALTER TABLE chats ADD COLUMN project TEXT NOT NULL DEFAULT ''; ${projectIndex}`],
+  [6, `${shared} ALTER TABLE chats ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0;`],
 ]
 type Row = Record<string, unknown>
 const text = (value: unknown) => (typeof value === 'string' ? value : '')
@@ -399,6 +418,7 @@ export class HostStore {
     archived: !!row.archived,
     pinned: !!row.pinned,
     project: text(row.project),
+    hidden: !!row.hidden,
     unreadAt: number(row.unread_at),
     extra: parsed<Fields>(row.extra, {}),
     preview: text(row.preview),
@@ -414,10 +434,10 @@ export class HostStore {
     const row = this.one('SELECT * FROM chats WHERE sid=?', sid)
     return row && this.chat(row)
   }
-  addChat(chat: Pick<StoredChat, 'sid' | 'bot' | 'kind'> & Partial<Pick<StoredChat, 'label' | 'model' | 'effort' | 'extra'>>, at: number) {
+  addChat(chat: Pick<StoredChat, 'sid' | 'bot' | 'kind'> & Partial<Pick<StoredChat, 'label' | 'model' | 'effort' | 'extra' | 'hidden'>>, at: number) {
     this.do(
-      `INSERT INTO chats(sid,bot,session_id,kind,label,model,effort,extra,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?)`,
-      chat.sid, chat.bot, randomUUID(), chat.kind, chat.label ?? '', chat.model ?? '', chat.effort ?? '',
+      `INSERT INTO chats(sid,bot,session_id,kind,label,model,effort,hidden,extra,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+      chat.sid, chat.bot, randomUUID(), chat.kind, chat.label ?? '', chat.model ?? '', chat.effort ?? '', chat.hidden ? 1 : 0,
       JSON.stringify(chat.extra ?? {}), at, at,
     )
     return this.getChat(chat.sid)!
@@ -449,6 +469,9 @@ export class HostStore {
       ...(extra !== undefined ? { extra: JSON.stringify(extra) } : {}),
       ...(summaryUpto !== undefined ? { summary_upto: summaryUpto } : {}),
     })
+  }
+  hideChat(sid: string, hidden: boolean) {
+    this.set('chats', 'sid', sid, { hidden: hidden ? 1 : 0 })
   }
   /** Forgets what was said. The chat keeps its name, and its rows never reuse a number. `lost` were accepted and never read. */
   resetChat(sid: string, at: number, lost: string[] = []) {
@@ -509,7 +532,7 @@ export class HostStore {
   copyChat(from: string, to: string, at: number) {
     const row: Row = {
       ...this.one('SELECT * FROM chats WHERE sid=?', from), sid: to, session_id: randomUUID(), kind: 'side', label: '', named_by: '', derived: '',
-      archived: 0, pinned: 0, unread_at: 0, preview: '', last_seq: 0, count: 0, created: at, updated: at, resets: 0, summary: '', summary_upto: 0,
+      archived: 0, pinned: 0, hidden: 0, unread_at: 0, preview: '', last_seq: 0, count: 0, created: at, updated: at, resets: 0, summary: '', summary_upto: 0,
     }
     const names = Object.keys(row)
     this.do(`INSERT INTO chats(${names.join(',')}) VALUES(${names.map(() => '?').join(',')})`, ...(Object.values(row) as SQLInputValue[]))
@@ -590,12 +613,16 @@ export class HostStore {
         }
     })
   }
+  /** Whether a task leads to this chat. */
+  onTask(sid: string) {
+    return !!this.one('SELECT 1 FROM tasks WHERE chat=? LIMIT 1', sid)
+  }
   search(query: string, bot: string | undefined, limit: number) {
     // The newest match of each chat.
     return this.all(
       `SELECT m.sid AS sid, m.text AS text, m.at AS at, MAX(m.at) FROM messages m JOIN chats c ON c.sid=m.sid
        WHERE m.role IN ('user','assistant') AND m.text LIKE ? ESCAPE '\\' ${bot === undefined ? '' : 'AND c.bot=?'}
-       AND c.kind<>'job' GROUP BY m.sid ORDER BY m.at DESC LIMIT ?`,
+       AND c.kind<>'job' AND (c.hidden=0 OR NOT EXISTS(SELECT 1 FROM tasks t WHERE t.chat=c.sid)) GROUP BY m.sid ORDER BY m.at DESC LIMIT ?`,
       ...(bot === undefined ? [like(query), limit] : [like(query), bot, limit]),
     ).map((row) => ({ sid: text(row.sid), text: text(row.text), at: number(row.at) }))
   }
@@ -624,9 +651,9 @@ export class HostStore {
     return { sid, before: near('<', before).reverse(), found: this.message(row), after: near('>', after) }
   }
   /** Whether a chat has a result of one of these tools, or read from a chat that has. */
-  used(sid: string, tools: readonly string[]) {
+  used(sid: string, tools: readonly string[], mark: 'web' | 'apps' = 'web') {
     return !!this.one(
-      `SELECT 1 FROM messages WHERE sid=? AND (json_extract(data,'$.web')=1
+      `SELECT 1 FROM messages WHERE sid=? AND (json_extract(data,'$.${mark}')=1
        OR role='tool' AND json_extract(data,'$.call.name') IN (${tools.map(() => '?').join(',')})) LIMIT 1`,
       sid, ...tools,
     )

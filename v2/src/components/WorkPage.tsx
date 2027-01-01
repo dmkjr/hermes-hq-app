@@ -17,6 +17,7 @@ import { Inbox, Projects } from './agent/Projects'
 import { Conversation } from './agent/Conversation'
 import { Memories, TaskBoard } from './agent/Workspace'
 import { HQMemory } from './HQKnowledge'
+import { BotFiles } from './ChatFiles'
 import { Routines } from './Details'
 import { faceSize } from './Face'
 import { GroupFace } from './Sidebar'
@@ -100,7 +101,7 @@ export default function WorkPage({
       case 'jobs':
         return <Routines bot={bot} workspace protect={protect} />
       case 'files':
-        return <WorkspaceFiles bot={bot} t={t} />
+        return hq ? <BotFiles bot={bot} /> : <WorkspaceFiles bot={bot} t={t} />
       case 'tiles':
         return <Tiles bot={bot} protect={protect} />
       case 'tasks':

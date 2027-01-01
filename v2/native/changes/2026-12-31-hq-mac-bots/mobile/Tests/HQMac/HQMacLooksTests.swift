@@ -106,11 +106,11 @@ extension HQMacTests { @MainActor @Suite("A chat on your Mac, as it looks", .ser
         #expect(old.menu.contains { $0.hasPrefix("Rename") }, "\(old.menu)")
     }
 
-    @Test func theMicrophoneIsThereAndTalkIsNot() async throws {
+    @Test func theMicrophoneAndTalkAreThere() async throws {
         let o = try await open(main: true)
         defer { o.close() }
         #expect(o.screen.voice.isAvailable && o.screen.composer.micAvailable)
-        #expect(!o.chat.allowsTalk)
+        #expect(o.chat.allowsTalk)
         #expect(o.screen.voice.talkReadsAloud, "a reply can be read aloud")
 
         let ordinary = try await open(main: true, hq: false)
@@ -206,8 +206,8 @@ extension HQMacTests { @MainActor @Suite("A chat on your Mac, as it looks", .ser
         return view as? T ?? view.subviews.lazy.compactMap { find(type, in: $0) }.first
     }
 
-    /// Models come from HQ on the Mac. No form here asks for a key.
-    @Test func theModelsSheetNeverAsksForAKey() async throws {
+    /// An older HQ on the Mac takes no provider from here: the sheet says what helps, and has no dead button.
+    @Test func theModelsSheetOfAnOlderMacSaysToUpdate() async throws {
         let o = try await open(main: true)
         defer { o.close() }
         let context = ModelMenuContext(chat: o.chat, prefs: ModelPrefs(accountId: o.client.account.id))
@@ -216,7 +216,7 @@ extension HQMacTests { @MainActor @Suite("A chat on your Mac, as it looks", .ser
         o.screen.present(navigation, animated: false)
         sheet.loadViewIfNeeded()
         try? await Task.sleep(for: .seconds(1))
-        #expect(Self.labels(in: navigation.view).contains { $0.contains("Add models in HQ on your Mac.") }, "\(Self.labels(in: navigation.view))")
+        #expect(Self.labels(in: navigation.view).contains { $0.contains("Update HQ on your Mac to use this.") }, "\(Self.labels(in: navigation.view))")
         #expect(!Self.labels(in: navigation.view).contains { $0.contains("Add Provider") })
         o.picture("models")
         navigation.dismiss(animated: false)

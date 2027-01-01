@@ -11,6 +11,7 @@ import { parseMemo } from './voiceMemo'
 import type { Attachment, DesktopEvent, Message, Question, Thread } from './types'
 import { displayMetadata, rowReactions } from './reactions'
 import { commentary, displayText, hiddenBody, hiddenMessage, publicCommentary } from './displayContent'
+import { splitTiles } from './hqTile'
 import { assistantMedia, placedMedia } from './mediaText'
 import { displayExtras } from './changedFiles'
 import { cardTool, conflictingOrderResult, deferredCard, jsonRecord } from './chatCards'
@@ -113,6 +114,8 @@ export function toolTitle(name?: string) {
     schedule_list: 'Checked its schedules',
     schedule_add: 'Added a schedule',
     schedule_remove: 'Deleted a schedule',
+    save_tile: 'Saved a tile',
+    read_tile: 'Read a tile',
   }
   if (!name) return 'Used a tool'
   return Object.hasOwn(known, name) ? known[name] : name.replace(/[_-]/g, ' ').replace(/^\w/, (x) => x.toUpperCase())
@@ -168,6 +171,11 @@ export function attachmentOf(path: string): Attachment {
       } as Record<string, string>
     )[ext] || 'application/octet-stream'
   return { name, path, mime, id: 'path:' + path, bytes: 0 }
+}
+/** A tile that one of HQ's own Bots hands over is the only file such a reply can name. */
+export function ownTiles(raw: string): { text: string; files: Attachment[] } {
+  const { text, values } = splitTiles(raw)
+  return { text, files: values.map(attachmentOf) }
 }
 // Main resolves a delivered path against the chat's working folder.
 function deliveredFiles(text: string, resolved: unknown) {
@@ -1280,7 +1288,7 @@ export function eventIn(
       // OpenClaw text cannot grant access to a path on this Mac or in Hermes.
       const parts =
         p.openclaw === true
-          ? { text: assistantMedia(body).text.trim(), files: [] }
+          ? ownTiles(assistantMedia(body).text.trim())
           : deliveredFiles(body, p.resolved_files)
       next.segmentBuffer = undefined
       const end = waitingFrom(next.rows)
@@ -1296,8 +1304,9 @@ export function eventIn(
           !!run &&
           run === last.run &&
           last.text === parts.text &&
-          !parts.files.length &&
-          !last.files?.length &&
+          (p.openclaw === true && parts.files.length
+            ? parts.files.map((file) => file.path).join() === last.files?.map((file) => file.path).join()
+            : !parts.files.length && !last.files?.length) &&
           (!durableId || !last.id.startsWith('row:')))
       if ((parts.text || parts.files.length) && !duplicate) {
         const before = stream ? undefined : thinkingRow(next.rows, run)

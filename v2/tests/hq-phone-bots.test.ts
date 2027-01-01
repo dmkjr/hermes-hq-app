@@ -314,7 +314,7 @@ test('schedules: made, moved and deleted only for Bots this phone may use', asyn
 
 test('a chat’s look and thinking from a phone', async (t) => {
   const { ask, access, host } = await setup(t)
-  assert.deepEqual((host.hello() as Reply).features.extras, ['session.look', 'thinking'])
+  assert.deepEqual((host.hello() as Reply).features.extras, ['session.look', 'thinking', 'tiles'])
   const key = 'agent:otto:hq-side'
   const made = await ask('sessions.create', { key, agentId: 'otto', thinkingLevel: 'high', icon: 'leaf' })
   assert.deepEqual([made.thinkingLevel, made.icon], ['high', undefined])

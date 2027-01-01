@@ -1,6 +1,7 @@
 import { uiText } from './shared/localization'
 import { askMessage, type HQTask, type ListedGoal } from './shared/tasks'
 import { goalMessage, quietText } from './shared/goalChat'
+import { isHQ } from './shared/availability'
 import { keyFor } from './shared/identity'
 import { attachmentOf } from './shared/messages'
 import { updateWords } from './shared/taskPageHtml'
@@ -56,7 +57,7 @@ async function readTaskThread(link: Link) {
 export function showTaskFile(path: string, task?: Pick<HQTask, 'chat' | 'who' | 'bot'>) {
   const { threads, active } = get()
   const chat = task?.chat
-  const profile = chat?.profile || (task && task.who !== 'me' && task.bot) || (task ? 'default' : active)
+  const profile = chat?.profile || (task && task.who !== 'me' && task.bot) || (task && !isHQ(get().host) ? 'default' : active)
   const file = attachmentOf(path)
   set({
     modal: 'file',

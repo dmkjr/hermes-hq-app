@@ -1,7 +1,7 @@
 import { useEffect } from 'react'
 import { useGatewayScope } from './sessionDirectory'
 import { get, set, useHQ } from '../store'
-import { isOpenClaw } from '../shared/availability'
+import { canOpenWork, isHQ, isOpenClaw } from '../shared/availability'
 import { gatewayScope } from '../sessionReads'
 import { offVisibilityChange, onVisibilityChange, windowHidden } from '../windowVisibility'
 
@@ -21,8 +21,8 @@ function sameTaskChats(current: ReadonlyMap<string, unknown[]>, entries: readonl
 // own creation, reassignment, deletion and cross-device updates.
 export function useTaskChats() {
   const scope = useGatewayScope()
-  const available = useHQ(s => !!s.host && !isOpenClaw(s.host) && s.status === 'online' &&
-    s.bots.some(b => b.id === 'default' && !b.members))
+  const available = useHQ(s => !!s.host && s.status === 'online' && (isHQ(s.host) ? canOpenWork(s.host, 'tasks')
+    : !isOpenClaw(s.host) && s.bots.some(b => b.id === 'default' && !b.members)))
   useEffect(() => {
     if (!available || window.hq.utility) return
     let generation = 0

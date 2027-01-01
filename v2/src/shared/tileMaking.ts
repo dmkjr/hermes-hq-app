@@ -1,4 +1,6 @@
 import { handedPath } from './folderPath'
+import { hqTile, splitTiles } from './hqTile'
+import { changeHQTile, duplicateHQTile, hqTileAction } from './hqTileMaking'
 import { requestLine } from './tileRequests'
 import type { TileSize } from './tiles'
 import type { Message } from './types'
@@ -35,7 +37,7 @@ const shapes: Record<TileSize, string> = {
   large: 'Large (2×2 big square)',
   extraLarge: 'Extra Large (full-width × 3)',
 }
-const sizeWords = (size?: TileSize) => (size ? ` Design it to look great especially at ${shapes[size]}.` : '')
+export const sizeWords = (size?: TileSize) => (size ? ` Design it to look great especially at ${shapes[size]}.` : '')
 
 export function newTilePrompt(what: string, size?: TileSize, schedule: TileSchedule = 'auto') {
   return `Make me a live tile for my Hermes HQ Dashboard showing: ${what}
@@ -47,6 +49,7 @@ If that skill isn't there: one self-contained .html file that fills its window e
 When it's ready, end your reply with the page alone on its own line: MEDIA:/absolute/path/to/the/tile.html (the app pins it to my Dashboard by itself, so don't tell me how to pin it)`
 }
 export function changeTilePrompt(path: string, what: string) {
+  if (hqTile(path)) return changeHQTile(path, what)
   return `Change my Hermes HQ Dashboard tile ${path}: ${what}
 
 Use the hermes-hq-push:dashboard-tile skill (open it with skill_view first). Change that same tile in place, the way the skill says: keep its path, its name (unless I asked for a new one), the job that keeps it fresh (its <meta name="hq-tile-job">) and everything I didn't ask to change. If a scheduled job or a refresh script rewrites this tile, change it too so the next update keeps the change. Run check_tile.py until it passes and look at the pictures it makes.
@@ -54,6 +57,7 @@ Use the hermes-hq-push:dashboard-tile skill (open it with skill_view first). Cha
 If you need something from me first (which data, a sign-in), ask me and leave out the MEDIA line. When it's done, say in a line or two what you changed, then end your reply with the page alone on its own line: MEDIA:${path}`
 }
 export function duplicateTilePrompt(path: string, name: string, what: string, size?: TileSize) {
+  if (hqTile(path)) return duplicateHQTile(path, name, what, sizeWords(size))
   return `Make me a new live tile for my Hermes HQ Dashboard based on my existing tile “${name}” (${path}), but changed to show: ${what}
 
 Use the hermes-hq-push:dashboard-tile skill (open it with skill_view first). Read ${path} for its visual style and structure, then write the new tile to a NEW .html file (do not overwrite ${path}).${sizeWords(size)} Keep it up to date with its own scheduled job on a sensible schedule, and tell me how often. Run check_tile.py until it passes and look at the pictures it makes.
@@ -63,6 +67,7 @@ When it's ready, end your reply with the new page alone on its own line: MEDIA:/
 
 /** A tile's own button, as its Bot gets it: the page's words, and which file shows the outcome. */
 export function tileActionPrompt(path: string, name: string, prompt: string) {
+  if (hqTile(path)) return hqTileAction(path, name, prompt)
   return `${prompt}
 
 (Asked from my Hermes HQ tile “${name}”, ${path}. Do it, then give that tile its new data in place so it shows the result (the way the hermes-hq-push:dashboard-tile skill says); keep its look, its name and its job. Reply in a line or two.)`
@@ -78,6 +83,7 @@ If a scheduled job or a refresh script rewrites this tile, make sure its next ru
 export function pagePath(text: string, handed = false) {
   const last = (pattern: RegExp) => [...text.matchAll(pattern)].at(-1)?.[1]
   return (
+    splitTiles(text).values.at(-1) ??
     last(/MEDIA:\s*`?((?:~?\/|[a-z]:[\\/])[^\s`"'<>]+?\.html?)`?(?=\s|$)/gi) ??
     (handed ? undefined : last(/(?:^|[\s`("'])((?:~?\/|[a-z]:[\\/])[^\s`"'<>()]+?\.html?)(?=[\s`)"'.,:;]|$)/gi))
   )
@@ -103,7 +109,7 @@ export function tileTurn(rows: Message[], id: string, handed = false) {
       replied = true
       // A page sent as a file has already left the words.
       const file = m.files?.findLast(
-        (f) => f.path && !f.roomFile && !f.missing && handedPath(f.path) && /\.html?$/i.test(f.path),
+        (f) => f.path && !f.roomFile && !f.missing && (hqTile(f.path) || (handedPath(f.path) && /\.html?$/i.test(f.path))),
       )?.path
       path = file ?? pagePath(m.text, handed) ?? path
     }

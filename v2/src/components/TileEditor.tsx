@@ -11,6 +11,8 @@ import { useLayoutEffect, useRef, useState } from 'react'
 import { FolderOpen, CalendarClock, ChartColumn } from 'lucide-react'
 import { Face } from './Face'
 import { TileIdeas } from './TileIdeas'
+import { isHQ } from '../shared/availability'
+import { newHQTile } from '../shared/hqTileMaking'
 import { errorText } from '../shared/identity'
 import { SharedFiles, type SharedFile } from './SharedFiles'
 import { TileFace } from './TilePreview'
@@ -29,7 +31,7 @@ import {
 import { requestTile } from '../tileWork'
 import { changeTile, makeTile } from '../tileMakers'
 import {
-  duplicateTilePrompt, hasChange, newTilePrompt, quickChanges, tileSchedules, toggleChange, type TileSchedule,
+  duplicateTilePrompt, hasChange, newTilePrompt, quickChanges, sizeWords, tileSchedules, toggleChange, type TileSchedule,
 } from '../shared/tileMaking'
 import { newLead } from '../shared/tileRequests'
 import { get, toast, useHQ } from '../store'
@@ -75,10 +77,13 @@ export function TileEditor({
   protect,
   favoritePage,
 }: Props) {
+  // HQ's own Bots save a tile themselves, so there is no draft to review and no format to choose.
+  const hq = useHQ((s) => isHQ(s.host))
+  const counted = useHQ((s) => !isHQ(s.host) || !!s.host?.hqCan?.usage)
   const [format, formatAs] = useState<NativeFormat | 'scheduled'>('auto')
   const [updates, updateEvery] = useState<TileSchedule>('auto')
   const [sending, wait] = useState(false)
-  const [source, connect] = useState<LiveSource>('usage')
+  const [source, connect] = useState<LiveSource>(counted ? 'usage' : 'jobs')
   const bots = useHQ((s) => s.bots).filter((b) => !b.members && !b.hidden && (!ownerIds || ownerIds.includes(b.id)))
   const drawn = useHQ((s) => !!sourceKey && s.prefs.tilePreviews.includes(sourceKey))
   const online = useHQ((s) => s.status === 'online' && !s.host?.readOnly)
@@ -90,7 +95,7 @@ export function TileEditor({
   const [symbol, icon] = useState(existing?.symbol || '')
   const [name, rename] = useState(initialName)
   const [tab, setTab] = useState<(typeof sources)[number]>('Ask a Bot')
-  const [fileMode, setFileMode] = useState<(typeof fileSources)[number]>('Add a file')
+  const [fileMode, setFileMode] = useState<(typeof fileSources)[number]>(hq ? 'From chat' : 'Add a file')
   const mode = tab === 'Files' ? fileMode : tab
   const prompt = useRef<HTMLTextAreaElement>(null)
   const [page, move] = useState(initialPage)
@@ -109,7 +114,7 @@ export function TileEditor({
   const varying = form.kind === 'change' || form.kind === 'duplicate'
   const asking = varying || (form.kind === 'new' && mode === 'Ask a Bot')
   // The Bot makes, schedules and pins these by itself. Other formats are reviewed in chat first.
-  const making = varying || (asking && format === 'scheduled')
+  const making = varying || (asking && (hq || format === 'scheduled'))
   const ownerProfile = bots.find((b) => b.id === (varying ? form.pin.profile : profile))
   const fromLink = mode === 'Web link'
   // How often the tile is kept fresh, when a job does it. The change can be asked for without knowing.
@@ -168,7 +173,7 @@ export function TileEditor({
         await makeTile({ profile: form.pin.profile, kind: 'duplicate', sourceKey, page, size,
           maker: { name, path, what }, prompt: duplicateTilePrompt(path, name, what, size) })
       } else await makeTile({ profile, kind: 'new', page, size, maker: { what }, favoritePage,
-        prompt: newTilePrompt(what, size === 'small' ? undefined : size, updates) })
+        prompt: hq ? newHQTile(what, sizeWords(size === 'small' ? undefined : size), updates) : newTilePrompt(what, size === 'small' ? undefined : size, updates) })
       toast(uiText(form.kind === 'change' ? '%@ is changing your tile' : '%@ is making your tile').replace('%@', () => ownerProfile!.name))
       protect()
       close()
@@ -374,7 +379,7 @@ export function TileEditor({
                     ? '%@ changes it in a new chat. The tile stays where it is and shows it’s being changed, then it’s drawn again when it’s done.'
                     : '%@ copies this tile’s style into a new tile in a separate chat. The original tile stays untouched.')
                     .replace('%@', () => ownerProfile.name)}
-                  {form.kind === 'change' && ' ' + uiText('HQ keeps the current design in Versions.')}
+                  {form.kind === 'change' && !hq && ' ' + uiText('HQ keeps the current design in Versions.')}
                 </p>}
               </>
             )}
@@ -397,21 +402,21 @@ export function TileEditor({
                       onChange={(e) => describe(e.target.value)}
                     />
                     <p className="hint">
-                      {making ? uiText('The Bot creates and pins a scheduled HTML tile.')
+                      {hq ? uiText('The Bot makes it in a new chat. It appears here when it’s ready.') : making ? uiText('The Bot creates and pins a scheduled HTML tile.')
                         : 'Review the draft in chat before sending. Pin the result from the reply.'}
                     </p>
                   </>
                 ) : live ? (
                   <>
                     <div className="tile-options" role="group" aria-label={uiText("Live data source")}>
-                      {Object.entries(liveSources).map(([id, name]) => (
+                      {Object.entries(liveSources).filter(([id]) => id !== 'usage' || counted).map(([id, name]) => (
                         <button
                           key={id}
                           aria-pressed={source === id}
                           onClick={() => connect(id as LiveSource)}
                         >
                           {id === 'usage' ? <ChartColumn size={16} /> : <CalendarClock size={16} />}
-                          {name}
+                          {uiText(name)}
                         </button>
                       ))}
                     </div>
@@ -421,7 +426,7 @@ export function TileEditor({
                   </>
                 ) : (
                   <div className="tile-options" role="group" aria-label={uiText("File source")}>
-                    {fileSources.map((item) => (
+                    {fileSources.filter((item) => !hq || item !== 'Add a file').map((item) => (
                       <button
                         key={item}
                         aria-pressed={mode === item}
@@ -468,7 +473,7 @@ export function TileEditor({
                         }}
                       />
                     )}
-                    <div className="tile-choice">
+                    {!hq && <div className="tile-choice">
                       <span>{uiText("Format")}</span>
                       <Select
                         label={uiText("Tile format")}
@@ -482,7 +487,7 @@ export function TileEditor({
                             resize('medium')
                         }}
                       />
-                    </div>
+                    </div>}
                     {making && <div className="tile-choice">
                       <span>{uiText('Updates')}</span>
                       <Select label={uiText('Tile updates')} value={updates} change={updateEvery}
@@ -517,7 +522,7 @@ export function TileEditor({
                 )}
               </>
             )}
-            {(pin || (!asking && !live && value)) && <p className="hint tile-path">{pin?.value || value}</p>}
+            {(hq ? pin?.kind === 'link' || (fromLink && value) : pin || (!asking && !live && value)) && <p className="hint tile-path">{pin?.value || value}</p>}
             {!asking && (
               <>
                 <label className="field-label" htmlFor="tile-name">
@@ -549,7 +554,7 @@ export function TileEditor({
                 />
               </div>
             )}
-            {!pin && !asking && !live && (
+            {!pin && !asking && !live && (!hq || fromLink) && (
               <p className="hint">
                 HQ syncs the {fromLink ? 'link' : 'file path'} and tile settings across your devices.
               </p>

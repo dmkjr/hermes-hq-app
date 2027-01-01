@@ -43,7 +43,7 @@ import {
 import type { ModelOptionProvider } from '../../../vendor/hermes/gateway-contract.generated'
 import { isSetupArea } from '../../shared/modelSetup'
 import { matchWords, pretty, type AgentPage, modelLinks } from '../../shared/agent'
-import { isRemote } from '../../shared/availability'
+import { isHQ, isRemote } from '../../shared/availability'
 import { compareProviders } from '../../shared/providerMenus'
 import { modal, navigate, useHQ } from '../../store'
 import { Button, copy, Feedback, Row, Section, Select, Spinner, useResource } from '../ui'
@@ -68,6 +68,7 @@ import { SafetyRules } from './SafetyRules'
 import { UserDevice } from './UserDevice'
 import { AgentMachines, MachinesRow } from './AgentMachines'
 import { GatewayUsage } from './GatewayUsage'
+import { HQUsage } from './HQUsage'
 import { Logs, Analytics } from './Diagnostics'
 import { Pairing, Webhooks } from './Messaging'
 const ModelSetup = lazy(() => import('./models/ModelSetup'))
@@ -81,6 +82,7 @@ const modelIcons = {
 const Setup = lazy(() => import('./Setup'))
 
 export function AgentFeatures({ page, ...props }: FeatureProps & { page: AgentPage }) {
+  const hq = useHQ((s) => isHQ(s.host))
   const remote = useHQ((s) => isRemote(s.host))
   if (page === 'extensions' && !props.local && props.query === 'hq-updates')
     return (
@@ -142,7 +144,8 @@ export function AgentFeatures({ page, ...props }: FeatureProps & { page: AgentPa
         />
       </>
     )
-  if (page === 'system' && props.query === 'gateway-usage') return <GatewayUsage />
+  if (page === 'system' && props.query === 'gateway-usage')
+    return hq ? <HQUsage profile={props.bot.id} /> : <GatewayUsage />
   if (page === 'system' && props.query === 'machines') return <AgentMachines protect={props.protect} />
   if (page === 'system' && props.query === 'logs')
     return remote ? <GatewayLogs key={props.bot.id} {...props} /> : <Logs {...props} />

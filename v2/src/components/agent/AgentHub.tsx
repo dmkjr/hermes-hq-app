@@ -3,6 +3,7 @@ import { uiText } from '../../shared/localization'
 import { canReturnToSearch, returnToSearch } from '../../searchReturn'
 import { useState, useEffect, useLayoutEffect, useRef } from 'react'
 import {
+  Activity,
   Monitor,
   ArrowLeft,
   ArrowRight,
@@ -187,9 +188,12 @@ export default function AgentHub({ bot, t, local = false }: { bot: Bot; t?: Thre
                 ? canOpenPreference(host, route.tab)
                 : canOpenAgent(host, route.page, route.query),
             )
+            // Beside Models & keys, as HQ's own Bots have no system page to find it on.
+            .flatMap((item) => hq && item.route.page === 'model' && canOpenAgent(host, 'system', 'gateway-usage')
+              ? [item, link('system', 'gateway-usage', 'Token Usage', Activity)] : [item])
             .map((item) => {
               if (hq && item.route.page === 'model') return { ...item, name: 'Models & keys' }
-              if (!remote) return item
+              if (!remote || same(item.route, { page: 'system', query: 'gateway-usage' })) return item
               if (item.route.page === 'system')
                 return { ...item, name: isOpenClaw(host) ? 'OpenClaw tools' : 'System status' }
               if (item.route.page === 'preferences' && item.route.tab === 'Voice & microphone')
@@ -611,7 +615,7 @@ export default function AgentHub({ bot, t, local = false }: { bot: Bot; t?: Thre
                 </div>
               ) : reviewOpen ? null : route.page === 'preferences' ? (
                 <SettingsContent {...props} tab={route.tab} focus={route.focus} />
-              ) : route.page === 'system' && isOpenClaw(host) ? (
+              ) : route.page === 'system' && isOpenClaw(host) && !(hq && route.query === 'gateway-usage') ? (
                 <ClawSections
                   key={bot.id}
                   profile={bot.id}

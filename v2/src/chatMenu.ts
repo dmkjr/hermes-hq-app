@@ -11,7 +11,7 @@ import { protectedChat } from './shared/sessionReview'
 import { readsAloud } from './shared/voicePreferences'
 import { setReadReplies } from './replyReader'
 import { startTalk } from './startTalk'
-import { get, hasUnread, markSeen, markUnread, modal, set, settings, toast, useHQ, type State } from './store'
+import { get, hasUnread, markSeen, markUnread, modal, openAgent, set, settings, toast, useHQ, type State } from './store'
 
 /** The open side chat's list row: only it knows whether the chat is pinned or unread. */
 export const useChatRow = create<{ key?: string; row?: SessionRow }>(() => ({}))
@@ -49,7 +49,7 @@ export function chatMenuState(s: State, listed = useChatRow.getState()): ChatMen
     unread: side ? !!row && online && !readonly && !row.running && !protectedChat(row) : !draft,
     model: !room,
     prompts: true,
-    usage: !claw && !room && online,
+    usage: (!claw || !!host?.hqCan?.usage) && !room && online,
     prices: !claw && !room && online,
     files: folder || chatFileCount(bot.id, t.sid) > 0,
     changes: folder,
@@ -61,6 +61,7 @@ export function chatMenuState(s: State, listed = useChatRow.getState()): ChatMen
     pinned: side ? !!row?.pinned : bot.pinned && !bot.hidden,
     unread: side ? !!row?.unread : hasUnread(bot, prefs),
     readAloud: readsAloud(prefs),
+    tokens: isHQ(host),
   }
 }
 
@@ -130,7 +131,7 @@ export function chatMenuAction(id: string) {
     case 'prompts':
       return modal('snippets')
     case 'usage':
-      return settings('Usage', bot.id)
+      return isHQ(s.host) ? openAgent('system', 'gateway-usage', bot.id) : settings('Usage', bot.id)
     case 'prices':
       modal('model')
       return set({ modelPrices: true })

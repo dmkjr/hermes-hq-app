@@ -19,6 +19,7 @@ import {
 } from '../shared/chatCards'
 import { uiText } from '../shared/localization'
 import { toast } from '../store'
+import { usePhotoReads } from '../webReads'
 import { Button, Dialog, Spinner } from './ui'
 import './cardPhotos.css'
 
@@ -36,10 +37,11 @@ function readPhoto(request: CardPhotoRequest) {
   return work
 }
 function usePhoto(request: CardPhotoRequest, near = true) {
+  const reads = usePhotoReads()
   const key = JSON.stringify(request)
   const [state, show] = useState<{ key: string; photo?: CardPhoto }>()
   useEffect(() => {
-    if (!near) return
+    if (!near || !reads) return
     let active = true
     void readPhoto(JSON.parse(key)).then((photo) => {
       if (active) show({ key, photo })
@@ -47,9 +49,9 @@ function usePhoto(request: CardPhotoRequest, near = true) {
     return () => {
       active = false
     }
-  }, [key, near])
+  }, [key, near, reads])
   const current = state?.key === key ? state.photo : undefined
-  return { ...current, loading: !current }
+  return { ...current, loading: reads && !current }
 }
 /** Photos load when they are about to be seen, never for a whole chat at once. */
 function useNear() {

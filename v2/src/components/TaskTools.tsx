@@ -8,6 +8,7 @@ import { offersTaskPage } from '../shared/taskPageHtml'
 import { sendTaskPageUpdate } from '../taskThread'
 import { useEffect, useRef, useState, type HTMLAttributes } from 'react'
 import { ArrowDown, ArrowUp, ArrowUpRight, ChevronLeft, ChevronRight, Clipboard, Eye, Share } from 'lucide-react'
+import { isHQ } from '../shared/availability'
 import { get, selectBot, setDraft, shareText, toast, useHQ } from '../store'
 import { workSymbols } from './WorkSymbols'
 import { useIdeasLook, useIdeaUndo } from './TaskIdeasLook'
@@ -408,6 +409,7 @@ export function TaskResults({
   linkDraft:string
   setLink:(value:string)=>void
 }) {
+  const hq = useHQ((s) => isHQ(s.host))
   const offered = offersTaskPage(task)
   const page = useResource(
     async () => {
@@ -452,7 +454,7 @@ export function TaskResults({
   return (
     <>
       <details className="task-panel">
-        <summary>{uiText("Task page and deliverables")}</summary>
+        <summary>{hq ? uiText("Files and links") : uiText("Task page and deliverables")}</summary>
         <TaskAttachments task={task} profile={profile} files={files} disabled={disabled} document={document}
           linkDraft={linkDraft} setLink={setLink} revise={chat&&target&&!readOnly?revise:undefined}/>
         {page.error || !data ? (
@@ -530,7 +532,7 @@ export function TaskResults({
           .reverse()
           .map((item, i) => (
             <Row key={i} detail={item.by + ' · ' + new Date(item.at).toLocaleString()}>
-              {item.text}
+              {hq ? logWords(item.text) : item.text}
             </Row>
           ))}
         {!task.log?.length && !task.created_at && <p>{uiText("No changes recorded yet.")}</p>}
@@ -538,11 +540,20 @@ export function TaskResults({
     </>
   )
 }
+/** What HQ writes in a task’s history, in the person’s language. A Bot’s own words stay as they are. */
+export function logWords(text: string) {
+  for (const [form, words] of [[/^Given to (.+)$/, 'Given to %@'], [/^Ticked “(.+)”$/, 'Ticked “%@”'], [/^repeats: due (.+)$/, 'repeats: due %@']] as const) {
+    const found = form.exec(text)
+    if (found) return uiText(words).replace('%@', () => found[1])
+  }
+  return uiText(text)
+}
 function useHQBot(id?: string) {
   return useHQ((s) => s.bots.find((b) => !b.members && b.id === id))
 }
 
 export function TaskSettings({ list, bots, apply, protect, busy, back, reminders }: SubpageProps & { reminders?: () => void }) {
+  const hq = useHQ((s) => isHQ(s.host))
   const [before] = useState(list.settings!)
   const [fields, stage] = useState<Partial<TaskPreferences>>({})
   function change(update: Partial<TaskPreferences>) {
@@ -584,8 +595,8 @@ export function TaskSettings({ list, bots, apply, protect, busy, back, reminders
         </div>
       )}
       <p>
-        Applies to all Bots on this gateway. Turning Tasks off keeps your lists and stops background
-        preparation.
+        {hq ? uiText("For all Bots on this Mac. Turning Tasks off keeps your tasks and lists.")
+          : 'Applies to all Bots on this gateway. Turning Tasks off keeps your lists and stops background preparation.'}
       </p>
       <fieldset className="task-fields" disabled={busy}>
         <label>
@@ -618,7 +629,7 @@ export function TaskSettings({ list, bots, apply, protect, busy, back, reminders
             <option value="off">{uiText("Off")}</option>
           </select>
         </label>
-        <label>
+        {!hq && <><label>
           {uiText("Preparation runs per day")}
           <input
             type="number"
@@ -661,7 +672,7 @@ export function TaskSettings({ list, bots, apply, protect, busy, back, reminders
             value={value.quiet_end}
             onChange={(e) => change({ quiet_end: e.target.value })}
           />
-        </label>
+        </label></>}
         {list.ideas && (
           <>
             <label className="task-notes">

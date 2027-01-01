@@ -187,8 +187,8 @@ function InfoLayout({
 }) {
   const [view, choose] = useState<InfoSection>('Brain')
   const linked = useHQ((s) => typeof s.manage === 'object')
-  // OpenClaw keeps no list of what its agents made.
-  const files = useHQ((s) => !bot.members && !!workRoute(s.host, 'files'))
+  // OpenClaw keeps no list of what its agents made. HQ's own Bots have a Files page.
+  const files = useHQ((s) => !bot.members && !isOpenClaw(s.host) && !!workRoute(s.host, 'files'))
   const tabs = files ? sections : sections.filter((tab) => tab !== 'Artifacts')
   return (
     <main className="manage" aria-label={uiText("Bot Info")}>
@@ -518,11 +518,14 @@ function BotPanels({ bot, editor }: { bot: Bot; editor?: ReturnType<typeof useBo
                   <Row icon={Grid2X2Plus} action={() => modal('apps', bot.id)}>
                     {uiText("Connect apps")}
                   </Row>
-                ) : connections === 'hq' ? (
+                ) : connections === 'hq' ? (<>
+                  <Row icon={Grid2X2Plus} action={() => modal('apps', bot.id)}>
+                    {uiText("Connect apps")}
+                  </Row>
                   <Row icon={Settings2} detail={uiText('What runs your Bots')} action={() => openAgent('model', undefined, bot.id)}>
                     {uiText('Models & keys')}
                   </Row>
-                ) : (
+                </>) : (
                   <Row icon={Settings2} detail={host?.gatewayName} action={() => openNative('gateway')}>
                     OpenClaw gateway
                   </Row>

@@ -97,6 +97,7 @@ const reads = new Set<keyof Ops>([
   'remotePreview',
   'hqFile',
   'hqFiles',
+  'hqUsage',
   'replyImage',
   'artifactPreview',
   'tilePreview',

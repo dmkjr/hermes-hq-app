@@ -21,6 +21,8 @@ import {
   ChevronDown,
 } from 'lucide-react'
 import { useLayoutEffect, useRef, useState } from 'react'
+import { isHQ } from '../shared/availability'
+import { get } from '../store'
 import { ideaTones } from '../icons/catalog'
 import type { Bot } from '../shared/types'
 
@@ -144,7 +146,9 @@ export function TileIdeas({ bot, choose }: { bot: Bot; choose: (text: string, fo
     if (expanded) next.current?.focus()
   }, [expanded])
   const signals = [bot.name, bot.id, bot.description].join(' ').toLowerCase()
+  // A list of emails to sort needs a format that only Hermes' Bots are taught.
   const ideas = catalog
+    .filter((idea) => !idea.format || !isHQ(get().host))
     .map(({ keywords, ...idea }) => ({
       ...idea,
       fit: keywords.some((word) => signals.includes(word)),

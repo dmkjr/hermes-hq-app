@@ -241,7 +241,7 @@ test('a window opens a file of the list by its id', async (t) => {
   const { id } = await s.named('plan.md')
   const shown: string[] = []
   const open = (more: object) => hqFile({ profile: 'otto', sid: main, action: 'preview', ...more }, {
-    bots: { file: () => assert.fail(), botFolder: () => assert.fail(), chatFile: (_, sid, id) => s.files.find(sid, id) },
+    bots: { file: () => assert.fail(), botFolder: () => assert.fail(), chatFile: (_, sid, id) => s.files.find(sid, id), tiles: undefined as never },
     chat: { mentions: () => assert.fail('an id needs no name in the text') }, reveal: (path) => void shown.push(path),
     files: { inspectTile: async (_path, _whole, folder) => ({ name: 'plan.md', data: folder } as never) },
   })

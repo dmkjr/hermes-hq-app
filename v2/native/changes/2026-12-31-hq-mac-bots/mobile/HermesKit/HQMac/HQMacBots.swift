@@ -308,8 +308,8 @@ nonisolated struct HQMacBots: Sendable {
 
     // MARK: Asking
 
-    private func ask(_ method: String, _ params: [String: JSONValue]) async throws -> JSONValue {
-        guard offers(method) else { throw HQMacProblem(words: hqText("Update HQ on your Mac to do this here.")) }
+    func ask(_ method: String, _ params: [String: JSONValue]) async throws -> JSONValue {
+        guard offers(method) else { throw HQMacProblem(words: HQMacOlder.words) }
         return try await client.openClawRequest(method, params: .object(params), timeout: .seconds(30))
     }
     private func text(_ json: JSONValue) throws -> HQMacText {
@@ -319,7 +319,7 @@ nonisolated struct HQMacBots: Sendable {
     /// The lists read again.
     private func tell() { client.hqBotsChanged() }
 
-    private var unread: HQMacProblem { HQMacProblem(words: hqText("HQ couldn’t read what your Mac sent. Try again.")) }
+    var unread: HQMacProblem { HQMacProblem(words: hqText("HQ couldn’t read what your Mac sent. Try again.")) }
     private var unsure: HQMacProblem { HQMacProblem(words: HQMacWords.didNot) }
     static var unproven: HQMacProblem { HQMacProblem(words: hqText("Confirm that it is you before you allow this.")) }
 

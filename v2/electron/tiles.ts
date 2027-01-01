@@ -15,6 +15,7 @@ import { record, string } from '../src/shared/identity'
 import { safeArtifactPath } from '../src/shared/artifacts'
 import {
   tileSizes,
+  validPin,
   tilePage,
   sameTile,
   tileSource,
@@ -38,18 +39,6 @@ import type { Hermes } from './gateway'
 const key = 'hermes-hq-sync.pins'
 type Dashboard = Pick<TileBoard, 'pins' | 'pages' | 'at'>
 const conflict = 'Tiles changed on another device. Refresh Tiles before trying again.'
-
-function validPin(pin: Tile) {
-  return (
-    pin &&
-    ['file', 'image', 'link'].includes(pin.kind) &&
-    [pin.id, pin.value, pin.profile].every((v) => string(v)) &&
-    [pin.label, pin.sessionId, pin.sessionTitle].every((v) => typeof v === 'string') &&
-    [pin.title, pin.page, pin.pageTitle, pin.jobId].every((v) => v == null || typeof v === 'string') &&
-    (pin.size == null || Object.hasOwn(tileSizes, pin.size)) &&
-    Number.isFinite(pin.pinnedAt)
-  )
-}
 
 // Reject unrecognized data before editing. Preserve fields added by other HQ
 // clients, including the job, model, versions and source chat of each tile.

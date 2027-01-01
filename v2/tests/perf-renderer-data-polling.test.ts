@@ -342,6 +342,7 @@ const virtualModules = new Map<string, string>([
     export const canOpenWork = () => true
     export const isRemote = () => false
     export const isOpenClaw = () => false
+    export const isHQ = () => false
     export const useGatewayScope = () => 'scope-poll'
     export const useDirectory = () => ({ bots: [], profiles: [], signature: 's', owner: 'scope-poll' })
     export const useProfileActivity = () => ({ revision: 0, profiles: new Set() })

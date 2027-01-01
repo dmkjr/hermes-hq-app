@@ -163,12 +163,12 @@ export function taskWatcher(task: HQTask, sections?: TaskSection[]) {
 }
 
 // Only a personal task without a watcher can fall back to the Bot that captured it.
-export function taskChatTarget(task:HQTask, available:(id:string)=>boolean, sections?:TaskSection[]) {
+export function taskChatTarget(task:HQTask, available:(id:string)=>boolean, sections?:TaskSection[], helper = 'default') {
   if (task.chat) return task.chat.profile
   if (task.who!=='me') return task.bot || undefined
   const watcher = taskWatcher(task, sections)
   if (watcher) return available(watcher) ? watcher : undefined
-  return [task.sourceProfile,task.createdBy,'default'].find(
+  return [task.sourceProfile,task.createdBy,helper].find(
     (id):id is string=>!!id && id !== 'you' && available(id),
   )
 }

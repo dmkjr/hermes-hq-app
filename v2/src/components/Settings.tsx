@@ -1506,7 +1506,7 @@ function NotificationsTab(props: PageProps) {
           </Section>
           <Section title={uiText('Notify me about')}>
             {(Object.keys(categories) as Category[])
-              .filter((key) => (!claw || !hermesOnlyAlerts.has(key)) && (!hq || !gatewayAlerts.has(key)))
+              .filter((key) => (!claw || !hermesOnlyAlerts.has(key) || (key === 'tasks' && canOpenWork(get().host, 'tasks'))) && (!hq || !gatewayAlerts.has(key)))
               .map((key) => (
                 <Row
                   key={key}

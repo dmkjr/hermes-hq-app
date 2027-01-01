@@ -6,6 +6,9 @@
 .gateway-report .section-title {
   flex-wrap: wrap;
 }
+.gateway-report .section-title > span:first-child {
+  margin-right: auto;
+}
 .gateway-report .usage-summary {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));

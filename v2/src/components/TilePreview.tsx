@@ -24,7 +24,7 @@ import { tileName, tileOwner, tileReference, tileSource, webLink, type Tile } fr
 import { Button, Feedback, Menu, Spinner, type Action, type MenuPoint } from './ui'
 import { PinnedDocument } from './PinnedDocument'
 import { drawnDocument } from '../shared/pictures'
-import { isRemote } from '../shared/availability'
+import { isHQ, isRemote } from '../shared/availability'
 
 // A template's document is inert. Keep styles and static markup, strip active
 // content and URLs before putting it into an isolated, scriptless frame.
@@ -445,7 +445,7 @@ export function TilePreview({ pin, full = false,protect,reportState,menu }: { pi
       <div className="tile-meta">
         <small>
           {data?(data.live?'Live · ':'Native · '):interactive ? 'Interactive · ' : page ? (active?'Controls enabled · ':'Static preview · ') : ''}
-          {pin.value}
+          {isHQ(get().host)&&pin.kind!=='link'?tileName(pin):pin.value}
         </small>
          {!interactive&&bot&&protect&&writable&&!candidate&&!sending&&!sent&&(data||page)&&
           <button className="secondary" aria-pressed={feedback} disabled={editing} onClick={()=>{ask(!feedback);find(false);viewSource(false);select('')}}>{feedback?'Close comments':uiText("Ask Bot")}</button>}

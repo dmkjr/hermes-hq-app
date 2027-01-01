@@ -26,6 +26,15 @@ To keep approved cards in view while chatting, use **Page options → Open dashb
 
 <img src="tiles-iphone.png" height="410" alt="iPhone board with token usage, launch progress, leads and jobs"> <img src="tiles-add-iphone.png" height="410" alt="Add Tile on iPhone with a prompt, Bot portraits and suggested ideas"> <img src="tiles-ipad.png" height="410" alt="iPad in dark mode showing the launch report over the board">
 
+## Tiles of Bots that run in HQ
+
+The page is the same for Bots that run in HQ. Ask on the page, or ask in a chat and choose **Add to Tiles** under the reply. The Bot saves the tile in its own folder, and a changed tile is drawn again in its place. Phones linked to this HQ share the board.
+
+- **Files** lists the pages a Bot wrote with its file tools and named in a chat. Other files on this computer can’t be chosen.
+- Tiles that load something from the network aren’t saved. The Bot puts the data in the tile and uses a schedule to keep it fresh.
+- **Token usage** shows once HQ counts usage for these Bots.
+- Earlier versions, page updates and widgets on other devices aren’t available for these tiles.
+
 ## Select emails to trash or file
 
 Open **Add Tile → Ask a Bot** and choose a Bot with access to your mail. Pick **Unread emails I can select to trash or file**, or describe the messages you want and set **Format** to **Email triage**. Review the request in chat, send it, then choose **Add to Tiles** on the reply.

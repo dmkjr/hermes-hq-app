@@ -1275,7 +1275,9 @@ export function navigate(
   if (page === 'skills') return modal('skills', profile || workProfile())
   if (s.recording && (page !== 'chat' || s.sessionOrigin))
     return toast('Finish or discard your recording before leaving Chat.')
-  const target = profile || (page === 'files' && !s.workspace ? s.active : workProfile())
+  const named = profile || (page === 'files' && !s.workspace ? s.active : workProfile())
+  // Links and reminders name the main Bot of a gateway. HQ's own Bots have none, and share one list.
+  const target = page === 'tasks' && isHQ(s.host) && !s.bots.some((b) => b.id === named && !b.members) ? workProfile() : named
   if (!task && page === s.workspace?.page && target === s.workspace.profile) return modal()
   guardWorkspace(() => {
     // Explicit profile routes are used by Expand Sessions and Search Sessions.
@@ -6030,6 +6032,10 @@ export function receive(ev: DesktopEvent) {
     window.dispatchEvent(new Event('hq.tasks.changed'))
     return
   }
+  if (ev.kind === 'refresh' && ev.tiles) {
+    window.dispatchEvent(new CustomEvent('hq.tiles.changed', { detail: ev.tiles }))
+    return
+  }
   if (ev.kind === 'refresh' && ev.jobs) return
   if (ev.kind === 'sendSaved') {
     if (retries.get(ev.id)?.profile === ev.profile) savedSends.get(ev.id)?.()
@@ -6109,7 +6115,7 @@ export function receive(ev: DesktopEvent) {
   )
     return
   if (ev.kind === 'refresh') {
-    if (ev.tasks || ev.jobs || ev.projects) return
+    if (ev.tasks || ev.jobs || ev.projects || ev.tiles) return
     if (ev.rooms) {
       if (ev.profile === 'default') {
         clearTimeout(groupTimer)
@@ -6524,7 +6530,7 @@ export function command(action: string, profile?: string, sid?: string) {
   }
   if (get().gatewayOpen) return
   if (action === 'gateways') return set({ gatewayOpen: true })
-  if (isOpenClaw(get().host) && ['apps', 'new', 'agent', 'watch'].includes(action) && !(action === 'new' && isHQ(get().host))) return
+  if (isOpenClaw(get().host) && ['apps', 'new', 'agent', 'watch'].includes(action) && !(['new', 'apps'].includes(action) && isHQ(get().host))) return
   if (get().host?.readOnly && ['new', 'attach', 'newChat', 'watch'].includes(action))
     return toast(readOnlyMessage)
   if (get().modal === 'agent' && action === 'search') {

@@ -71,7 +71,7 @@ const said = (rows: { role: string; text: string }[]) => rows.filter((row) => ro
 test('a chat in a project keeps its place when it is changed and copied, from the Mac and from a phone', async (t) => {
   const s = await setup(t)
   const { chat, idle, open, project, files, phone } = s
-  assert.deepEqual(chat.can, { projects: true, rewind: true, branch: true, files: true, thinking: true })
+  assert.deepEqual(chat.can, { projects: true, rewind: true, branch: true, files: true, tasks: true, thinking: true, usage: true, tiles: true })
 
   const garden = await chat.createProject({ profile: 'otto', name: 'Garden' })
   assert.deepEqual((await phone('projects.list')).projects.map((one: Reply) => [one.id, one.name]), [[garden.id, 'Garden']])

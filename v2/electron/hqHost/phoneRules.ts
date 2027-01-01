@@ -81,7 +81,7 @@ const message = inChat(...version, 'message', 'idempotencyKey')
 /** The bytes of a file and what it is called. A place on this Mac never gets through. */
 const file = only('type', 'mimeType', 'fileName', 'content')
 const search = only('query', 'agentId', 'limit')
-const making = only('sessionKey', 'key', 'agentId', 'label', 'displayName', 'category', 'model', 'thinkingLevel', 'fork', 'parentSessionKey', 'projectId')
+const making = only('sessionKey', 'key', 'agentId', 'label', 'displayName', 'category', 'model', 'thinkingLevel', 'fork', 'parentSessionKey', 'projectId', 'hidden')
 const patching = inChat(...version, 'label', 'archived', 'pinned', 'model', 'unread', 'expectedMarkedUnreadAt', 'thinkingLevel', 'icon', 'color', 'snoozedUntil', 'projectId')
 const schedule = aSchedule('expectedConfigRevision')
 /** Never a folder. A setting these Bots don't have gets through, so that it is refused and not lost without a word. */
@@ -110,6 +110,39 @@ const notes = (...names: string[]): Clean => {
   return (params) => needs(kinds(pick(params), isText, 'revision', 'text'), 'revision', 'text')
 }
 
+/** Changing one that is saved needs a yes that the person just gave. */
+const aProvider = (...names: string[]): Clean => (p) =>
+  needs(kinds(yesNo(only('provider', 'confirm', ...names)(p), 'confirm'), isText, 'provider', ...names), 'provider')
+
+/** A request about connected apps. Every one of these is a text that has to be there. */
+const anApp = (...names: string[]): Clean => {
+  const pick = only('revision', ...names)
+  return (params) => needs(kinds(pick(params), isText, 'revision', ...names), 'revision', ...names)
+}
+/** With a yes that the person just gave. */
+const confirmed = (clean: Clean): Clean => (p) => ({ ...clean(p), ...yesNo(only('confirm')(p), 'confirm') })
+
+const taskFields = only('title', 'notes', 'who', 'bot', 'status', 'due', 'repeat', 'section', 'position', 'starts', 'alert', 'priority', 'tags', 'steps', 'chat', 'source', 'watch', 'keep_open')
+const taskStep = only('id', 'title', 'who', 'done')
+const taskList = only('id', 'name', 'color', 'icon', 'bot', 'today', 'adds')
+const taskSource = only('kind', 'profile', 'session_id', 'reminder_id', 'hq_recurrence')
+/** What a phone writes on a task, down to the last field. */
+function aTask(value: unknown): Fields {
+  const clean = taskFields(record(value))
+  kinds(clean, isText, 'title', 'notes', 'who', 'status', 'watch')
+  kinds(clean, orNone(isText), 'bot', 'due', 'repeat', 'section', 'starts')
+  if (clean.steps !== undefined) {
+    if (!Array.isArray(clean.steps)) throw unreadable()
+    clean.steps = clean.steps.map((one) => taskStep(record(one)))
+  }
+  if (clean.chat !== undefined) clean.chat = only('profile', 'session_id')(record(clean.chat))
+  if (clean.source !== undefined) {
+    const source = taskSource(record(clean.source))
+    clean.source = { ...source, ...(source.hq_recurrence === undefined ? {} : { hq_recurrence: only('due', 'repeat', 'zone', 'rev')(record(source.hq_recurrence)) }) }
+  }
+  return clean
+}
+
 const rules: Record<string, Clean> = {
   'agents.list': only(),
   'agent.identity.get': only('agentId'),
@@ -119,7 +152,7 @@ const rules: Record<string, Clean> = {
     return { ...search(p), ...(agentId ? { scope: { agentId } } : {}) }
   },
   // `fork` and `parentSessionKey` are there to be refused. Without them a copy would come back as an empty chat.
-  'sessions.create': (p) => look(yesNo(inProject(same(making(p), 'key', 'sessionKey')), 'fork')),
+  'sessions.create': (p) => look(yesNo(inProject(same(making(p), 'key', 'sessionKey')), 'fork', 'hidden')),
   'sessions.patch': (p) => look(yesNo(inProject(patching(p)), 'archived', 'pinned', 'unread')),
   'sessions.delete': inChat(...version),
   'sessions.reset': inChat(...version),
@@ -138,6 +171,20 @@ const rules: Record<string, Clean> = {
   'projects.create': only('name'),
   'projects.update': only('id', 'name'),
   'projects.delete': only('id'),
+  'tasks.list': (p) => kinds(only('since')(p), Number.isSafeInteger, 'since'),
+  'tasks.create': (p) => needs({ ...only('idempotencyKey')(p), fields: aTask(p.fields) }, 'fields'),
+  'tasks.update': (p) => needs(kinds({ ...only('id', 'rev')(p), fields: aTask(p.fields) }, Number.isSafeInteger, 'rev'), 'id', 'rev'),
+  'tasks.delete': (p) => needs(only('id')(p), 'id'),
+  'tasks.settings.get': only(),
+  'tasks.settings.set': (p) => ({ fields: only('enabled', 'capture', 'sort', 'group', 'goals', 'ideas')(record(p.fields)) }),
+  'tasks.sections.set': (p) => {
+    if (!Array.isArray(p.sections)) throw unreadable()
+    return { ...kinds(kinds(only('expectedRev', 'known')(p), Number.isSafeInteger, 'expectedRev'), Array.isArray, 'known'), sections: p.sections.map((one) => taskList(record(one))) }
+  },
+  // The bytes of a file and its name, or a link. A place on this Mac never gets through.
+  'tasks.attach': (p) => needs(kinds(only('id', 'kind', 'name', 'data', 'url', 'title')(p), isText, 'kind', 'name', 'data', 'url', 'title'), 'id', 'kind'),
+  'tasks.detach': (p) => needs(kinds(only('id', 'item')(p), isText, 'item'), 'id', 'item'),
+  'tasks.file.read': (p) => needs(kinds(only('id', 'item', 'offset', 'revision')(p), isText, 'item'), 'id', 'item'),
   'question.list': only(),
   'question.get': only('id'),
   'question.resolve': only('id', 'answers', 'cancel'),
@@ -177,7 +224,36 @@ const rules: Record<string, Clean> = {
   // A phone knows a file by its id in the chat, never by where it is.
   'hq.files.list': only('sessionKey', 'agentId'),
   'hq.files.read': (p) => yesNo(only('sessionKey', 'id', 'offset', 'revision', 'small')(p), 'small'),
+  'hq.apps.status': only(),
+  // The key goes in only. No answer has it.
+  'hq.apps.setup': confirmed((p) => needs(kinds(only('revision', 'key', 'label')(p), isText, 'revision', 'key', 'label'), 'revision', 'key')),
+  'hq.apps.forget': confirmed(anApp()),
+  'hq.apps.catalog': (p) => ({
+    ...yesNo(only('connected', 'scan')(p), 'connected', 'scan'), ...needs(kinds(only('revision', 'search', 'cursor')(p), isText, 'revision', 'search', 'cursor'), 'revision'),
+  }),
+  'hq.apps.detail': anApp('slug'),
+  'hq.apps.access': confirmed((p) => {
+    const changes = record(p.changes)
+    if (typeof p.revision !== 'string' || Object.values(changes).some((on) => typeof on !== 'boolean')) throw unreadable()
+    return { ...needs(yesNo(only('revision', 'all')(p), 'all'), 'all'), changes }
+  }),
+  'hq.apps.connect': confirmed((p) => ({ ...anApp('slug', 'before')(p), ...kinds(only('alias')(p), isText, 'alias') })),
+  'hq.apps.check': anApp('ticket'),
+  'hq.apps.cancel': (p) => needs(kinds(only('ticket')(p), isText, 'ticket'), 'ticket'),
+  'hq.apps.identity': anApp('slug', 'id', 'before'),
+  'hq.apps.rename': anApp('slug', 'id', 'before', 'alias'),
+  'hq.apps.disconnect': confirmed(anApp('slug', 'id', 'before')),
+  // A tile goes by its id as well. The host refuses a board that names a place.
+  'hq.sync.get': only('name'),
+  'hq.sync.save': (p) => needs(kinds(only('name', 'value', 'expectedRevision')(p), Number.isSafeInteger, 'expectedRevision'), 'name', 'value', 'expectedRevision'),
+  'hq.tiles.add': only('sessionKey', 'id'),
+  'hq.tiles.read': (p) => yesNo(only('id', 'offset', 'revision', 'small')(p), 'small'),
   'hq.approval.status': only('id'),
+  'hq.usage.get': only('agentId', 'days'),
+  'hq.providers.list': (p) => yesNo(only('refresh')(p), 'refresh'),
+  'hq.providers.connect': aProvider('key', 'address', 'name'),
+  'hq.providers.rename': aProvider('name'),
+  'hq.providers.disconnect': aProvider(),
   // The listener answers this one: only it knows this Mac's addresses.
   'hq.phone.info': only(),
 }
@@ -186,13 +262,15 @@ export const phoneMethods: Readonly<Record<string, Clean>> = Object.fromEntries(
 /** Windows on this Mac have no use for these. */
 export const phoneOnly: ReadonlySet<string> = new Set([
   'hq.approval.status', 'hq.phone.info', 'hq.bot.get', 'hq.phone.full', 'hq.notes.get', 'hq.notes.save', 'hq.about.get', 'hq.about.save',
-  'hq.skills.list', 'hq.skills.set',
+  'hq.skills.list', 'hq.skills.set', 'hq.providers.list', 'hq.providers.connect', 'hq.providers.rename', 'hq.providers.disconnect', 'hq.apps.status', 'hq.apps.catalog', 'hq.apps.detail', 'hq.apps.access', 'hq.apps.setup', 'hq.apps.forget', 'hq.apps.connect',
+  'hq.apps.check', 'hq.apps.cancel', 'hq.apps.identity', 'hq.apps.rename', 'hq.apps.disconnect',
 ])
 
 /** `tick` and `hq.phone.info` come from the listener. `hq.access.changed` is for this Mac only: it tells the person there. */
 export const phoneEvents: ReadonlySet<string> = new Set([
   'chat', 'agent', 'sessions.changed', 'agents.changed', 'question.requested', 'question.resolved', 'exec.approval.requested',
-  'exec.approval.resolved', 'cron.changed', 'projects.changed', 'shutdown', 'tick', 'hq.phone.info',
+  'exec.approval.resolved', 'cron.changed', 'projects.changed', 'tasks.changed', 'shutdown', 'tick', 'hq.phone.info', 'hq.providers.changed', 'hq.apps.changed',
+  'hq.tiles.changed',
 ])
 
 /**

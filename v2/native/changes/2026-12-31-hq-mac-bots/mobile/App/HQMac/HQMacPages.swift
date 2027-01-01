@@ -4,7 +4,7 @@
 import SwiftUI
 
 @MainActor enum HQMacPages {
-    private static let rows: Set<String> = ["quick-actions", "jobs", "sessions", filesRowID, "gateway", "hq2-guide", "build-notes", "discord-invite",
+    private static let rows: Set<String> = ["quick-actions", "jobs", "sessions", filesRowID, ConnectAppsScreens.directoryID, usageRowID, "gateway", "hq2-guide", "build-notes", "discord-invite",
                                             PagesTabs.settingsRowID, PagesTabs.botsRowID]
     /// Pages behind an `openclaw:` id.
     private static let settings: Set<String> = ["openclaw:questions"]
@@ -22,7 +22,36 @@ import SwiftUI
         }
     }
 
-    static func keeps(row id: String, for account: GatewayAccount?) -> Bool { account?.isHQ != true || rows.contains(id) }
+    static func keeps(row id: String, for account: GatewayAccount?, _ client: (any GatewayClient)? = nil) -> Bool {
+        account?.isHQ != true || rows.contains(id) || work[id]?.on(client, account: account) == true
+    }
+    /// Pages that are the same as with other accounts, once the Mac has them.
+    private static let work: [String: HQMacWork] = ["tasks": .tasks, "pinned": .tiles]
+    /// Settings' groups with what this Mac takes from here: its providers, below the app's own preferences.
+    static func settingsGroups(_ groups: [SettingsDirectory.Group], _ services: any AppServices) -> [SettingsDirectory.Group] {
+        guard let mac = HQMacBots((services as? AppModel)?.client) else { return groups }
+        var added: [SettingsDirectory.Group] = []
+        if mac.hasProviders { added.append(SettingsDirectory.Group("Models & Providers", [.providers])) }
+        if mac.hasApps { added.append(SettingsDirectory.Group("Connections", [.more(ConnectAppsScreens.directoryID)])) }
+        var groups = groups
+        groups.insert(contentsOf: added, at: min(1, groups.count))
+        return groups
+    }
+    static func searchEntries(_ services: any AppServices) -> [SettingsSearchEntry] {
+        offersProviders(services) ? SettingsSearch.rootPages.filter { $0.target == .root("providers") } : []
+    }
+    private static func offersProviders(_ services: any AppServices) -> Bool {
+        HQMacBots((services as? AppModel)?.client)?.hasProviders == true
+    }
+
+    static let usageRowID = "hq-usage"
+    /// More › Usage. Not there with an older HQ, which kept no counts.
+    static func usageRow() -> MoreRow? {
+        guard on, let mac = HQMacBots(MorePages.context?.client), mac.offers(HQMacBots.usageCall) else { return nil }
+        return MoreRow(id: usageRowID, title: hqText("Usage"), symbol: "chart.bar.fill", image: nil, tile: .systemBlue) {
+            HQMacUsagePage.page(mac) { id in MorePages.context?.bots.first { $0.id == id }?.name }
+        }
+    }
     static func keeps(setting id: String, for account: GatewayAccount) -> Bool { !account.isHQ || settings.contains(id) }
 }
 
@@ -30,9 +59,13 @@ import SwiftUI
 /// accounts keep theirs, and nothing of this one gets into it or into what they sync.
 @MainActor enum HQMacFavorites {
     static let kinds: Set<QuickTileKind> = [.newChat, .openChat, .runJob, .search, .botCard, .chatSession, .jobCard, .page, .link, .section]
+    private static let work: [QuickTileKind: HQMacWork] = [.addTask: .tasks, .tasks: .tasks, .dashboardTile: .tiles]
 
     static var on: Bool { MorePages.context?.account.isHQ == true }
-    static func keeps(_ kind: QuickTileKind?) -> Bool { !on || kind.map(kinds.contains) == true }
+    static func keeps(_ kind: QuickTileKind?) -> Bool {
+        guard on, let kind else { return !on }
+        return kinds.contains(kind) || work[kind]?.on(MorePages.context?.client) == true
+    }
 
     /// The account on screen has its list on show.
     static func show(_ account: GatewayAccount?, _ defaults: UserDefaults = .standard) {

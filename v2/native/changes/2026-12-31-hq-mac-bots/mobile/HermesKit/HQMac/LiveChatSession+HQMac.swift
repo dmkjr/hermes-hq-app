@@ -13,6 +13,8 @@ struct HQMacChat {
     var session: String?
     /// Names this chat before the Mac made it.
     var place = UUID().uuidString
+    /// A task's or a tile's own chat, until the Mac made it.
+    var start: HQMacStart?
     /// The conversation the Mac is changing right now, for an edit or a reply written again.
     var changing: String?
     /// The id an edit or a reply written again was asked for under.
@@ -33,7 +35,7 @@ extension LiveChatSession {
     func hqSend(_ text: String, display: String?, attachments: [DraftAttachment]) {
         let send = HQMacSend(id: HQMac.newSendId(), chat: storedSessionId, session: storedSessionId.flatMap(hqSession) ?? hq.session, place: hq.place, profile: profile,
                              project: storedSessionId == nil ? HQMacProjects.id(folder: menus.cwd) : nil, text: text,
-                             shown: display ?? text, attachments: attachments, written: Date())
+                             shown: display ?? text, attachments: attachments, written: Date(), start: storedSessionId == nil ? hq.start : nil)
         let scope = draftScope
         flushDeltas()
         hqShow(send)

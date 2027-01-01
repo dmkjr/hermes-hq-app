@@ -89,6 +89,23 @@ const identities = new Map<string, [string, Record<string, string>]>([
   ['github', ['GITHUB_GET_THE_AUTHENTICATED_USER', {}]],
 ])
 class CallbackRejected extends Error {}
+/** `status` is 0 when nobody can tell whether the request arrived. */
+export class ServiceError extends Error {
+  constructor(message: string, readonly status: number) { super(message) }
+}
+/** One action of an app, as Composio describes it. None of it is to be trusted. */
+export type AppTool = {
+  slug: string
+  toolkit: string
+  app: string
+  name: string
+  description: string
+  tags: string[]
+  schema: Record<string, unknown>
+  noAuth: boolean
+}
+export type AppTask = { slug: string; toolkit: string; description: string; schema?: Record<string, unknown> }
+export type AppAnswer = { result: string; data: unknown; error: unknown }
 export class ComposioApi {
   constructor(private fetcher: typeof fetch = (...args) => fetch(...args)) {}
   private async send(
@@ -97,6 +114,7 @@ export class ComposioApi {
     query?: Record<string, string>,
     method = 'GET',
     body?: unknown,
+    signal: AbortSignal = AbortSignal.timeout(25000),
   ) {
     if (!plausibleKey(key)) throw Error('Enter a project API key from Composio.')
     const url = new URL(backend + path)
@@ -111,9 +129,9 @@ export class ComposioApi {
       body: body ? JSON.stringify(body) : undefined,
       credentials: 'omit',
       redirect: 'error',
-      signal: AbortSignal.timeout(25000),
+      signal,
     }).catch(() => {
-      throw Error('Could not reach Composio. Check the connection and try again.')
+      throw new ServiceError('Could not reach Composio. Check the connection and try again.', 0)
     })
     if (!response.ok || response.redirected) {
       if (!response.redirected && record(body).callback_url && [400, 422].includes(response.status)) {
@@ -124,7 +142,7 @@ export class ComposioApi {
           throw new CallbackRejected()
       }
       await response.body?.cancel().catch(() => {})
-      throw Error(
+      throw new ServiceError(
         response.status === 401 || response.status === 403
           ? 'Check your Composio project key and permissions.'
           : response.status === 404
@@ -132,20 +150,23 @@ export class ComposioApi {
             : response.status === 429
               ? 'Composio is busy. Wait a moment and try again.'
               : 'Composio declined the request. Check project access and the app’s authentication configuration.',
+        response.redirected ? 0 : response.status,
       )
     }
     return responseJSON(response, 4 * 1024 * 1024).catch(() => {
-      throw Error(invalid)
+      throw new ServiceError(invalid, 0)
     })
   }
-  async verify(key: string, known: Connection | undefined, wasMulti = false) {
-    const userId = known?.userId ?? 'dispatch-' + randomBytes(6).toString('hex')
+  /** `own` is who HQ's own Bots are to Composio. Their session can't run code, call an app's service directly or spend credits. */
+  async verify(key: string, known: Connection | undefined, wasMulti = false, own?: string) {
+    const userId = known?.userId ?? own ?? 'dispatch-' + randomBytes(6).toString('hex')
     const result = known
       ? await this.send(key, sessions + '/' + identifier(known.sessionId))
       : await this.send(key, sessions, undefined, 'POST', {
           user_id: userId,
           manage_connections: { enable: true },
-          multi_account: { enable: true, max_accounts_per_toolkit: 5, require_explicit_selection: false },
+          multi_account: { enable: true, max_accounts_per_toolkit: 5, require_explicit_selection: !!own },
+          ...(own ? { workbench: { enable: false }, proxy_execute: { enable: false }, instant: false } : {}),
         })
     const config = record(result.config)
     const user = string(config.user_id ?? result.user_id)
@@ -225,23 +246,16 @@ export class ComposioApi {
     }
     throw Error('The app did not report an identity.')
   }
-  async detail(p: Project, slug: string) {
+  async accounts(p: Project, slug: string, signal?: AbortSignal): Promise<AppAccount[]> {
     const target = identifier(slug)
-    const current = await this.catalog(p, '', '', false, slug)
-    const app = current.results.find((r) => r.slug === slug)
-    if (!app) throw Error('Choose an app from this project.')
-    const [accounts, tools, configs] = await Promise.all([
-      this.send(p.key, '/api/v3.1/connected_accounts', {
-        user_ids: p.userId,
-        toolkit_slugs: target,
-        order_by: 'created_at',
-        order_direction: 'asc',
-        limit: '50',
-      }),
-      this.send(p.key, '/api/v3/tools', { toolkit_slug: target, limit: '50' }).catch(() => undefined),
-      app.custom ? this.send(p.key, '/api/v3/auth_configs', { limit: '200' }).catch(() => undefined) : undefined,
-    ])
-    const rows: AppAccount[] = items(accounts)
+    const answer = await this.send(p.key, '/api/v3.1/connected_accounts', {
+      user_ids: p.userId,
+      toolkit_slugs: target,
+      order_by: 'created_at',
+      order_direction: 'asc',
+      limit: '50',
+    }, 'GET', undefined, signal)
+    return items(answer)
       .filter(
         (r) =>
           (!r.user_id || r.user_id === p.userId) &&
@@ -255,6 +269,55 @@ export class ComposioApi {
         alias: clean(r.alias),
         created: clean(r.created_at ?? r.createdAt),
       }))
+  }
+  /** Actions that fit a task. Composio's own advice for models is left out. */
+  async find(p: Project, task: string, signal?: AbortSignal) {
+    const answer = await this.send(p.key, sessions + '/' + identifier(p.sessionId) + '/search', undefined, 'POST', {
+      queries: [{ use_case: task }], search_strategy: 'tool_search',
+    }, signal)
+    if (!Array.isArray(answer.results)) throw new ServiceError(invalid, 0)
+    const schemas = record(answer.tool_schemas)
+    const slugs = answer.results.map(record).flatMap((row) => [row.primary_tool_slugs, row.related_tool_slugs])
+      .flatMap((list) => (Array.isArray(list) ? list.filter(id) : []))
+    const tools: AppTask[] = [...new Set(slugs)].slice(0, 20).map((slug) => {
+      const row = Object.hasOwn(schemas, slug) ? record(schemas[slug]) : {}
+      return {
+        slug, toolkit: id(row.toolkit) ? row.toolkit : '', description: clean(row.description),
+        ...(row.input_schema && typeof row.input_schema === 'object' ? { schema: record(row.input_schema) } : {}),
+      }
+    })
+    const connected = (Array.isArray(answer.toolkit_connection_statuses) ? answer.toolkit_connection_statuses : []).map(record)
+      .flatMap((row) => (id(row.toolkit) ? [{ toolkit: row.toolkit, on: row.has_active_connection === true }] : []))
+    return { tools, connected }
+  }
+  async tool(p: Project, slug: string, signal?: AbortSignal): Promise<AppTool> {
+    const row = await this.send(p.key, '/api/v3.1/tools/' + identifier(slug), undefined, 'GET', undefined, signal)
+    const toolkit = record(row.toolkit)
+    // The answer has to be about this very action, or its tags would say nothing about what runs.
+    if (row.slug !== slug || !id(toolkit.slug)) throw new ServiceError(invalid, 0)
+    return {
+      slug, toolkit: toolkit.slug, app: clean(toolkit.name) || toolkit.slug, name: clean(row.name) || slug, description: clean(row.description),
+      tags: Array.isArray(row.tags) ? row.tags.filter((tag) => typeof tag === 'string') : [],
+      schema: record(row.input_parameters), noAuth: row.no_auth === true,
+    }
+  }
+  /** Runs one action once. Never asked twice: a lost answer doesn't mean that nothing happened. */
+  async execute(p: Project, slug: string, input: string, account: string | undefined, signal: AbortSignal): Promise<AppAnswer> {
+    const row = await this.send(p.key, sessions + '/' + identifier(p.sessionId) + '/execute', undefined, 'POST', {
+      tool_slug: identifier(slug), arguments: JSON.parse(input) as unknown, ...(account ? { account: identifier(account) } : {}),
+    }, signal)
+    return { result: string(row.result_type), data: row.data, error: row.error }
+  }
+  async detail(p: Project, slug: string) {
+    const target = identifier(slug)
+    const current = await this.catalog(p, '', '', false, slug)
+    const app = current.results.find((r) => r.slug === slug)
+    if (!app) throw Error('Choose an app from this project.')
+    const [rows, tools, configs] = await Promise.all([
+      this.accounts(p, slug),
+      this.send(p.key, '/api/v3/tools', { toolkit_slug: target, limit: '50' }).catch(() => undefined),
+      app.custom ? this.send(p.key, '/api/v3/auth_configs', { limit: '200' }).catch(() => undefined) : undefined,
+    ])
     return {
       app: { ...app, custom: app.custom && !(configs && Array.isArray(configs.items) && items(configs).some(row =>
         string(row.status).toUpperCase() !== 'DISABLED' && record(row.toolkit).slug === target)) },

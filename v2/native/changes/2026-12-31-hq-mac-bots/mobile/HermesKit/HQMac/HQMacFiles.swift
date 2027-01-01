@@ -69,7 +69,7 @@ nonisolated struct HQMacFiles: FileDownloads {
         return ((answer["files"]?.array ?? []).compactMap(HQMacFile.init), answer["more"]?.bool == true)
     }
 
-    private func id(of path: String) async throws -> String {
+    func id(of path: String) async throws -> String {
         if path.hasPrefix(HQMacFile.prefix) { return String(path.dropFirst(HQMacFile.prefix.count)) }
         let place = HQMacFile.place(path)
         guard let file = try await list().files.first(where: { $0.written.contains { HQMacFile.place($0) == place } }) else {
@@ -83,11 +83,7 @@ nonisolated struct HQMacFiles: FileDownloads {
                   progress: (@Sendable (_ received: Int64, _ expected: Int64) -> Void)?) async throws -> HTTPURLResponse {
         do {
             let id = try await id(of: query.first { $0.name == "path" }?.value ?? "")
-            do {
-                try await read(id, to: file, ceiling: ceiling, progress)
-            } catch let error as RPCError where error.openClaw?.code == "CONFLICT" {
-                try await read(id, to: file, ceiling: ceiling, progress)   // it was being written: once more from the start
-            }
+            try await Self.read(mac, "hq.files.read", ["sessionKey": .string(chat), "id": .string(id)], to: file, ceiling: ceiling, progress)
             return HTTPURLResponse()
         } catch let error as MediaLoadError {
             throw error
@@ -98,17 +94,28 @@ nonisolated struct HQMacFiles: FileDownloads {
         }
     }
 
-    private func read(_ id: String, to file: URL, ceiling: Int64, _ progress: (@Sendable (Int64, Int64) -> Void)?) async throws {
+    /// Any file the Mac hands over in pieces.
+    static func read(_ mac: OpenClawGatewayClient, _ method: String, _ which: [String: JSONValue], to file: URL, ceiling: Int64,
+                     _ progress: (@Sendable (Int64, Int64) -> Void)?) async throws {
+        do {
+            try await pieces(mac, method, which, to: file, ceiling: ceiling, progress)
+        } catch let error as RPCError where error.openClaw?.code == "CONFLICT" {
+            try await pieces(mac, method, which, to: file, ceiling: ceiling, progress)   // it was being written: once more from the start
+        }
+    }
+
+    private static func pieces(_ mac: OpenClawGatewayClient, _ method: String, _ which: [String: JSONValue], to file: URL, ceiling: Int64,
+                               _ progress: (@Sendable (Int64, Int64) -> Void)?) async throws {
         try? FileManager.default.removeItem(at: file)
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data().write(to: file)
         let handle = try FileHandle(forWritingTo: file)
         defer { try? handle.close() }
-        var params: [String: JSONValue] = ["sessionKey": .string(chat), "id": .string(id)]
+        var params = which
         var got: Int64 = 0
         while true {
             try Task.checkCancellation()
-            let piece = try await mac.openClawRequest("hq.files.read", params: .object(params), timeout: .seconds(60))
+            let piece = try await mac.openClawRequest(method, params: .object(params), timeout: .seconds(60))
             guard let data = piece["data"]?.string.flatMap({ Data(base64Encoded: $0) }), let size = piece["size"]?.double.map({ Int64($0) }) else {
                 throw MediaLoadError.onMac(HQMacWords.noAnswer)
             }

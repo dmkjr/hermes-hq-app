@@ -59,6 +59,7 @@ import { useTaskSort } from './useTaskSort'
 import { assignmentAsks, clearDue, duplicateFields, moveFields, stepOwnerShown } from '../shared/taskEdits'
 import type { Bot } from '../shared/types'
 import { useDetachAction } from '../utilityWindows'
+import { canOpenWork, isHQ } from '../shared/availability'
 import { get, set, modal, guardWorkspace, selectBot, sendTyped, setDraft, startDraft, toast, useHQ } from '../store'
 import { tellPlanTaken } from '../goalPlan'
 import { watchTaskBrowser } from './chatViewing'
@@ -93,12 +94,13 @@ type Props = { showSearch: boolean; bot: Bot; titleSlot: HTMLSpanElement | null;
 
 export function Tasks(props: Props) {
   const unavailable = useHQ(s => s.host?.remoteTasks === false)
+  const hq = useHQ(s => isHQ(s.host))
   // Retire the entire detail, including drafts and optimistic rows, when the
   // window loses its remote Tasks grant. Never leave stale actions visible.
   if (unavailable) return (
     <div className="tasks-empty" role="status">
-      <h3>{uiText("Tasks isn’t available on this gateway")}</h3>
-      <p>{uiText("Check the connection and make sure Tasks is enabled in the HQ add-on.")}</p>
+      <h3>{hq ? uiText("Tasks isn’t available right now") : uiText("Tasks isn’t available on this gateway")}</h3>
+      <p>{hq ? uiText("Close this window and open it again.") : uiText("Check the connection and make sure Tasks is enabled in the HQ add-on.")}</p>
     </div>
   )
   return <TaskWorkspace {...props} />
@@ -118,7 +120,8 @@ function TaskWorkspace({ bot, protect, titleSlot, showSearch }: Props) {
   const own = useHQ(s => macOrWindows(s.host?.platform) && !s.host?.readOnly && s.host?.gatewayName === undefined)
   const darwin = useHQ(s => s.host?.platform === 'darwin')
   const remote = useHQ(s => s.host?.remoteTasks === true)
-  const canChat = useHQ(s => !s.host?.readOnly && s.host?.engine !== 'openclaw')
+  const hq = useHQ(s => isHQ(s.host))
+  const canChat = useHQ(s => !s.host?.readOnly && (s.host?.engine !== 'openclaw' || isHQ(s.host)))
   const sidebar = useHQ((s) => s.taskSidebar)
   const wide = useMedia('(min-width: 840px)')
   const bots = useHQ((s) => s.bots)
@@ -126,11 +129,13 @@ function TaskWorkspace({ bot, protect, titleSlot, showSearch }: Props) {
   const zone = useHQ((s) => s.prefs.timezone)
   const roster = useMemo(() => new Map(bots.filter((b) => !b.members).map((b) => [b.id, b])), [bots])
   const name = useCallback((id: string) => roster.get(id)?.name || id, [roster])
+  /** The Bot meant when a task names none. HQ’s own Bots have no main one, so it is the Bot this page was opened for. */
+  const lead = hq ? profile : 'default'
   const data = useResource(() => window.hq.call('tasks', { profile }), [profile], true)
   const list = data.value
   useEffect(() => { if (list) noteList({ tasks: list.enabled === false ? undefined : list.tasks }) }, [list])
   // Apple Reminders are read on this Mac and copied to whichever Hermes gateway this window shows.
-  const canImport = darwin && (own || (remote && canChat)) && list?.enabled !== false
+  const canImport = darwin && !hq && (own || (remote && canChat)) && list?.enabled !== false
   const currentDay = useToday(zone)
   const dates = useMemo(() => taskCalendar(language, zone), [language, zone, list, currentDay])
   const { timezone } = dates
@@ -523,7 +528,7 @@ function TaskWorkspace({ bot, protect, titleSlot, showSearch }: Props) {
   async function openTaskChat(task: HQTask, action: 'draft' | 'reply' | 'send' = 'draft') {
     const reply = action === 'reply'
     const watcher = taskWatcher(task, lists)
-    const target=taskChatTarget(task,id=>roster.has(id),lists)
+    const target=taskChatTarget(task,id=>roster.has(id),lists,lead)
     const sending = action === 'send'
     const unsent = 'No request sent. Open the task to review its chat.'
     if (sending && (!canChat || !target || task.who !== 'together' || task.status !== 'open' ||
@@ -589,7 +594,7 @@ function TaskWorkspace({ bot, protect, titleSlot, showSearch }: Props) {
 
   // The task's own chat, made when it has none yet. Nothing is sent and no chat is selected.
   async function linkChat(task: HQTask) {
-    const target = taskChatTarget(task, id => roster.has(id), lists)
+    const target = taskChatTarget(task, id => roster.has(id), lists, lead)
     if (!target) throw Error(uiText("Refresh Tasks and check the assigned Bot."))
     const linked = await window.hq.call('taskChat', {
       profile, id: task.id, rev: task.rev, bot: target, watcher: taskWatcher(task, lists) })
@@ -870,6 +875,7 @@ function TaskWorkspace({ bot, protect, titleSlot, showSearch }: Props) {
     dates,
     // The main Bot comes first, as on the iPhone.
     bots: useMemo(() => [...roster.values()].sort((a, b) => Number(b.id === 'default') - Number(a.id === 'default')), [roster]),
+    lead,
     pending: busy,
     reading: data.loading,
     error,
@@ -878,7 +884,7 @@ function TaskWorkspace({ bot, protect, titleSlot, showSearch }: Props) {
     toggle: (task) => void save(task, true),
     keep: (task) => activeView === 'inbox' && !searching && isStale(task) ? () => void keepTask(task) : undefined,
     watch: (task) => {
-      const watched = roster.get(task.chat?.profile || (task.who === 'me' ? '' : task.bot || 'default'))
+      const watched = roster.get(task.chat?.profile || (task.who === 'me' ? '' : task.bot || lead))
       return watched && watchTaskBrowser(watched, task.chat?.session_id)
     },
     copyTitle: (task) => void copy(task.title),
@@ -1049,7 +1055,7 @@ function TaskWorkspace({ bot, protect, titleSlot, showSearch }: Props) {
               {group.rows.map((t, index) => {
                 const done = t.status === 'done'
                 const assigned = t.who !== 'me'
-                const face = assigned ? roster.get(t.bot || 'default') : undefined
+                const face = assigned ? roster.get(t.bot || lead) : undefined
                 const waiting = t.status === 'needs_you' || t.status === 'ready'
                 const watching = taskWatcher(t, lists)
                 const responder = waiting && (!readOnly || t.chat) && roster.get(t.chat?.profile || watching || t.bot || '')
@@ -1058,7 +1064,7 @@ function TaskWorkspace({ bot, protect, titleSlot, showSearch }: Props) {
                   uiText("Added by %@").replace('%@', () => name(t.createdBy || 'default')),
                   dates.label(dates.day(t.created_at)),
                 ].filter(Boolean).join(' · ') : [
-                  assigned && (t.who === 'together' ? 'With ' : '') + name(t.bot || 'default'),
+                  assigned && (t.who === 'together' ? 'With ' : '') + name(t.bot || lead),
                   listName && (searching || (!section && !group.view)) && listName,
                   !!t.steps?.length && t.steps.filter((s) => s.done).length + '/' + t.steps.length + ' steps',
                   t.repeat && repeatLabel(t.repeat),
@@ -1191,6 +1197,7 @@ function TaskWorkspace({ bot, protect, titleSlot, showSearch }: Props) {
       pending,
       busy,
       canChat,
+      lead,
       profile,
       sort,
       logbook,
@@ -1273,7 +1280,7 @@ function TaskWorkspace({ bot, protect, titleSlot, showSearch }: Props) {
     return (
       <div className="tasks-empty" role="status">
         <h3>{uiText("Tasks is turned off in HQ")}</h3>
-        <p>{uiText("Your lists and goals are kept. Turn Tasks back on to continue.")}</p>
+        <p>{hq ? uiText("Your tasks and lists are kept. Turn Tasks back on to continue.") : uiText("Your lists and goals are kept. Turn Tasks back on to continue.")}</p>
         {list.settings && (
           <button className="primary" onClick={() => launch('settings')}>
             {uiText("Task settings")}
@@ -1288,17 +1295,17 @@ function TaskWorkspace({ bot, protect, titleSlot, showSearch }: Props) {
   const personal = owner === 'me' && current?.who === 'me' ? current : undefined
   const watcher = personal && taskWatcher(personal, lists)
   const recipient = personal && canChat
-    ? taskChatTarget(personal, id => roster.has(id), lists)
+    ? taskChatTarget(personal, id => roster.has(id), lists, lead)
     : profile
-  const helper = roster.get(owner === 'me' ? recipient || '' : value.bot || 'default')
+  const helper = roster.get(owner === 'me' ? recipient || '' : value.bot || lead)
   // Who the open task talks to. A gateway without linked task chats keeps its reviewed drafts.
   const speaker = current && canChat && (own || remote || current.chat) && !current.queued
-    ? roster.get(taskChatTarget(current, id => roster.has(id), lists) || '')
+    ? roster.get(taskChatTarget(current, id => roster.has(id), lists, lead) || '')
     : readOnly && current?.chat ? roster.get(current.chat.profile) : undefined
   const conversation = current && <>
     {(current.status_note || current.page?.summary || current.page?.next) && (
       <Section title={status[current.status]}>
-        {current.status_note && <Row>{current.status_note}</Row>}
+        {current.status_note && <Row>{uiText(current.status_note)}</Row>}
         {current.page?.summary && <Row>{current.page.summary}</Row>}
         {current.page?.next && <Row detail={current.page.next}>{uiText("Next")}</Row>}
       </Section>
@@ -1336,7 +1343,7 @@ function TaskWorkspace({ bot, protect, titleSlot, showSearch }: Props) {
         actions.push({ label: uiText("Move List Up"), icon: ArrowUp, disabled: pending, action: () => moveList(section.id, -1) })
       if (!readOnly && at < lists.length - 1)
         actions.push({ label: uiText("Move List Down"), icon: ArrowDown, disabled: pending, action: () => moveList(section.id, 1) })
-      actions.push(favoriteAction({ kind: 'tasks', view: `list:${section.id}`, name: section.name }))
+      if (canOpenWork(get().host, 'quick-actions')) actions.push(favoriteAction({ kind: 'tasks', view: `list:${section.id}`, name: section.name }))
     }
   }
   const utilities: Action[] = []
@@ -1714,12 +1721,12 @@ function TaskWorkspace({ bot, protect, titleSlot, showSearch }: Props) {
                       {uiText("Bot")}
                       <select
                         className="field"
-                        value={value.bot || 'default'}
+                        value={value.bot || lead}
                         onChange={(e) => change({ bot: e.target.value })}
                       >
                         {!helper && (
-                          <option value={value.bot || 'default'} disabled>
-                            {value.bot || 'default'} {uiText("(Unavailable)")}
+                          <option value={value.bot || lead} disabled>
+                            {value.bot || lead} {uiText("(Unavailable)")}
                           </option>
                         )}
                         {[...roster.values()].map((b) => (
@@ -1853,7 +1860,7 @@ function TaskWorkspace({ bot, protect, titleSlot, showSearch }: Props) {
                   talk={!!speaker} />}
                 {current && (
                   <div className="task-inline task-options">
-                    {owner !== 'me' && !!current.bot && current.status !== 'done' && (
+                    {!hq && owner !== 'me' && !!current.bot && current.status !== 'done' && (
                       <button
                         type="button"
                         disabled={dirty || pending}
@@ -1917,7 +1924,7 @@ function TaskWorkspace({ bot, protect, titleSlot, showSearch }: Props) {
                     )}
                   </div>
                 )}
-                {canChat && helper && owner==='bot' && value.status!=='done' && (
+                {canChat && !hq && helper && owner==='bot' && value.status!=='done' && (
                   <p className="task-owner-note">
                     {helper.name} can work on assigned tasks in the background and use model credits.
                   </p>

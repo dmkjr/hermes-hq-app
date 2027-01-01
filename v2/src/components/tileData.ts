@@ -1,4 +1,8 @@
 import { useCallback, useEffect, useState } from 'react'
+import type { CronJobRow } from '../../vendor/hermes/gateway-contract.generated'
+import { isHQ } from '../shared/availability'
+import { uiText } from '../shared/localization'
+import { get } from '../store'
 import { errorText } from '../shared/identity'
 import { noteList } from '../moreDetails'
 import { legacyMetrics, parseDashboard, type Dashboard, type TileUsage } from '../shared/dashboard'
@@ -52,12 +56,12 @@ export function embeddedData(root: DocumentFragment, title: string): Dashboard |
   if (card) return { cards: [card], seconds: 30 }
 }
 
-async function liveData(profile: string, data: Dashboard, usage?: TileUsage): Promise<Dashboard> {
+async function liveData(profile: string, data: Dashboard, { usage, jobs }: { usage?: TileUsage; jobs?: CronJobRow[] }): Promise<Dashboard> {
   if (data.live === 'usage') {
     const { daily, total, days } = usage ?? (await window.hq.call('agentUsage', { profile, days: 7 }))
     return {
       ...data,
-      source: 'Hermes usage',
+      source: isHQ(get().host) ? uiText('Token usage') : 'Hermes usage',
       cards: [
         {
           kind: 'metric',
@@ -78,12 +82,12 @@ async function liveData(profile: string, data: Dashboard, usage?: TileUsage): Pr
     }
   }
   if (data.live === 'jobs') {
-    const rows = await tileJobs(profile)
+    const rows = jobs ?? (await tileJobs(profile))
     const failed = rows.filter((j) => jobIssue(j)).length
     const paused = rows.filter(pausedJob).length
     return {
       ...data,
-      source: 'Hermes Jobs',
+      source: jobs ? uiText('Scheduled jobs') : 'Hermes Jobs',
       cards: [
         {
           kind: 'status',
@@ -142,7 +146,7 @@ export function readTile(pin: Tile, wanted: () => boolean, quiet = false) {
     } else if (file.type === 'text' && /\.tile\.json$/i.test(file.name)) data = parseDashboard(file.data || '')
     if (data?.live) {
       if (!file.managedTile) throw Error('Choose Add Tile and select a live data source to connect a local Bot or gateway.')
-      data = await liveData(pin.profile, data, file.usage)
+      data = await liveData(pin.profile, data, file)
     }
     return { file, data, checked: Date.now() }
   })

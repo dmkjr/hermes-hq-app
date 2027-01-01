@@ -9,6 +9,7 @@ import { openGateways } from '../../native'
 import { useFieldIndex } from './useFieldIndex'
 import { modal, navigate, useHQ, type SettingsRoute } from '../../store'
 import { navigationIcons } from '../NavigationIcon'
+import { destinations } from '../../workspace'
 import { configurationIcon } from '../SettingsIcons'
 import { Button } from '../ui'
 import { useSavedGateways } from '../Gateways'
@@ -111,7 +112,7 @@ export function SettingsFinder({
     for (const { name, detail, section, route, fieldKey, edit, work } of configurationResults(term, host, fields)) {
       if (section === 'Chat' && (!chat || (route.query === 'approvals' && !chat.approvalMode))) continue
       if (!fieldKey && section !== 'Chat' && results.some(item => item.name === name)) continue
-      add({ name, detail: (fieldKey ? detail : uiText(section)) + ' · ' + bot, icon: configurationIcon(route), open: () => (edit ? modal('edit', profile) : work ? navigate(work, profile) : show(route)) })
+      add({ name, detail: (fieldKey ? detail : uiText(section)) + ' · ' + bot, icon: work === 'tiles' ? destinations.tiles.icon : configurationIcon(route), open: () => (edit ? modal('edit', profile) : work ? navigate(work, profile) : show(route)) })
     }
     const rank = (item: Result) => words(item.name) === query || words(uiText(item.name)) === query || words(item.detail.split(' · ')[0]) === query ? 0 :
       words(item.name).startsWith(query) ? 1 : 2

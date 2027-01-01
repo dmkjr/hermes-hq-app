@@ -45,6 +45,8 @@ import {
 import { errorText } from '../shared/identity'
 import { tileName, tileOwner, tilePage, tileSource, webLink, type Tile, type TileBoard, type TileChange, type TilePage } from '../shared/tiles'
 import type { Bot } from '../shared/types'
+import { canOpenWork, isHQ } from '../shared/availability'
+import { hqTile } from '../shared/hqTile'
 import {get,set,guardWorkspace, navigate, pref, selectBot, toast, useHQ, openOutside } from '../store'
 import {openTileWindow} from './TileMonitor'
 import {TileGrid,positionChange} from './TileGrid'
@@ -98,6 +100,9 @@ export function Tiles({ bot, protect }: Props) {
   const bots = useHQ((s) => s.bots)
   const { board, store, ...resource } = useTileBoard()
   const readOnly=useHQ(s=>s.host?.readOnly)
+  // HQ's own Bots keep no versions, and update their tiles from their schedules.
+  const hq=useHQ(s=>isHQ(s.host))
+  const favorites=useHQ(s=>canOpenWork(s.host,'quick-actions'))
   const [undo,remember]=useState<TileChange>()
   const draggedPage = useRef<string>(undefined)
   const current = useHQ((s) => s.prefs.tilePage)
@@ -307,7 +312,7 @@ export function Tiles({ bot, protect }: Props) {
     const button = e.currentTarget
     if (options?.button === button) return menu(undefined)
     const position = pages.indexOf(target)
-    const linked = kept.filter((p) => p.jobId && owner(p) && tilePage(pages, p) === target.id)
+    const linked = hq ? [] : kept.filter((p) => p.jobId && owner(p) && tilePage(pages, p) === target.id)
     const items: Action[] = [
       { label: uiText("Open dashboard window"), icon: PanelsTopLeft, action: () => void openTileWindow(target.id) },
     ]
@@ -346,6 +351,7 @@ export function Tiles({ bot, protect }: Props) {
   }
   function actions(pin: Tile, index: number): Action[] {
     const html = pin.kind === 'file' && /\.html?$/i.test(pin.value)
+    const changeable = html || !!hqTile(pin.value)
     const items:Action[]=[
       ...(pin.kind !== 'link' && board && shown.has(board.previewKeys[pin.id]) ? [
         { label: uiText("Hide preview"), icon: EyeOff, action: () => display([pin], false, board) },
@@ -353,15 +359,15 @@ export function Tiles({ bot, protect }: Props) {
       ...(widgets && pin.kind === 'file' && /(?:\.html?|\.tile\.json)$/i.test(pin.value) && owner(pin)
         ? [{ label: uiText('Add to Desktop…'), icon: Monitor, action: () => addToDesktop(pin) }] : []),
       { label: uiText("Edit tile"), icon: Pencil, action: () => open({ kind: 'edit', pin }) },
-      ...(html && owner(pin)
+      ...(changeable && owner(pin)
         ? [
             // A second change would race the first, so the menu opens the chat that is working on it.
             changing(pin.id) ?? { label: uiText("Change with Bot"), icon: Sparkles, action: () => open({ kind: 'change', pin }) },
             { label: uiText("Duplicate with Bot"), icon: Copy, action: () => open({ kind: 'duplicate', pin }) },
           ]
         : []),
-      ...(html && owner(pin) ? [{ label: uiText("Versions"), icon: History, action: () => history(pin) }] : []),
-      ...((html || pin.jobId) && owner(pin)
+      ...(html && !hq && owner(pin) ? [{ label: uiText("Versions"), icon: History, action: () => history(pin) }] : []),
+      ...((html || pin.jobId) && !hq && owner(pin)
         ? [
             {
               label: pin.jobId ? 'Manage updates' : 'Schedule updates',
@@ -381,13 +387,15 @@ export function Tiles({ bot, protect }: Props) {
         : []),
       ...(pin.kind === 'link'
         ? [{ label: uiText('Copy link'), icon: Link, action: () => void copy(pin.value) }]
+        : hqTile(pin.value)
+          ? owner(pin) ? [{ label: uiText('Share file…'), icon: Share, action: () => void shareAttachment(attachmentOf(pin.value), pin).catch(toast) }] : []
         : handedPath(pin.value)
           ? [
               ...(owner(pin) ? [{ label: uiText('Share file…'), icon: Share, action: () => void shareAttachment(attachmentOf(pin.value), pin).catch(toast) }] : []),
               { label: uiText('Copy path'), icon: Copy, action: () => void copy(pin.value) },
             ]
           : []),
-      ...(pin.jobId && owner(pin)
+      ...(pin.jobId && !hq && owner(pin)
         ? [{ label: uiText("Manage jobs"), icon: CalendarClock, action: () => navigate('jobs', pin.profile) }]
         : []),
       {
@@ -411,11 +419,11 @@ export function Tiles({ bot, protect }: Props) {
       },
     ]
     // Favorites belong to this person, so a read-only gateway keeps the choice.
-    const favorite=favoriteAction({kind:'tile',pin:pin.id,name:tileName(pin)})
+    const favorite=favorites?[favoriteAction({kind:'tile',pin:pin.id,name:tileName(pin)})]:[]
     const kept = ['Versions', 'Show in chat', 'Manage jobs', 'Hide preview', 'Add to Desktop…', 'Copy link', 'Share file…', 'Copy path'].map(label => uiText(label))
-    if(readOnly)return [...items.filter(a=>kept.includes(a.label)),favorite]
+    if(readOnly)return [...items.filter(a=>kept.includes(a.label)),...favorite]
     const edit=items.findIndex(a=>a.label===uiText("Edit tile"))
-    return items.toSpliced(edit+1,0,favorite)
+    return items.toSpliced(edit+1,0,...favorite)
   }
 
   const shortcut = useEffectEvent((e: KeyboardEvent) => {
@@ -608,9 +616,9 @@ export function Tiles({ bot, protect }: Props) {
           <p>
             {q
               ? 'Try a different name or Bot.'
-              : readOnly ? uiText('This gateway is read-only.') : 'Add live data, ask a Bot or choose a file.'}
+              : readOnly ? uiText(hq ? 'HQ is read-only on this Mac. Allow changes in Gateways first.' : 'This gateway is read-only.') : hq ? uiText('Add live data or ask a Bot to make one.') : 'Add live data, ask a Bot or choose a file.'}
           </p>
-          {!q && !chosen && !readOnly && (
+          {!q && !chosen && !readOnly && !hq && (
             <button className="secondary" onClick={() => navigate('files', bot.id)}>
               <FolderOpen size={15} />{uiText('Choose from Files')}
             </button>

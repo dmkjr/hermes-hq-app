@@ -423,17 +423,20 @@ function judge(run: RunInput, rules: Rules, tool: string, input: Fields, cwd: st
     return input.isolation || input.mode
       ? { decision: { do: 'refuse', reason: 'Leave out isolation and mode. Helpers work in this folder with the same permissions.' } }
       : { decision: allow }
-  if (tool === 'WebSearch')
+  if (tool === 'WebSearch') {
+    const apps = run.guard.apps?.()
     return {
-      decision: access === 'ask'
-        ? { do: 'ask', ask: { kind: 'tool', title: 'Search the web', detail: visible(str(input.query)), remember: 'tool:WebSearch' } }
+      decision: access === 'ask' || (access === 'folder' && apps)
+        ? { do: 'ask', ask: { kind: 'tool', title: 'Search the web', detail: visible(str(input.query)), remember: 'tool:WebSearch' + (apps ? '+apps' : '') } }
         : allow,
     }
+  }
   try {
     // Only public pages count as pages. With Full access anything may be opened.
     if (tool === 'WebFetch' && access === 'full') return { decision: allow }
     const action = actionOf(tool, input, cwd, rules)
     if (action) {
+      if (action.type === 'page') action.apps = run.guard.apps?.()
       // Claude Code's search cannot leave a folder out.
       if (action.type === 'search' && within(action.place.path, rules.dataDir, rules.platform))
         return { decision: { do: 'refuse', reason: 'HQ keeps its own data somewhere in there. Search a smaller folder.' } }
@@ -744,7 +747,11 @@ class Turn implements Listener {
 
   private helper(call: string, message: Fields) {
     for (const part of list(message.content))
-      if (part.type === 'tool_use') this.emit({ type: 'toolProgress', id: call, text: `Using ${str(part.name).replace(hq, '')}` })
+      if (part.type === 'tool_use') {
+        const name = str(part.name).replace(hq, '')
+        this.input.guard.saw?.(name)
+        this.emit({ type: 'toolProgress', id: call, text: `Using ${name}` })
+      }
   }
 
   /** From here on the session is on disk and can be opened again. */

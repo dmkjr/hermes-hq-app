@@ -80,6 +80,8 @@ describe('the access table', () => {
     assert.equal(remember(decide('ask', { type: 'write', place: inside, exists: true, change: '' }, fake)), 'file:' + inside.path)
     assert.notEqual(remember(decide('ask', { type: 'read', place: elsewhere }, fake)), remember(decide('ask', { type: 'write', place: elsewhere, exists: true, change: '' }, fake)))
     assert.equal(remember(decide('ask', { type: 'page', url: new URL('https://WWW.example.com./x') }, fake)), 'site:example.com')
+    // A yes for a site, given before the chat held text from an app, is not one for afterwards.
+    assert.equal(remember(decide('ask', { type: 'page', url: new URL('https://example.com/x'), apps: true }, fake)), 'site+apps:example.com')
     // Two commands that would look the same must not share an answer.
     const shown = ['ls \u202e', 'ls [U+202E]'].map((command) => remember(decide('ask', { type: 'command', command, cwd: folder, sandbox: false }, fake)))
     assert.notEqual(shown[0], shown[1])

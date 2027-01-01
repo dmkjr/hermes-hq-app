@@ -70,9 +70,9 @@ export function defaultRail(host?:HostInfo):Pins {
 }
 
 // What HQ's own Bots have today. Everything else stays out of More, pins and search.
-const hqPlaces=['bots','sessions','gateway','workspace-gateways','settings','config:voice','home']
+const hqPlaces=['bots','sessions','gateway','workspace-gateways','settings','config:voice','home','connect-apps','composio']
 export function railAvailable(id:string,host?:HostInfo){
- if(isHQ(host))return hqPlaces.includes(id)||isDivider(id)||isWork(id)&&['jobs','memory','skills'].includes(id)&&!!workRoute(host,id)
+ if(isHQ(host))return hqPlaces.includes(id)||id==='usage'&&canOpenAgent(host,'system','gateway-usage')||isDivider(id)||isWork(id)&&['jobs','files','memory','skills','tiles','tasks'].includes(id)&&!!workRoute(host,id)
  if(id==='plugin-page.hermes-hq-gbrain')return !isOpenClaw(host)&&!!host?.gbrainProfile&&host.gbrainInstalled?.[host.gbrainProfile]===true
  if(isPluginPage(id))return !isOpenClaw(host)&&!!host?.pluginPages?.some(page=>pluginPageId(page.name)===id)
  if(isSettingsPlace(id)){

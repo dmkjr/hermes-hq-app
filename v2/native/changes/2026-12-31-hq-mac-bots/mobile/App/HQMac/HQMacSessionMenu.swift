@@ -23,6 +23,13 @@ extension SessionsOrganizer {
         return true
     }
 
+    /// Says that HQ on the Mac has to be updated first. False: it can do this, or has not said yet what it can do.
+    func hqTooOld(_ method: String, _ title: String) -> Bool {
+        guard let store, !store.hqMay(method) else { return false }
+        FailureAlert.present(title: hqText(title), reason: HQMacOlder.words, detail: nil, from: presenter)
+        return true
+    }
+
     /// The menu of a Hermes chat, with Start Over, and without what the Mac has no answer for. `row`: see `menuNodes`.
     func hqMenu(_ session: SessionSummary, row: String? = nil) -> [BotMenuNode] {
         let read = BotMenuNode.action(session.unread ? "Mark Read" : "Mark Unread", session.unread ? "envelope.open" : "envelope.badge") { [weak self] in
@@ -80,10 +87,12 @@ extension SessionsOrganizer {
         let out: [BotMenuNode] = store.project(of: session) == nil ? [] : [
             .action(hqText("Other chats"), "tray") { [weak self] in self?.move(session, to: HQMacProjects.none) },
         ]
-        return projects + [BotMenuNode(title: "", kind: .inline(out + [new]))]
+        let last = out + (store.hqMakesProjects ? [new] : [])
+        return projects + (last.isEmpty ? [] : [BotMenuNode(title: "", kind: .inline(last))])
     }
 
     func hqDeleteProject(key: String, title: String, from host: UIViewController) {
+        guard !hqTooOld("projects.delete", hqText("Couldn’t Delete Project")) else { return }
         TextPrompt.confirm(title: String(format: hqText("Delete “%@”?"), title), message: hqText("Its chats stay, under Other chats."),
                            action: hqText("Delete Project"), from: host) { [weak self] in
             self?.run(hqText("Couldn’t Delete Project"), {
@@ -141,6 +150,12 @@ extension HQMacDesk {
 }
 
 extension SessionsViewController {
+    /// Two panes: a chat opened from another tab stays beside this list. A new empty one in its place took away the
+    /// chat the person was in, and going back to that tab did not bring it back.
+    func hqKeepsChat(beside split: RootSplitController) -> Bool {
+        store?.account.isHQ == true && split.detail.viewControllers.first is ChatViewController
+    }
+
     /// The project on show was deleted, here or on another device: the list of projects comes back by itself, and this says why.
     func hqNoteGone(project was: String?, page now: String?) {
         guard let was, now == nil, HQMacProjects.isMade(was), let store, store.view.pills == .projects, !searching,

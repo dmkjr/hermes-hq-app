@@ -48,7 +48,12 @@ const v4 =
   `
 CREATE TABLE gone(run TEXT PRIMARY KEY, sid TEXT NOT NULL, read INTEGER NOT NULL, reason TEXT NOT NULL,
   at INTEGER NOT NULL) WITHOUT ROWID;`
-export const oldSchemas = { 1: v1, 2: v2, 3: v3, 4: v4 } as const
+const v5 =
+  change(v4, "named_by TEXT NOT NULL DEFAULT ''", "named_by TEXT NOT NULL DEFAULT '',\n  project TEXT NOT NULL DEFAULT ''") +
+  `
+CREATE INDEX chats_project ON chats(project);
+CREATE TABLE projects(id TEXT PRIMARY KEY, name TEXT NOT NULL, created INTEGER NOT NULL, updated INTEGER NOT NULL);`
+export const oldSchemas = { 1: v1, 2: v2, 3: v3, 4: v4, 5: v5 } as const
 export type OldVersion = keyof typeof oldSchemas
 
 /** A file as that version left it, with a Bot, two chats, what was said, and one message that still waits. */
@@ -68,6 +73,7 @@ export function writeOldHost(path: string, version: OldVersion) {
     INSERT INTO resumes(sid,provider,model,token,upto) VALUES('agent:otto:hq-a','codex','sample','t1',2);
     ${version > 1 ? "INSERT INTO settings(name,value) VALUES('about','I live by the sea.');" : ''}
     ${version > 2 ? "UPDATE runs SET phone='phone-1' WHERE run='r2';" : ''}
+    ${version > 4 ? "INSERT INTO projects(id,name,created,updated) VALUES('p-1','Allotment',3,3); UPDATE chats SET project='p-1' WHERE label='Garden';" : ''}
     ${version > 3 ? "UPDATE runs SET heard=1 WHERE run='r1'; UPDATE chats SET named_by='phone-1' WHERE label='Garden'; INSERT INTO gone(run,sid,read,reason,at) VALUES('r0','agent:otto:main',1,'startedOver',4);" : ''}
   `)
   return db

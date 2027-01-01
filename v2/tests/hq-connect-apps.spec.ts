@@ -1,0 +1,160 @@
+import type { ElectronApplication, Page, TestInfo } from '@playwright/test'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { composioKey, fakeComposio } from './support/fake-composio'
+import { expect, test } from './support/fixture'
+
+// Connect Apps for the Bots HQ runs, against the real thing on this computer. Composio and the model are small servers here.
+test.use({ gatewayOffline: true, withAgent: true })
+
+/** A model that calls the tool a message names. */
+async function garden() {
+  const server = createServer((request, response) => {
+    let body = ''
+    request.on('data', (part) => (body += part)).on('end', () => {
+      if (request.url!.endsWith('/models')) return response.end(JSON.stringify({ object: 'list', data: [{ id: 'garden-7b', object: 'model' }] }))
+      const { messages, tools = [] } = JSON.parse(body) as { messages: { role: string; content?: unknown }[]; tools?: { function: { name: string } }[] }
+      const last = messages.at(-1)!
+      const chunk = (delta: object, finish_reason: string | null = null) =>
+        response.write('data: ' + JSON.stringify({ choices: [{ index: 0, delta, finish_reason }] }) + '\n\n')
+      response.setHeader('content-type', 'text/event-stream')
+      if (last.role === 'user' && JSON.stringify(last.content).includes('Invite Ivy') && tools.some((tool) => tool.function.name === 'use_app_tool')) {
+        const input = { tool: 'GMAIL_SEND_EMAIL', arguments: { to: 'ivy@example.com', subject: 'Lunch on Friday', body: 'Hi Ivy,\n\nLunch on Friday at noon?' } }
+        chunk({ tool_calls: [{ index: 0, id: 'c1', type: 'function', function: { name: 'use_app_tool', arguments: JSON.stringify(input) } }] })
+        chunk({}, 'tool_calls')
+      } else {
+        chunk({ content: last.role === 'tool' ? 'The invitation is sent.' : 'I have no app for that yet.' })
+        chunk({}, 'stop')
+      }
+      response.end('data: [DONE]\n\n')
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  return {
+    address: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`,
+    close: () => new Promise<void>((resolve) => { server.closeAllConnections(); server.close(() => resolve()) }),
+  }
+}
+async function otto({ app, page }: { app: ElectronApplication; page: Page }, address: string) {
+  await page.getByRole('button', { name: /^Run Bots on this/ }).click()
+  const setup = page.getByRole('dialog', { name: /^Run Bots on this/ })
+  const all = setup.getByRole('button', { name: 'All choices' })
+  const custom = setup.getByRole('button', { name: /^Custom address/ })
+  await expect(all.or(custom)).toBeVisible()
+  if (await all.isVisible()) await all.click()
+  await custom.click()
+  const form = page.getByRole('dialog', { name: 'Custom address' })
+  await form.getByLabel('Name', { exact: true }).fill('Garden server')
+  await form.getByLabel('Address', { exact: true }).fill(address)
+  await form.getByRole('button', { name: 'Save' }).click()
+  await setup.getByLabel('Name', { exact: true }).fill('Otto')
+  const opening = app.waitForEvent('window')
+  await setup.getByRole('button', { name: 'Create Bot' }).click()
+  const chat = await opening
+  await expect(chat.locator('#composer')).toBeVisible()
+  return chat
+}
+/** Light and dark, wide and narrow, for a person to look at. */
+async function look(app: ElectronApplication, page: Page, info: TestInfo, name: string) {
+  const window = await app.browserWindow(page)
+  for (const [size, width] of [['wide', 1180], ['narrow', 720]] as const) {
+    await window.evaluate((shown, width) => shown.setContentSize(width, 800), width)
+    for (const colorScheme of ['light', 'dark'] as const) {
+      await page.emulateMedia({ colorScheme, reducedMotion: 'reduce' })
+      await page.waitForTimeout(300)
+      await page.screenshot({ path: info.outputPath(`${name}-${size}-${colorScheme}.png`) })
+    }
+  }
+}
+
+test('an own Bot gets an app: the key, the sign-in, the access, and a question before it sends', async ({ hq }, info) => {
+  test.setTimeout(120_000)
+  const model = await garden()
+  const composio = fakeComposio()
+  const service = await composio.listen()
+  const { app } = hq
+  try {
+    await app.evaluate(({ shell }, address) => {
+      const next = globalThis.fetch
+      globalThis.fetch = (input, init) => {
+        const url = String(input instanceof Request ? input.url : input)
+        return url.startsWith('https://backend.composio.dev/') ? next(address + url.slice('https://backend.composio.dev'.length), init) : next(input, init)
+      }
+      shell.openExternal = async (url) => { process.env.HQ_OPENED = url }
+    }, service.address)
+    const chat = await otto(hq, model.address)
+    await chat.getByRole('button', { name: 'More', exact: true }).first().click()
+    await chat.screenshot({ path: info.outputPath('0-more.png') })
+    await chat.getByRole('button', { name: 'Connect Apps', exact: true }).click()
+    const page = chat.getByRole('dialog', { name: 'Connect Apps', exact: true })
+    await expect(page.locator('[data-app="composio-gmail"]').first()).toBeVisible()
+    // Nothing that only a Hermes Bot has.
+    await expect(page).not.toContainText(/gateway|Hermes|Nous|Vault|its browser/i)
+    await look(app, chat, info, '1-apps')
+
+    // The first app asks for the key, and goes on to the sign-in by itself.
+    await page.getByRole('button', { name: /^Set up Gmail/ }).first().click()
+    await expect(page).not.toContainText(/gateway|Hermes|Nous|Vault/i)
+    await look(app, chat, info, '2-key')
+    await page.locator('input[type=password]').fill(composioKey)
+    await page.getByRole('button', { name: 'Continue to Gmail' }).click()
+    await expect(page.getByText('Finish signing in in your browser', { exact: false }).first()).toBeVisible()
+    await expect.poll(() => app.evaluate(() => process.env.HQ_OPENED)).toMatch(/^https:\/\/connect\.composio\.dev\/link\/ca_/)
+    await look(app, chat, info, '3-sign-in')
+    composio.finish()
+    await expect(page.getByText('Connected as me@example.com')).toBeVisible({ timeout: 15_000 })
+
+    const access = page.getByRole('switch', { name: 'Composio apps for Otto' })
+    if ((await access.getAttribute('aria-checked')) !== 'true') await access.click()
+    await expect(access).toHaveAttribute('aria-checked', 'true')
+    await expect(page).toContainText('always asks you first')
+    await expect(page).not.toContainText(/gateway|Hermes|Vault/i)
+    await look(app, chat, info, '4-connected')
+
+    // A second account of the same app.
+    await page.getByRole('button', { name: 'Add another account' }).click()
+    await page.getByLabel('Account name').fill('Work')
+    await page.getByRole('button', { name: 'Continue', exact: true }).click()
+    await expect.poll(() => composio.state.pending.length).toBe(1)
+    composio.finish()
+    await expect(page.getByRole('button', { name: 'Disconnect work' })).toBeVisible({ timeout: 15_000 })
+    await page.getByRole('button', { name: 'Disconnect work' }).click()
+    await page.getByRole('button', { name: 'Disconnect', exact: true }).last().click()
+    await expect(page.getByRole('button', { name: 'Disconnect work' })).toHaveCount(0)
+
+    // The project's own page.
+    await page.getByRole('button', { name: 'Back to apps' }).click()
+    await expect(page.locator('[data-apps="mine"]')).toContainText('Gmail')
+    await look(app, chat, info, '5-yours')
+    await page.getByRole('button', { name: 'Composio settings' }).click()
+    const project = chat.getByRole('dialog', { name: /Composio/ })
+    await project.getByRole('button', { name: 'Manage project and Bot access' }).click()
+    await expect(project.getByRole('button', { name: /^Remove key/ })).toBeVisible()
+    await expect(project).not.toContainText(/gateway|Hermes|Vault|Unlink/i)
+    await look(app, chat, info, '6-project')
+    await project.getByRole('button', { name: /^Bot access/ }).click()
+    await expect(project).toContainText('Otto')
+    await expect(project).not.toContainText(/@otto|environment|server/i)
+    await look(app, chat, info, '7-access')
+    for (let i = 0; i < 3 && (await chat.getByRole('dialog').count()); i++) await chat.keyboard.press('Escape')
+    await expect(chat.getByRole('dialog')).toHaveCount(0)
+
+    // The Bot can use it now, and asks before it sends.
+    await chat.locator('#composer').fill('Invite Ivy to lunch on Friday')
+    await chat.keyboard.press('Enter')
+    const request = chat.getByLabel('Request details')
+    await expect(request).toContainText('Account: the only one')
+    // Who gets it shows without opening anything.
+    await expect(request).toContainText('to: "ivy@example.com"')
+    await expect(request).toHaveClass(/words/)
+    expect(composio.state.ran).toHaveLength(0)
+    await expect(chat.getByRole('button', { name: /this chat/i })).toHaveCount(0)
+    await look(app, chat, info, '8-question')
+    await chat.getByRole('button', { name: /^Allow/ }).first().click()
+    await expect(chat.locator('.bubble').getByText('The invitation is sent.')).toBeVisible()
+    expect(composio.state.ran.map((one) => one.tool_slug)).toEqual(['GMAIL_SEND_EMAIL'])
+  } finally {
+    await model.close()
+    await service.close()
+  }
+})

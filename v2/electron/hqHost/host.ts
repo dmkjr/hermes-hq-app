@@ -20,9 +20,13 @@ import {
 } from './prompt'
 import { hostExtras } from './extras'
 import type { HostRunner } from './jobs'
+import { appTools } from './policy'
 import { HostProjects } from './projects'
+import { HostTasks } from './tasks'
+import { taskWords } from './taskTools'
 import { checkWindow, emojiOf, fullAccess, PhoneBots } from './phoneBots'
 import { closedWords, phoneEvents, phoneMethods, phoneOnly, phonePictures, phoneRequest, smallCopy, type Closed } from './phoneRules'
+import { splitTiles } from '../../src/shared/hqTile'
 import { SmallPictures, type Shown } from './pictures'
 import { HistoryChanges } from './rewind'
 import { HostStore, type GoneRun, type StoredBot, type StoredChat, type StoredRun } from './store'
@@ -50,7 +54,7 @@ import {
   type Principal,
   type QuestionAnswer,
   type RunGuard,
-  type ToolContext,
+  type Origin, type ToolContext,
 } from './types'
 
 const MiB = 1024 * 1024
@@ -89,7 +93,8 @@ const limits = {
 }
 const events = [
   'chat', 'agent', 'sessions.changed', 'agents.changed', 'question.requested', 'question.resolved',
-  'exec.approval.requested', 'exec.approval.resolved', 'cron.changed', 'projects.changed', 'shutdown', 'hq.access.changed',
+  'exec.approval.requested', 'exec.approval.resolved', 'cron.changed', 'projects.changed', 'tasks.changed', 'shutdown', 'hq.access.changed', 'hq.providers.changed', 'hq.apps.changed',
+  'hq.tiles.changed',
 ]
 
 /** The phone behind a request. Windows on this computer have none. */
@@ -233,8 +238,8 @@ const isApp = (provider: string) => provider === 'codex' || provider === 'claude
 const agentID = /^[a-z0-9][a-z0-9_-]{0,63}$/
 const picture = /^data:image\/(jpeg|png|gif|webp);base64,[a-z0-9+/]+=*$/i
 const noticeRow = 'notice-'
-/** Tools that look at web pages: HQ's own, Claude Code's and Codex's. */
-const webTools = ['fetch_page', 'WebFetch', 'WebSearch', 'web_search']
+/** Tools that bring in text a stranger may have written: HQ's own, Claude Code's and Codex's. */
+const webTools = ['fetch_page', 'WebFetch', 'WebSearch', 'web_search', ...appTools]
 const controls = /[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g
 const newStep = (thinking = noThinking()): Step => ({ text: '', calls: [], ended: new Set(), thinking })
 
@@ -355,6 +360,8 @@ export class HQHost {
   private readonly removals = new Map<string, number>()
   /** Chats known to hold text from web pages. What they save for later chats is asked about. */
   private readonly web = new Set<string>()
+  /** The ones that hold text from connected apps. */
+  private readonly fromApps = new Set<string>()
   private readonly models = new Map<string, HQModel>()
   /** When a chat last asked about a model nobody has described yet. */
   private readonly wondered = new Map<string, number>()
@@ -365,6 +372,7 @@ export class HQHost {
   private readonly waiters = new Map<string, (end: Awaited<ReturnType<JobRunner['run']>>) => void>()
   private readonly small: SmallPictures
   private readonly projects: HostProjects
+  readonly tasks: HostTasks
   private readonly phoneBots: PhoneBots
   private readonly past: HistoryChanges<Pictures>
   /** Clients drop what has a lower number, so a reply that begins again goes on counting. */
@@ -382,6 +390,11 @@ export class HQHost {
     this.store = new HostStore(deps.dir)
     this.projects = new HostProjects({
       store: this.store, now: this.now, emit: (event, payload) => this.emit(event, payload), moved: (chat) => this.changed(chat, 'patch'),
+    })
+    this.tasks = new HostTasks({
+      store: this.store, dir: deps.dir, now: this.now, checkWritable: () => this.checkWritable(), emit: (event, payload) => this.emit(event, payload),
+      full: (phone) => this.fullPhone(phone), waits: (sid) => this.waitsFor(sid),
+      folder: (chat) => this.attachmentFolder(chat), release: (chat) => this.showChat(chat),
     })
     this.phoneBots = new PhoneBots({
       store: this.store, drivers: deps.drivers, now: this.now, notes: this.notes, about: this.aboutPerson,
@@ -423,6 +436,7 @@ export class HQHost {
       removeFolder: (chat) => this.removeAttachments(chat),
     })
     this.register()
+    this.addMethods(this.tasks.methods)
   }
 
   // ------------------------------------------------------------- Lifecycle
@@ -431,6 +445,7 @@ export class HQHost {
   start() {
     if (this.started || this.closing) return
     this.recover()
+    this.quietly(() => this.tasks.start())
     this.started = true
     this.pump()
     void this.tidy()
@@ -768,8 +783,8 @@ export class HQHost {
   }
   private newID(name: string) {
     let base = slug(name) || 'bot'
-    // `default` stands for a missing Bot in HQ’s windows, and the others exist on every object.
-    if (base === 'default' || base in Object.prototype) base += '-bot'
+    // `default` stands for a missing Bot in HQ’s windows, `you` for the person on a task, and the others exist on every object.
+    if (base === 'default' || base === 'you' || base in Object.prototype) base += '-bot'
     for (let i = 1; ; i++) {
       const id = i > 1 ? base + '-' + i : base
       if (this.store.getBot(id)) continue
@@ -873,6 +888,7 @@ export class HQHost {
       const all = chats()
       for (const sid of all) this.forget(sid)
       this.store.removeBot(id, lost)
+      this.tasks.botGone(id)
       this.log('botRemoved', { files })
     })
     this.emit('agents.changed', { action: 'deleted', agentId: id })
@@ -1092,6 +1108,10 @@ export class HQHost {
       pinned: p.pinned === true ? true : undefined,
       search: label(p.search).slice(0, 256) || undefined,
     })
+    const asking = this.asking()
+    // One opened from another page shows only while it waits for the person.
+    // One with words in it that no page leads to would be a conversation nobody at this Mac could find.
+    chats = chats.filter((chat) => !chat.hidden || asking.has(chat.sid) || (chat.count > 0 && !this.store.onTask(chat.sid)))
     if (p.activeOnly === true) chats = chats.filter((chat) => this.current(chat))
     const bots = new Map(this.store.bots().map((bot) => [bot.id, bot]))
     const page = chats.slice(offset, offset + limit)
@@ -1153,6 +1173,7 @@ export class HQHost {
       const options = this.chatOptions(p, by)
       this.store.tx(() => {
         const made = this.chat({ key, agentId: bot.id }, true)
+        if (p.hidden === true && made.kind === 'side') this.store.hideChat(made.sid, true)
         this.store.saveChat(made.sid, { ...options, ...this.projects.place(p.projectId, made.kind), extra })
       })
       this.changed({ sid: key, bot: bot.id }, 'create')
@@ -1208,6 +1229,7 @@ export class HQHost {
     await this.emptying(chat, by, async (lost) => {
       this.forget(chat.sid)
       this.store.removeChat(chat.sid, (notRead = lost), this.now())
+      this.tasks.chatGone(chat.sid)
       // Before anyone can send here again, or their new file would go too.
       await this.removeAttachments(chat)
     })
@@ -1291,6 +1313,7 @@ export class HQHost {
   private forgetAnswers(sid: string) {
     this.remembered.delete(sid)
     this.web.delete(sid)
+    this.fromApps.delete(sid)
   }
 
   // --------------------------------------------------------------- History
@@ -1968,6 +1991,24 @@ export class HQHost {
   private asking() {
     return new Set([...this.approvals.values(), ...this.questions.values()].map((item) => item.sid))
   }
+  /** What a chat waits for, in a few words. */
+  private waitsFor(sid: string) {
+    const question = [...this.questions.values()].find((item) => item.sid === sid)
+    if (question) return string(record((question.view.questions as unknown[])[0]).question).replace(/\s+/g, ' ').slice(0, 200)
+    const approval = [...this.approvals.values()].find((item) => item.sid === sid)
+    return approval && 'Waiting for your OK'
+  }
+  /** The page it was opened from is gone. With words in it, it stays among the archived chats. */
+  private showChat(chat: StoredChat) {
+    if (!chat.count && !this.active.has(chat.sid) && !this.store.runsIn(['waiting'], chat.sid).length) {
+      this.forget(chat.sid)
+      this.store.removeChat(chat.sid, [], this.now())
+      return this.changed(chat, 'delete', { reason: 'deleted', notRead: [] })
+    }
+    this.store.hideChat(chat.sid, false)
+    if (!this.current(chat)) this.store.saveChat(chat.sid, { archived: true })
+    this.changed(chat, 'patch')
+  }
   /** Replies that are really working. One that waits for the person must not keep every other chat waiting too. */
   private working() {
     const asking = this.asking()
@@ -2060,6 +2101,7 @@ export class HQHost {
     // Windows have waited only for the ones that were not first.
     if (!run.job && runs.some((one) => one.ack === 'queued')) this.sayTaken(chat, run.run, runs)
     this.changed(chat, 'run')
+    this.quietly(() => this.tasks.began(chat.sid))
     active.done = this.execute(active)
   }
   /** A phone's message that the Bot may not read. It stays in the chat, marked as not answered. */
@@ -2150,11 +2192,19 @@ export class HQHost {
       skills: skills?.places,
       guard,
       web: () => this.sawWeb(chat.sid),
+      carry: (from) => this.mark(active, from),
       memory: {
         read: () => this.store.getBot(bot.id)?.memory ?? '',
         write: (text) => this.saveNotes(bot.id, checkNotes(text, memoryLimit, this.store.getBot(bot.id)?.memory)),
       },
       chats: this.recall(active),
+    }).map((tool) => !webTools.includes(tool.name) ? tool : {
+      ...tool,
+      // Whoever calls it: the Bot, or a helper that no driver tells about.
+      run: (...given: Parameters<typeof tool.run>) => {
+        this.saw(active, tool.name)
+        return tool.run(...given)
+      },
     })
     const attempt = async (instructions: string, history: () => HostMessage[], resume?: string, missed = ''): Promise<DriverEnd> => {
       const { text, files } = joined(active.runs)
@@ -2200,6 +2250,7 @@ export class HQHost {
       botInstructions({
         name: bot.name, instructions: bot.instructions, memory: this.store.getBot(bot.id)?.memory ?? bot.memory, about: this.store.about(),
         skills: skills?.text, folder: bot.folder, access: bot.access, app: isApp(choice.provider), now: this.now(), summary,
+        tasks: tools.some((tool) => tool.name === 'tasks_list') ? taskWords(this.tasks) : '',
       })
 
     if (isApp(choice.provider)) {
@@ -2253,18 +2304,37 @@ export class HQHost {
     if (!this.web.has(sid) && this.store.used(sid, webTools)) this.web.add(sid)
     return this.web.has(sid)
   }
+  /** The same for text from connected apps. */
+  private sawApps(sid: string) {
+    if (!this.fromApps.has(sid) && this.store.used(sid, appTools, 'apps')) this.fromApps.add(sid)
+    return this.fromApps.has(sid)
+  }
+  /** Counted from before the text arrives, and saved at once, so that a stopped reply or a restart can't lose it. */
+  private saw(active: Active, tool: string) {
+    if (webTools.includes(tool)) this.mark(active, { web: true, apps: appTools.includes(tool) })
+  }
+  private mark({ chat, row }: Active, from: Origin) {
+    const web = !!from.web && !this.sawWeb(chat.sid)
+    const apps = !!from.apps && !this.sawApps(chat.sid)
+    if (!web && !apps) return
+    if (web) {
+      this.web.add(chat.sid)
+      row.web = true
+    }
+    if (apps) {
+      this.fromApps.add(chat.sid)
+      row.apps = true
+    }
+    this.store.saveMessage(row)
+  }
   /** This Bot's own chats, up to the message it is answering. */
-  private recall({ bot, chat, row }: Active): ToolContext['chats'] {
+  private recall(active: Active): ToolContext['chats'] {
+    const { bot, chat, row } = active
     const now = { sid: chat.sid, seq: row.seq }
     const passage = (sid: string, { id, at, role, text }: HostMessage): ChatPassage => {
       const from = this.store.getChat(sid)
       // What came from a page stays that, so a note about it is asked about here too.
-      if (sid !== chat.sid && this.sawWeb(sid) && !this.sawWeb(chat.sid)) {
-        this.web.add(chat.sid)
-        // Saved with the chat, or it would be forgotten when HQ quits.
-        row.web = true
-        this.store.saveMessage(row)
-      }
+      if (sid !== chat.sid) this.mark(active, { web: this.sawWeb(sid), apps: this.sawApps(sid) })
       // A phone may have given it before this Bot got Full access.
       const name = from?.namedBy && this.barred(from.namedBy, bot.id, chat.sid) ? '' : from?.label
       return { id, at, chat: name || from?.derived || (from?.kind === 'main' ? 'Main chat' : 'Chat'), person: role === 'user', text }
@@ -2495,7 +2565,7 @@ export class HQHost {
         return
       case 'toolStart': {
         active.touched = true
-        if (webTools.includes(event.name)) this.web.add(sid)
+        this.saw(active, event.name)
         // One provider step can make several calls. Without the provider's own shape, a call after a result is a new step.
         const { step } = active
         if (active.open.has(event.id) || step.calls.some((call) => call.id === event.id)) return
@@ -2710,7 +2780,7 @@ export class HQHost {
           ...(end.reason === 'failed' ? { code: end.error.code, error: end.error.message } : {}),
         })
         const said = step.text.trim() || active.steps.at(-1) || notice
-        this.store.saveChat(run.sid, { updated: at, ...(said ? { preview: said.slice(0, 300) } : {}) })
+        this.store.saveChat(run.sid, { updated: at, ...(said ? { preview: (splitTiles(said).text || said).slice(0, 300) } : {}) })
         // A session that never took the message has to be told about it next time. Twice is safer than never.
         const took = end.reason === 'done' || (end.reason === 'failed' ? !end.error.clean : active.reached)
         if (active.heard || end.reason === 'done' || (end.reason === 'failed' && !end.error.clean)) for (const one of active.runs) this.store.saveRun(one.run, { heard: true })
@@ -2752,6 +2822,7 @@ export class HQHost {
         ...(end.error.code === 'rateLimit' ? { errorKind: 'rate_limit' } : end.error.code === 'context' ? { errorKind: 'context_length' } : {}),
       })
     else this.emit('chat', { ...about, state: end.reason === 'done' ? 'final' : 'aborted', message: assistant(text), ...usage })
+    this.quietly(() => this.tasks.ended(chat.sid, end.reason))
     this.quietly(() => this.changed(chat, 'end'))
     this.settle(run.run, {
       ok: end.reason === 'done',
@@ -2786,12 +2857,15 @@ export class HQHost {
       get access() {
         return access()
       },
+      apps: () => this.sawApps(chat.sid),
+      saw: (tool) => this.saw(active, tool),
       approve: (ask, signal) => this.approve(chat, run.run, ask, signals(signal)),
       question: (questions, signal) => this.question(chat, run.run, questions, signals(signal)),
     }
   }
   /** The Jobs page says when a run waits for the person. */
   private jobWaits(chat: StoredChat, id: string) {
+    this.quietly(() => this.tasks.waitChanged(chat.sid))
     const job = this.store.getRun(id)?.job
     if (job) this.emit('cron.changed', { action: 'waiting', jobId: job, agentId: chat.bot, runId: id })
   }

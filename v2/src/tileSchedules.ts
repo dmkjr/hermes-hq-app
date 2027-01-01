@@ -1,4 +1,5 @@
 import type {CronJobRow} from '../vendor/hermes/gateway-contract.generated'
+import {isHQ} from './shared/availability'
 import {get,pref} from './store'
 import {errorText} from './shared/identity'
 import {tileOwner,tileSource,type Tile} from './shared/tiles'
@@ -17,6 +18,8 @@ export async function latestPin(expected:Tile){
     throw Error('The tile or its linked job changed. Reopen Tiles to review it.')
 }
 export async function tileJobs(profile: string) {
+  // The schedules of HQ's own Bots are on their own page and are not tied to a tile.
+  if (isHQ(get().host)) return []
   const result = await window.hq.rpc(profile, 'cron.manage', { action: 'list', include_disabled: true })
   if (result.error || result.success === false)
     throw new Error(result.error || 'Cannot read this Bot’s jobs.')

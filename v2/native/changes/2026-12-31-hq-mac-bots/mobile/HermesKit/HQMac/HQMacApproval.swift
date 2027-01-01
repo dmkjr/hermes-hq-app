@@ -138,6 +138,7 @@ nonisolated final class HQMacDesk: Sendable {
     private let state = Locked(State())
     private let hub = Broadcast<String>()
     let projects = HQMacProjectList()
+    let board = HQMacBoard()
 
     /// The chats whose requests changed ("" when it is about a Bot).
     func changes() -> AsyncStream<String> { hub.subscribe() }

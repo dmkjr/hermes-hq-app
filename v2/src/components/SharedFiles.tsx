@@ -4,8 +4,10 @@ import { artifactID, type ArtifactRecord } from '../shared/artifacts'
 import { errorText } from '../shared/identity'
 import { uiText } from '../shared/localization'
 import { errorWords } from '../shared/errorWords'
-import type { Bot } from '../shared/types'
-import { useHQ } from '../store'
+import { isHQ } from '../shared/availability'
+import { hqTileFile } from '../shared/hqTile'
+import type { Bot, HQListedFile } from '../shared/types'
+import { get, useHQ } from '../store'
 import { usePins } from './ArtifactPins'
 import { Row, Spinner } from './ui'
 
@@ -27,15 +29,29 @@ export function SharedFiles({
   const pins = usePins(profile).value?.pins
   const [query, search] = useState('')
   const [items, list] = useState<ArtifactRecord[]>()
+  /** Of a Bot that runs in HQ. Each has an id for its place on the computer. */
+  const [own, made] = useState<HQListedFile[]>()
   const [checking, check] = useState(true)
   const [error, fail] = useState('')
   const [again, retry] = useState(0)
   useEffect(() => {
     let live = true
     list(undefined)
+    made(undefined)
     fail('')
     check(true)
     void (async () => {
+      if (isHQ(get().host)) {
+        try {
+          const { files } = await window.hq.call('hqFiles', { profile })
+          if (live) made(files.filter((file) => file.state === 'ok' && file.kind !== 'sent' && hqTileFile(file.name)))
+        } catch (e) {
+          if (live) fail(errorText(e))
+        } finally {
+          if (live) check(false)
+        }
+        return
+      }
       const saved = await window.hq.call('artifactList', { profile, cacheOnly: true }).catch(() => undefined)
       if (live && saved?.items.length) list(saved.items)
       try {
@@ -53,6 +69,10 @@ export function SharedFiles({
   }, [profile, again])
   const words = query.trim().toLocaleLowerCase()
   const matches = useMemo(() => {
+    if (own)
+      return own
+        .filter((file) => !words || file.name.toLocaleLowerCase().includes(words))
+        .map((file) => ({ value: file.id, link: false, name: file.name, sid: file.sid, title: '' }))
     const kept = new Set(hidden)
     const pinned = new Set(pins?.filter((pin) => pin.profile === profile).map((pin) => pin.value))
     return (items ?? []).flatMap((record): SharedFile[] => {
@@ -81,7 +101,7 @@ export function SharedFiles({
         },
       ]
     })
-  }, [items, words, hidden, pins, profile])
+  }, [items, own, words, hidden, pins, profile])
   return (
     <div className="shared-files">
       <input
@@ -120,7 +140,7 @@ export function SharedFiles({
               detail={[bot.name, file.title].filter(Boolean).join(' · ')}
               action={() => choose(file)}
             >
-              <span className="ellipsis" title={file.value}>
+              <span className="ellipsis" title={own ? file.name : file.value}>
                 {file.name || file.value}
               </span>
             </Row>

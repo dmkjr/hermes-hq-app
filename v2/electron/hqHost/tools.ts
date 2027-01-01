@@ -147,7 +147,7 @@ async function folderFor(target: string) {
   return parent
 }
 /** Replaces a file in one step. Nobody ever sees half of it, and a link in its place is replaced, not followed. */
-async function save(target: string, content: string, before: Stats | undefined) {
+export async function replaceFile(target: string, content: string, before: Stats | undefined) {
   const parent = await folderFor(target)
   const temp = path.join(parent, `.hq-${randomBytes(8).toString('hex')}.tmp`)
   const file = await open(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | noFollow, before ? before.mode & 0o777 : 0o666)
@@ -399,7 +399,7 @@ export function hostTools(deps: ToolDeps): ToolFactory {
         if (present) await writable(place.path)
         call.signal.throwIfAborted()
         checkWritable()
-        await save(place.path, content, present)
+        await replaceFile(place.path, content, present)
         return `${present ? 'Replaced' : 'Created'} ${short(place.path, rule.folder)} (${size(Buffer.byteLength(content))}).`
       })
     })
@@ -438,7 +438,7 @@ export function hostTools(deps: ToolDeps): ToolFactory {
         await writable(place.path)
         call.signal.throwIfAborted()
         checkWritable()
-        await save(place.path, next, info)
+        await replaceFile(place.path, next, info)
         return `Changed ${short(place.path, rule.folder)} in ${places} ${places === 1 ? 'place' : 'places'}.`
       })
     })
@@ -559,7 +559,7 @@ export function hostTools(deps: ToolDeps): ToolFactory {
     }, ['url']), async (input, call) => {
       const page = await fetchPage(text(input, 'url'), {
         signal: call.signal,
-        allow: async (url) => { await permit({ type: 'page', url }, rules(), call) },
+        allow: async (url) => { await permit({ type: 'page', url, apps: guard.apps?.() }, rules(), call) },
       })
       call.signal.throwIfAborted()
       const start = count(input, 'start', 0, 0, Number.MAX_SAFE_INTEGER)
@@ -620,7 +620,7 @@ export function hostTools(deps: ToolDeps): ToolFactory {
       if (guard.access !== 'full' && context.web?.()) {
         const answer = await guard.approve({
           kind: 'tool', title: 'Save a note', detail: visible(note),
-          note: 'This chat holds text from web pages. HQ adds this note to every later chat with this Bot.',
+          note: guard.apps?.() ? 'This chat holds text from connected apps. HQ adds this note to every later chat with this Bot.' : 'This chat holds text from web pages. HQ adds this note to every later chat with this Bot.',
         }, call.signal)
         call.signal.throwIfAborted()
         if (!allowed(answer)) throw new Refusal(blocked(answer, refused))

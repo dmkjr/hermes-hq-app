@@ -41,12 +41,14 @@ function setup(env: NodeJS.ProcessEnv = {}, deps: Partial<ClaudeDeps> = {}) {
   } = {}) {
     const events: DriverEvent[] = []
     const asks: ApprovalAsk[] = []
+    const saw: string[] = []
     const stop = new AbortController()
     const { access = 'ask', approve, question, on, ...rest } = more
     const run = driver.run({
       run: `r${++n}`, bot: 'otto', sid: 'chat', model: 'default', instructions: 'You are Otto.', history: [],
       message: { text, files: [] }, folder: join(base, 'bot'), tools: [], signal: stop.signal,
       guard: {
+        saw: (tool) => void saw.push(tool),
         access,
         approve: (ask, signal) => {
           asks.push(ask)
@@ -61,7 +63,7 @@ function setup(env: NodeJS.ProcessEnv = {}, deps: Partial<ClaudeDeps> = {}) {
       ...rest,
     })
     return {
-      events, asks, stop, run,
+      events, asks, saw, stop, run,
       done: run.done,
       get text() { return words(events) },
       get token() { return events.findLast((event) => event.type === 'resume')?.token },
@@ -173,6 +175,7 @@ test('streams once, corrects itself and keeps a helper’s words apart', async (
   const helper = await say('helper')
   assert.deepEqual(helper.text, ['', 'Main words.'])
   assert.deepEqual(of(helper.events, 'toolProgress').map((e) => [e.id, e.text]), [['toolu_helper', 'Using Bash']])
+  assert.deepEqual(helper.saw, ['Bash'], 'HQ hears of what a helper uses, or the chat would not count as holding text from elsewhere')
   assert.equal(helper.asks.length, 1, 'a helper asks like the Bot does')
   assert.equal(of(helper.events, 'toolEnd')[0].output, 'Report')
   assert.deepEqual(of((await say('busy')).events, 'notice').map((e) => e.text), ['Claude is busy. Trying again.'])

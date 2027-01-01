@@ -26,7 +26,8 @@ export type Action =
   | { type: 'write'; place: Place; exists: boolean; change: string }
   /** `sandbox` is true when this computer can hold the command in the Bot's folder. */
   | { type: 'command'; command: string; cwd: Place; sandbox: boolean; outside?: boolean; reason?: string }
-  | { type: 'page'; url: URL }
+  /** `apps`: the chat holds text from a connected app, and an address can carry some of it out. */
+  | { type: 'page'; url: URL; apps?: boolean }
 export type Decision = { do: 'allow'; sandbox?: boolean } | { do: 'ask'; ask: ApprovalAsk } | { do: 'refuse'; reason: string }
 
 /** A sentence the model reads instead of a result. */
@@ -258,12 +259,18 @@ export function namesOwnData(command: string, rules: Rules) {
   return text.includes(plain(rules.dataDir)) || (!rest.startsWith('..') && !p.isAbsolute(rest) && text.includes(plain(rest)))
 }
 
+/** The tools whose answers come from a connected app. A chat that used one holds text a stranger may have written. */
+export const appTools = ['find_app_tools', 'read_app_tool', 'use_app_tool']
+export const appsNote = 'This chat holds text from a connected app. Opening a page can send some of it to that site.'
 const folderNote = 'The Bot can change files in its folder at any time. This runs whatever they hold at that moment.'
 
 export function decide(access: HQAccess, action: Action, rules: Rules): Decision {
   if (action.type === 'page') {
-    return access !== 'ask' ? allow : ask({
-      kind: 'access', title: 'Open a web page', detail: visible(action.url.href), remember: 'site:' + siteOf(action.url),
+    return access === 'full' || (access === 'folder' && !action.apps) ? allow : ask({
+      kind: 'access', title: 'Open a web page', detail: visible(action.url.href), 
+      // A yes from before the chat held such text was given without knowing it.
+      remember: (action.apps ? 'site+apps:' : 'site:') + siteOf(action.url),
+      ...(action.apps ? { note: appsNote } : {}),
     })
   }
   if (action.type === 'command') {

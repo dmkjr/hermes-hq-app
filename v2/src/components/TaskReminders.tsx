@@ -3,7 +3,7 @@ import { get, useHQ } from '../store'
 import { alertsOn } from '../shared/notifications'
 import { planReminders, readReceipts, reminderLife, reminderReceiptKey, type TaskReceipt } from '../shared/taskReminders'
 import type { ReminderTask } from '../shared/tasks'
-import { canOpenWork, isRemote } from '../shared/availability'
+import { canOpenWork, isHQ, isRemote } from '../shared/availability'
 import { windowHidden } from '../windowVisibility'
 
 export const TASK_REMINDERS_STARTUP_DELAY_MS = 3000
@@ -19,7 +19,7 @@ export function refreshTaskReminders() {
 // list of its own gateway and keeps receipts for it. Never persist task titles.
 export function useTaskReminders() {
   const available = useHQ(
-    (s) => canOpenWork(s.host, 'tasks') && s.bots.some((bot) => bot.id === 'default' && !bot.members),
+    (s) => canOpenWork(s.host, 'tasks') && (isHQ(s.host) || s.bots.some((bot) => bot.id === 'default' && !bot.members)),
   )
   const system=useHQ(s=>s.host?.quitReminders)
   const active = useHQ((s) => alertsOn(s.prefs, 'default', 'tasks'))

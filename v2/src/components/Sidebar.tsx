@@ -1142,7 +1142,7 @@ function BotFooter() {
   const account: Action[] = [
     { label: uiText("Profile"), icon: UserIcon, action: () => modal('profile') },
     { label: uiText("Gateways"), icon: navigationIcons.gateway, action: () => set({ gatewayOpen: true }) },
-    ...(!isOpenClaw(host) ? [{ label: uiText("Connect apps"), icon: navigationIcons.apps, action: () => modal('apps') }] : []),
+    ...(!isOpenClaw(host) || isHQ(host) ? [{ label: uiText("Connect apps"), icon: navigationIcons.apps, action: () => modal('apps') }] : []),
     { label: uiText("Settings"), leading: <navigationIcons.settings className="setting-mark" size={18} />, hint: keysHere('⌘ ,', host?.platform), action: () => settings(), divider: true },
     ...(canOpenAgent(host, 'settings')
       ? [{ label: uiText("Advanced Bot settings"), leading: <navigationIcons.advanced className="setting-mark" size={18} />, action: () => openAgent() }]

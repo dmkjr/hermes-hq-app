@@ -3,7 +3,8 @@ import {useState,type MouseEvent} from 'react'
 import type {ArtifactTarget} from './artifactMenu'
 import {Link,Pin,PinOff} from 'lucide-react'
 import {artifactID} from '../shared/artifacts'
-import {isOpenClaw} from '../shared/availability'
+import {hasTiles,isHQ} from '../shared/availability'
+import {hqTile,hqTileFile} from '../shared/hqTile'
 import {handedPath} from '../shared/folderPath'
 import {attachmentOf,fileLinks} from '../shared/messages'
 import {errorText} from '../shared/identity'
@@ -16,11 +17,14 @@ import {Row,Section,useResource,type Action} from './ui'
 type Target={profile:string;value:string;link?:boolean;sid?:string;title?:string}
 function canPin(profile:string){
   const state=get()
-  return state.status==='online'&&!isOpenClaw(state.host)&&!state.host?.readOnly&&!profile.startsWith('room:')&&
+  return state.status==='online'&&hasTiles(state.host)&&!state.host?.readOnly&&!profile.startsWith('room:')&&
     state.bots.some(b=>b.id===profile&&!b.members)
 }
 function pathOf(file:Attachment){
-  return !file.missing&&!file.cached&&!file.roomFile&&file.mime!=='inode/directory'&&handedPath(file.path)?file.path:undefined
+  if(file.missing||file.cached||file.roomFile||file.mime==='inode/directory')return
+  if(hqTile(file.path))return file.path
+  // HQ's own Bots make tiles of pages only.
+  return handedPath(file.path)&&(!isHQ(get().host)||hqTileFile(file.path))?file.path:undefined
 }
 function pinnableLink(value=''){
   const url=webLink(value)
@@ -68,7 +72,7 @@ export function messagePins(m:Message,key:string):Action[]{
     if(targets.size>=40)break
   }
   const options=[...targets].map(([value,{label,link}])=>({
-    label,detail:value,action:()=>void add({profile:t.profile,value,sid:t.storedId||t.sid,title:t.title,link}).then(toast).catch(toast)
+    label,detail:hqTile(value)?undefined:value,action:()=>void add({profile:t.profile,value,sid:t.storedId||t.sid,title:t.title,link}).then(toast).catch(toast)
   }))
   return !options.length?[]:[{icon:Pin,label:'Pin to Tiles',...(options.length===1?{action:options[0].action}:{sub:options})}]
 }
@@ -89,7 +93,7 @@ export const canPinArtifact=(file:Attachment,profile:string)=>canPin(profile)&&(
 export const pinArtifact=(target:Target)=>add(target)
 export const pinnedArtifact=async(identity:string)=>{
   const [profile]=JSON.parse(identity) as [string,string]
-  if(profile.startsWith('room:')||isOpenClaw(get().host)||get().status!=='online')return
+  if(profile.startsWith('room:')||!hasTiles(get().host)||get().status!=='online')return
   return (await list()).pins.find(p=>artifactID(p.profile,p.value)===identity)
 }
 export async function unpinArtifact(pin:Tile){
@@ -100,7 +104,7 @@ export async function unpinArtifact(pin:Tile){
 
 export function usePins(profile:string){
   const revision=useHQ(s=>s.artifactRevision)
-  const enabled=useHQ(s=>s.status==='online'&&!isOpenClaw(s.host)&&!profile.startsWith('room:'))
+  const enabled=useHQ(s=>s.status==='online'&&hasTiles(s.host)&&!profile.startsWith('room:'))
   return useResource(async()=>enabled?list():undefined,[profile,revision,enabled])
 }
 
@@ -208,7 +212,7 @@ export function PinnedFiles({profile,query,type,kind,menu}:{profile:string;query
   if(!pins?.length)return null
   return <Section title={uiText("Pinned to Tiles")} action={<button onClick={()=>navigate('tiles',profile)}>{uiText("Show Tiles")}</button>}>
     {pins.map(pin=><Row key={pin.id} icon={pin.kind==='link'?Link:Pin}
-      detail={<span className="ellipsis" title={pin.value}>{pin.value}</span>}
+      detail={hqTile(pin.value)?undefined:<span className="ellipsis" title={pin.value}>{pin.value}</span>}
       onContextMenu={event=>menu(event,pinTarget(pin))}
       action={()=>openPin(pin)}>
       <span className="ellipsis">{tileName(pin)}</span>

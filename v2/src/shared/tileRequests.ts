@@ -3,6 +3,8 @@ import {tileSizes,type TileBoard,type TileSize} from './tiles'
 import {nativeFormats,tileInstructions,type NativeFormat} from './dashboard'
 import {handedPath} from './folderPath'
 import {fileLinks} from './messages'
+import {hqTile} from './hqTile'
+import {hqMakerWords} from './hqTileMaking'
 import type {Message,Page} from './types'
 
 export type TileWorkItem={
@@ -22,7 +24,7 @@ const makerWords={
 }
 // What was asked, read back from the sent message. The words are never stored with the request.
 export function askedWords(kind:TileWorkItem['kind'],text:string){
-  const made=makerWords[kind].exec(text)
+  const made=makerWords[kind].exec(text)??hqMakerWords[kind].exec(text)
   if(made)return made[1].trim().slice(0,600)||undefined
   const lead=kind==='change'?changeLead:kind==='duplicate'?copyLead:newLead
   const start=text.indexOf(lead)
@@ -109,7 +111,7 @@ export function tileResult(req:TileWorkItem,rows:Message[],board:TileBoard){
     if(m.role!=='assistant'||m.update||m.author||m.delivery||m.pending||m.commentary||m.protectedTurn)continue
     responded=true
     for(const f of [...m.files??[],...fileLinks(m.text)]){
-      if(!f.path||f.roomFile||f.missing||f.cached||!handedPath(f.path)||!/(?:\.html?|\.tile\.json)$/i.test(f.path))continue
+      if(!f.path||f.roomFile||f.missing||f.cached||!(hqTile(f.path)||handedPath(f.path))||!/(?:\.html?|\.tile\.json)$/i.test(f.path))continue
       if(req.kind!=='new'&&(!original||(req.kind==='duplicate')===(original.value===f.path))){mismatch=true;continue}
       files.set(f.path,f.name)
     }

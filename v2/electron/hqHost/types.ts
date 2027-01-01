@@ -29,6 +29,8 @@ export type HostMessage = {
   joined?: string
   /** User rows: the reply read an older chat that holds text from web pages. */
   web?: true
+  /** The same for text from a connected app. */
+  apps?: true
   /** Assistant rows: what the model thought before this step, for the person only. No model, summary or search gets it. */
   thinking?: string
   /** Assistant rows: the calls this step made. */
@@ -97,6 +99,10 @@ export type HostQuestion = {
 /** What a run may do outside its own process. The host supplies it. */
 export type RunGuard = {
   readonly access: HQAccess
+  /** Whether this chat holds text from a connected app. Opening a page could then carry some of it out. */
+  apps?(): boolean
+  /** A tool that brings in text from elsewhere runs. Helpers' tools come only this way. */
+  saw?(tool: string): void
   approve(ask: ApprovalAsk, signal?: AbortSignal): Promise<ApprovalAnswer>
   question(questions: HostQuestion[], signal?: AbortSignal): Promise<QuestionAnswer>
 }
@@ -197,6 +203,8 @@ export interface DriverRegistry {
   close(): Promise<void>
 }
 
+/** Where text may come from. It stays with what a Bot saves and goes along to whoever reads that. */
+export type Origin = { web?: boolean; apps?: boolean }
 export type ToolContext = {
   bot: string
   sid: string
@@ -206,6 +214,8 @@ export type ToolContext = {
   guard: RunGuard
   /** Whether this chat holds text from web pages. */
   web?(): boolean
+  /** This chat reads text that was saved in one that held such text, so from now on it holds some as well. */
+  carry?(from: Origin): void
   /** The Bot's own notes. HQ keeps them; there is no file. */
   memory: { read(): string; write(text: string): void }
   /** What was said before this message in the Bot's own chats, and in no other Bot's. */

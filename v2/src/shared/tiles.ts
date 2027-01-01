@@ -1,3 +1,4 @@
+import { record, string } from './identity'
 import { uiText } from './localization'
 
 // Hermes HQ's "pins" document. The pages are shared across Bots and devices.
@@ -11,6 +12,18 @@ export const tileSizes = {
 }
 
 export type TileSize = keyof typeof tileSizes
+/** Whether HQ can read a pin. One it can't read makes the whole board unavailable, so nobody may save one. */
+export function validPin(value: unknown) {
+  const pin = record(value)
+  return (
+    ['file', 'image', 'link'].includes(pin.kind as string) &&
+    [pin.id, pin.value, pin.profile].every((v) => string(v)) &&
+    [pin.label, pin.sessionId, pin.sessionTitle].every((v) => typeof v === 'string') &&
+    [pin.title, pin.page, pin.pageTitle, pin.jobId].every((v) => v == null || typeof v === 'string') &&
+    (pin.size == null || Object.hasOwn(tileSizes, pin.size as string)) &&
+    Number.isFinite(pin.pinnedAt)
+  )
+}
 export type TilePage = { id: string; name: string; symbol?: string }
 export type Tile = {
   id: string

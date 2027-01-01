@@ -23,6 +23,8 @@ import { workIcons } from './WorkSymbols'
 import { taskTones } from '../icons/catalog'
 import type { TaskList } from '../shared/tasks'
 import type { Calendar } from '../shared/taskSchedule'
+import { canOpenWork } from '../shared/availability'
+import { get } from '../store'
 import { taskCounts, type TaskView } from '../shared/taskViews'
 
 const views: [Exclude<TaskView, `list:${string}`>, string, LucideIcon][] = [
@@ -179,7 +181,7 @@ export function TaskNavigation({
       ))}
       {menu && chosen && <Menu at={menu.at} close={() => show(undefined)} items={menuGroups(
         editList ? [{ label: uiText("Edit List…"), icon: SlidersHorizontal, disabled: pending, action: () => editList(chosen.id) }] : [],
-        [favoriteAction({ kind: 'tasks', view: `list:${chosen.id}`, name: chosen.name })],
+        canOpenWork(get().host, 'quick-actions') ? [favoriteAction({ kind: 'tasks', view: `list:${chosen.id}`, name: chosen.name })] : [],
         moveList ? [
           ...(position > 0 ? [{ label: uiText("Move Up"), icon: ArrowUp, disabled: pending, action: () => moveList(chosen.id, -1) }] : []),
           ...(position < list.sections!.length - 1
