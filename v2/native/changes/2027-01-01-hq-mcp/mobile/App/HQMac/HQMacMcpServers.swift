@@ -218,6 +218,7 @@ private struct HQMacMcpAdd: View {
             if let issue { Text(issue).foregroundStyle(Color.hqRed) }
             if busy { ProgressView() }
         }
+        .hqGroupedPage()   // [desktoplook] the page follows the skin
         .disabled(busy)
         .interactiveDismissDisabled(dirty || busy)
         .navigationTitle(hqText("Add MCP server"))

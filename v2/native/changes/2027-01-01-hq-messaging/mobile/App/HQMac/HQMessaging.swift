@@ -114,6 +114,7 @@ private struct HQMessagingSetup: View {
                 }
             }
         }
+        .hqGroupedPage()   // [desktoplook] the page follows the skin
         .disabled(busy)
         .navigationTitle(service.rawValue)
         .navigationBarTitleDisplayMode(.inline)

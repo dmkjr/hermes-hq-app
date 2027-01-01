@@ -130,6 +130,7 @@ private struct HQMacFallbackEditor: View {
                     Button(hqText("Reload")) { Task { await load() } }
                 }
             }
+            .hqGroupedPage()   // [desktoplook] the page follows the skin
             .disabled(saving)
             .navigationTitle(hqText("Fallback models"))
             .navigationBarTitleDisplayMode(.inline)

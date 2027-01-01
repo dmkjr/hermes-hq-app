@@ -80,7 +80,7 @@ private struct WorkflowList: View {
                         Button { Task { await load(item) } } label: {
                             VStack(alignment: .leading) {
                                 Text(item.name)
-                                Text(bot(item.agentId) + " · " + status(item)).foregroundStyle(Color.hqLabel2).font(.footnote)
+                                Text(bot(item.agentId) + " · " + status(item)).foregroundStyle(Color.hqLabel2).font(Font.hq(.footnote))
                             }
                         }
                     }
@@ -166,7 +166,7 @@ private struct WorkflowList: View {
             ForEach(draft.steps.indices, id: \.self) { i in
                 let step = draft.steps[i]
                 VStack(alignment: .leading) {
-                    Text(stepName(i) + " · " + bot(step.botId)).font(.headline)
+                    Text(stepName(i) + " · " + bot(step.botId)).font(Font.hq(.headline))
                     Text(verbatim: step.prompt)
                     if !step.contains.isEmpty { Text(hqText("Only if input contains") + " · " + step.contains) }
                     if step.notion == true { Text(hqText("Read Notion after approval")) }
@@ -194,7 +194,7 @@ private struct WorkflowList: View {
                     let title = run.definition.steps.indices.contains(row.step)
                         ? stepName(row.step) + " · " + bot(run.definition.steps[row.step].botId) : hqText("Delivery")
                     VStack(alignment: .leading) {
-                        Text(title + " · " + words(row.state)).font(.headline)
+                        Text(title + " · " + words(row.state)).font(Font.hq(.headline))
                         if !row.text.isEmpty { Text(verbatim: row.state == "failed" ? hqText(row.text) : row.text).textSelection(.enabled) }
                     }
                 }
