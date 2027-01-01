@@ -2,6 +2,7 @@
 
 import Foundation
 import Testing
+import UIKit
 @testable import HermesHQNative
 
 extension HQMacTests { @MainActor struct Connection {
@@ -341,9 +342,26 @@ extension HQMacTests { @MainActor struct Connection {
         let folder = PagesCache.directory(for: account)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try Data("kept".utf8).write(to: folder.appendingPathComponent("probe.json"))
+        // Removal presents its notice after sign-out. Keep this window in front until the notice is gone.
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.keyWindow
+        let window = UIWindow(windowScene: scene), root = UIViewController()
+        window.rootViewController = root
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previous?.makeKey()
+        }
         mac.drop()
         #expect(await waitUntil(.seconds(30)) { service.store.stored(account) == nil })
         #expect(await waitUntil { !FileManager.default.fileExists(atPath: folder.appendingPathComponent("probe.json").path) })
         #expect(vault.peek() == nil && model.account == nil)
+        try #require(await waitUntil {
+            guard let alert = root.presentedViewController as? UIAlertController else { return false }
+            return alert.view.accessibilityIdentifier == "hq-mac.removed" && !alert.isBeingPresented && alert.transitionCoordinator == nil
+        })
+        root.dismiss(animated: false)
+        #expect(await waitUntil { root.presentedViewController == nil })
     }
 } }
