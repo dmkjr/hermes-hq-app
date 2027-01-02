@@ -147,6 +147,10 @@ function minValidEpoch(scope: string, profile?: string, domain?: CacheDomain) {
   return min
 }
 
+export function directoryBusy(scope: string) {
+  return [...inflight.values()].some(entry => entry.scope === scope)
+}
+
 export function currentReadEpoch() {
   return currentEpoch
 }

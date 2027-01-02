@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { get, stableGatewayScope, useHQ, type State } from '../store'
 import { offVisibilityChange, onVisibilityChange, windowHidden } from '../windowVisibility'
-import type { ProjectInfo } from '../../vendor/hermes/gateway-contract.generated'
+import type { ProjectInfo, ProjectTreeSession } from '../../vendor/hermes/gateway-contract.generated'
 import {
   DIRECTORY_CONCURRENCY,
   collect,
@@ -40,13 +40,23 @@ let bridgeScope = ''
 
 const PROJECTS_SWR_MAX_AGE_MS = 24 * 60 * 60 * 1000
 const PROJECTS_SWR_MAX_SCOPES = 8
+export const PROJECT_SNAPSHOT_LIMIT = 10
+
+type ProjectSnapshot = {
+  profile: string
+  id: string
+  updatedAt: number
+  openedAt: number
+  rows: ProjectTreeSession[]
+}
 
 type ProjectsSwrRecord = {
+  snapshots?: ProjectSnapshot[]
   updatedAt: number
   profiles: Record<string, { projects: ProjectInfo[]; active_id?: string | null }>
 }
 
-export function readProjectsSwr(scope: string): Record<string, { projects: ProjectInfo[]; active_id?: string | null }> | undefined {
+function projectRecord(scope: string): ProjectsSwrRecord | undefined {
   if (!scope || typeof localStorage === 'undefined') return undefined
   try {
     const raw = localStorage.getItem(PROJECTS_SWR_PREFIX + scope)
@@ -60,9 +70,48 @@ export function readProjectsSwr(scope: string): Record<string, { projects: Proje
       localStorage.removeItem(PROJECTS_SWR_PREFIX + scope)
       return undefined
     }
-    return parsed.profiles
+    return parsed
   } catch {
     return undefined
+  }
+}
+
+export function readProjectsSwr(scope: string) {
+  return projectRecord(scope)?.profiles
+}
+
+// Store only list metadata alongside the project roster. Its account cleanup,
+// expiry and scope limit then apply to both, including after a restart.
+export function projectSnapshots(scope: string) {
+  return validSnapshots(projectRecord(scope))
+}
+
+function validSnapshots(record?: ProjectsSwrRecord) {
+  const snapshots = record?.snapshots
+  return Array.isArray(snapshots) ? snapshots.filter(s => s && s.updatedAt <= Date.now() && Date.now() - s.updatedAt < PROJECTS_SWR_MAX_AGE_MS &&
+    Array.isArray(s.rows) && s.rows.every(row => typeof row?.id === 'string' &&
+      (row.title == null || typeof row.title === 'string') && (row.preview == null || typeof row.preview === 'string'))) : []
+}
+
+export function saveProjectSnapshot(scope: string, profile: string, id: string, chats: ProjectTreeSession[], opened: boolean) {
+  const record = projectRecord(scope)
+  if (!record || !Array.isArray(record.profiles[profile]?.projects) ||
+      !record.profiles[profile].projects.some(p => p.id === id && !p.archived)) return
+  const previous = validSnapshots(record)
+  const matches = (s: ProjectSnapshot) => s.profile === profile && s.id === id
+  const updatedAt = Date.now()
+  const openedAt = opened ? updatedAt : previous.find(matches)?.openedAt ?? 0
+  const rows = chats.filter(row => (!row.profile || row.profile === profile) && !row.archived && !row.hidden && ordinaryChat(row))
+    .slice(0, 16).map(row => ({
+      id: row.id, title: typeof row.title === 'string' ? row.title.slice(0, 160) : undefined,
+      preview: typeof row.preview === 'string' ? row.preview.slice(0, 160) : undefined,
+      started_at: row.started_at, last_active: row.last_active, message_count: row.message_count, source: row.source,
+    }))
+  record.snapshots = [{ profile, id, updatedAt, openedAt, rows }, ...previous.filter(s => !matches(s))].slice(0, PROJECT_SNAPSHOT_LIMIT)
+  try {
+    localStorage.setItem(PROJECTS_SWR_PREFIX + scope, JSON.stringify(record))
+  } catch {
+    // A full or disabled store must never prevent a live read.
   }
 }
 
@@ -74,7 +123,8 @@ export function writeProjectsSwr(
 ) {
   if (!scope || typeof localStorage === 'undefined') return
   try {
-    const existing = readProjectsSwr(scope) ?? {}
+    const record = projectRecord(scope)
+    const existing = record?.profiles ?? {}
     const next: Record<string, { projects: ProjectInfo[]; active_id?: string | null }> = { ...existing }
     if (allowedProfiles) {
       const allowed = new Set(allowedProfiles)
@@ -82,7 +132,8 @@ export function writeProjectsSwr(
     }
     // Always overwrite this profile authoritatively (including empty [] when projects were deleted).
     next[profile] = { projects: data.projects, active_id: data.active_id ?? null }
-    localStorage.setItem(PROJECTS_SWR_PREFIX + scope, JSON.stringify({ updatedAt: Date.now(), profiles: next }))
+    const snapshots = validSnapshots(record).filter(s => next[s.profile]?.projects?.some(p => p.id === s.id && !p.archived))
+    localStorage.setItem(PROJECTS_SWR_PREFIX + scope, JSON.stringify({ updatedAt: Date.now(), profiles: next, snapshots }))
     // Keep stored scopes bounded.
     const keys: { key: string; at: number }[] = []
     for (let i = 0; i < localStorage.length; i++) {

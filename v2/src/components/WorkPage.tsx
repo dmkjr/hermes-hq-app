@@ -3,7 +3,7 @@ import { uiText } from '../shared/localization'
 import { TaskSourcePicker } from './TaskSourcePicker'
 import { CombinedTasks } from './CombinedTasks'
 import { PageHeading } from './PageHeading'
-import { lazy, Suspense, useLayoutEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { ChevronDown, Maximize2, Search, SquarePen } from 'lucide-react'
 import { startFiltered } from '../filteredStart'
 import { guardWorkspace, modal, navigate, openAgent, openSessionDraft, set, settings, startDraft, useHQ } from '../store'
@@ -22,6 +22,7 @@ import { Routines } from './Details'
 import { faceSize } from './Face'
 import { GroupFace } from './Sidebar'
 import {QuickActions} from './quick/QuickActions'
+import { startProjectWarmup } from './projectWarmup'
 import { WorkspaceChats, ChatProjects, useProjectSelection } from './ChatDirectory'
 import { Button, Spinner } from './ui'
 import { load } from '../lazy'
@@ -192,6 +193,7 @@ export default function WorkPage({
 
 function Sessions({ bot, panel }: { bot: Bot; panel: boolean }) {
   const projects = useHQ(s => hasProjects(s.host) && !s.prefs.hideSessionProjects)
+  useEffect(() => projects ? startProjectWarmup() : undefined, [projects])
   const [choice, select] = useState<'Chats' | 'Projects'>('Chats')
   const view = projects ? choice : 'Chats'
   const [visited, visit] = useState(false)

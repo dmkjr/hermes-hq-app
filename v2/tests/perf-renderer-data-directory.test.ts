@@ -1462,3 +1462,107 @@ test('archived chats are shared between projects, but a failed read is tried aga
   await read(true)
   assert.equal(reads, before + 1, 'Refresh reads again')
 })
+
+test('idle project warmup shares a budget and paints saved previews before a cold live read', async t => {
+  hookHost.cleanupAll()
+  sessionReads.invalidateSessionCache()
+  storageMap.clear()
+  const { projectWarmer } = await import('../src/components/projectWarmup')
+  const warm = projectWarmer()
+  let now = Date.now() + 120_000
+  t.mock.method(Date, 'now', () => now)
+  const previous = { ...mockState }
+  t.after(() => {
+    hookHost.cleanupAll()
+    Object.assign(mockState, previous)
+    storageMap.clear()
+    setHidden(false)
+  })
+  setHidden(false)
+  mockState.bots = [{ id: 'atlas', name: 'Atlas', session: 'atlas-main' }]
+  mockState.threads = {}
+  mockState.status = 'online'
+  mockState.prefs = { ...mockState.prefs, sessionPrefs: { favoriteProjects: ['/workspace/book'] }, projectMembership: {} }
+  const scope = sessionReads.gatewayScope(mockState.host, mockState.gatewayTabs.id)
+  const projects = ['other', 'book'].map(id => ({ id, slug: id, name: id, primary_path: '/workspace/' + id, created_at: 1 }))
+  sessionDirectory.writeProjectsSwr(scope, 'atlas', { projects })
+  const gate = deferred<any>()
+  const calls: any[] = []
+  rpcHandler = async (profile, method, params) => {
+    calls.push([profile, method, params])
+    return gate.promise
+  }
+  mockState.threads = { chat: { running: true } }
+  await warm()
+  mockState.threads = {}
+  setHidden(true)
+  await warm()
+  assert.equal(calls.length, 0)
+  setHidden(false)
+  const pending = warm()
+  now += 120_000
+  await warm()
+  assert.deepEqual(calls, [['atlas', 'projects.project_sessions', { project_id: 'book', limit: 32 }]])
+  gate.resolve({ project: { id: 'book', hasMore: true, nextCursor: 'more', previewSessions: [
+    { id: 'chat', title: 'Warm preview', message_count: 3, last_active: now, messages: ['excluded payload'] },
+  ] } })
+  await pending
+  now += 4 * 60_000
+  await warm()
+  assert.equal(calls.length, 1, 'slow responses should cool down all background reads')
+  assert.ok(![...storageMap.values()].join('').includes('excluded payload'))
+  assert.deepEqual(sessionDirectory.projectSnapshots('other'), [])
+  sessionReads.invalidateSessionCache()
+  const live = deferred<any>()
+  rpcHandler = async () => live.promise
+  callHandler = async () => ({ sessions: [] })
+  hookHost.reset()
+  const tree = ChatDirectory.ChatProjects({
+    bot: mockState.bots[0], project: '/workspace/book', setProject: () => {}, workspace: true,
+  })
+  assert.ok(collectText(tree).includes('Warm preview'))
+  assert.deepEqual(mockState.prefs.projectMembership, {})
+  sessionDirectory.writeProjectsSwr(scope, 'atlas', { projects: [projects[0]] })
+  assert.deepEqual(sessionDirectory.projectSnapshots(scope), [])
+})
+
+test('idle refresh rotates past five favorites and the preview cap without extra reads', async t => {
+  sessionReads.invalidateSessionCache()
+  storageMap.clear()
+  const { projectWarmer } = await import('../src/components/projectWarmup')
+  const warm = projectWarmer()
+  const previous = { ...mockState }
+  let now = Date.now() + 120_000
+  t.mock.method(Date, 'now', () => now)
+  t.after(() => {
+    Object.assign(mockState, previous)
+    storageMap.clear()
+  })
+  const projects = Array.from({ length: 13 }, (_, i) => ({
+    id: 'p' + i, name: 'Project ' + i, slug: 'p' + i, created_at: 1, archived: i === 12,
+  }))
+  mockState.bots = [{ id: 'atlas' }, { id: 'ivy' }]
+  mockState.threads = {}
+  mockState.status = 'online'
+  const favoriteProjects = projects.slice(1, 7).map(p => 'id:atlas/' + p.id)
+  mockState.prefs = { ...mockState.prefs, sessionPrefs: { favoriteProjects } }
+  const scope = sessionReads.gatewayScope(mockState.host, mockState.gatewayTabs.id)
+  sessionDirectory.writeProjectsSwr(scope, 'atlas', { projects })
+  const calls: string[] = []
+  rpcHandler = async (profile, method, params) => {
+    calls.push(profile + '/' + (params.project_id ?? method))
+    if (method === 'projects.list') return { projects: [projects[0]] }
+    return { project: { id: params.project_id, previewSessions: [] } }
+  }
+  for (let i = 0; i < 27; i++) {
+    await warm()
+    await warm()
+    assert.equal(calls.length, i + 1)
+    now += 60_000
+  }
+  assert.equal(calls[0], 'atlas/p1')
+  assert.equal(calls.filter(c => c === 'ivy/projects.list').length, 1)
+  for (const id of [...projects.slice(0, 12).map(p => 'atlas/' + p.id), 'ivy/p0'])
+    assert.equal(calls.filter(c => c === id).length, 2, id)
+  assert.equal(sessionDirectory.projectSnapshots(scope).length, sessionDirectory.PROJECT_SNAPSHOT_LIMIT)
+})
