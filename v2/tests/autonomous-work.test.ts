@@ -126,10 +126,12 @@ test('researchPlanRequest, midWorkResearchRequest, and autonomousResumeRequest i
       doneTasks: 1,
       verified: false,
       blocker: 'Missing API token',
+      needsApproval: true,
     },
     { id: 'task-3', title: 'Deploy worker' },
   )
   assert.match(blocked, /Needs decision/)
   assert.match(blocked, /Missing API token/)
+  assert.match(blocked, /Pending approval is required/)
   assert.match(blocked, /Do not resume execution/)
 })

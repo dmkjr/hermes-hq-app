@@ -169,15 +169,15 @@ export function autonomousResumeRequest(
   const phase = nextAutonomousPhase(state)
   const focus = nextTask ? `Next task: “${cleanLine(nextTask.title, 160)}” (id ${nextTask.id}).` : 'No open task selected yet.'
   if (phase === 'blocked') {
-    const reason = state.blocker?.trim()
-      ? `Blocker: ${cleanLine(state.blocker, 320)}.`
-      : 'Pending approval is required before continuing.'
+    const reasons: string[] = []
+    if (state.blocker?.trim()) reasons.push(`Blocker: ${cleanLine(state.blocker, 320)}.`)
+    if (state.needsApproval) reasons.push('Pending approval is required before continuing.')
     return [
       `Autonomous project work for “${cleanLine(goal.title, 160)}” is paused (phase: ${autonomousPhaseLabel(phase)}).`,
       goalDetails(goal, options?.now),
-      reason,
+      ...reasons,
       focus,
-      'Do not resume execution until this blocker or approval is resolved. Summarize the exact decision or input needed from me, keep reversible notes/brief updates current, and wait.',
+      'Do not resume execution until every listed blocker and approval requirement is resolved. Summarize the exact decision or input needed from me, keep reversible notes/brief updates current, and wait.',
     ].join('\n')
   }
   const lines = [
