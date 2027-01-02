@@ -569,6 +569,14 @@ final class GoalPageModel {
         show("Asked \(botName(goal.lead)) for an update.")
     }
 
+    /// Ask the lead to perform deep research before proposing an execution plan.
+    func askForResearchAndPlan() {
+        guard let goal, let chat, lead != nil else { return }
+        PagesHaptics.selection()
+        chat.sendFromCard(GoalBots.researchPlanRequest(goal), display: "Research & plan")
+        show("Asked \(botName(goal.lead)) to research and plan.")
+    }
+
     /// A turn the bot reads and you don't see as a bubble (or see as `display`).
     func sendHidden(_ prompt: String, display: String?, in chat: ChatViewController) {
         if let display {
@@ -823,6 +831,9 @@ enum GoalMenu {
         if model.lead != nil, model.chat != nil {
             rows.append(UIAction(title: "Ask for an Update", image: UIImage(systemName: "arrow.clockwise.circle")) { [weak model] _ in
                 model?.askForUpdate()
+            })
+            rows.append(UIAction(title: "Research & plan", image: UIImage(systemName: "magnifyingglass")) { [weak model] _ in
+                model?.askForResearchAndPlan()
             })
         }
         return rows.isEmpty ? [] : [UIMenu(options: .displayInline, children: rows)]

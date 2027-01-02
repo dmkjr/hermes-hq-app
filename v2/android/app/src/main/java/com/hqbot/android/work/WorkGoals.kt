@@ -207,6 +207,18 @@ internal fun GoalDetails(state: Planner, place: PlanPlace.Goal) {
                                     state.conversation(PlanKind.GOAL, goal,
                                         "Please suggest the next steps for “${goal.title}”. Let me review them before adding tasks.", plan = true)
                                 }
+                                if (editable) Action("Research & plan") {
+                                    state.conversation(
+                                        PlanKind.GOAL,
+                                        goal,
+                                        "Lead autonomous project work for “${goal.title}” starting with deep research. " +
+                                            "Inspect local context and cite relevant docs/sources, record a concise Research Brief " +
+                                            "on the Goal Page (goals_update with stands and page), ask only about unresolved " +
+                                            "decisions, then offer a verifiable plan (goals_offer, kind \"plan\"). " +
+                                            "Do not execute irreversible actions without my approval.",
+                                        plan = true,
+                                    )
+                                }
                             } else if (editable) Action("Choose a lead") { state.editGoal(goal) }
                         }
                         if (editable) WorkGroup {

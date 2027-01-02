@@ -246,6 +246,24 @@ nonisolated enum GoalBots {
             + "its Goal Page (goals_update with stands and page). (Goal id \(goal.id))"
     }
 
+    /// Deep research and autonomous planning request for a goal's lead Bot (matches desktop `autonomousWork.ts`).
+    static func researchPlanRequest(_ goal: Goal, allowWebResearch: Bool = true, now: Date = Date(), calendar: Calendar = .current) -> String {
+        let external = allowWebResearch
+            ? "Also research current best practices, docs, and prior art online where relevant, citing sources."
+            : "Stay within local files, notes, and memory (no external web lookup)."
+        let title = goal.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return [
+            "Lead autonomous project work for “\(title)” starting with deep research.",
+            details(goal, now: now, calendar: calendar),
+            "Phase 1 — Research before planning:",
+            "1. Inspect local context first: relevant repo files, notes, history, earlier attempts, and constraints. \(external)",
+            "2. Record a concise Research Brief on the Goal Page (goals_update with stands and page): key findings with sources, constraints, open unknowns, risks, and recommended approach.",
+            "3. Keep reversible investigation moving without waiting on me. Ask at most three focused questions ONLY for genuine decisions or ambiguity that your research could not resolve.",
+            "4. Then offer the execution plan with goals_offer (kind \"plan\"): milestones, concrete verifiable tasks, who owns each, and built_on summarizing what the research proved.",
+            "Do not execute irreversible actions (deploys, external sends, destructive deletes) without my approval.",
+        ].joined(separator: "\n")
+    }
+
     /// [goals set-up] Taking a plan tells the lead, once (a hidden turn in the goal's chat). After the owner tapped Add
     /// on a plan nothing visible happened: the lead was never told, where it stands stayed empty, and the lead's own
     /// tasks waited up to three hours for the next Task prep run.
