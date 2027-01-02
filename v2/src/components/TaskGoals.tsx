@@ -1,13 +1,14 @@
 import { macOrWindows } from '../shared/computer'
 import { uiText } from '../shared/localization'
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { ChevronLeft, Plus, RefreshCw, Star, Trash2, X } from 'lucide-react'
+import { ChevronLeft, Plus, RefreshCw, Search, Star, Trash2, X } from 'lucide-react'
 import { guardWorkspace, selectBot, startDraft, toast, useHQ } from '../store'
 import { isOpenClaw } from '../shared/availability'
 import { goalChat } from '../goalPlan'
 import { errorText } from '../shared/identity'
 import { sourceWords } from '../shared/goalCare'
 import { mayAskPlan, needsPlan, planNotAsked, planRequest, updateRequest } from '../shared/goalChat'
+import { researchPlanRequest } from '../shared/autonomousWork'
 import { taskColors, type GoalChange, type GoalFields, type MeasureSource } from '../shared/taskActions'
 import { quickGoal, taskCalendar } from '../shared/taskSchedule'
 import type { HQTask, ListedGoal } from '../shared/tasks'
@@ -289,10 +290,16 @@ export function TaskGoals(props: SubpageProps & {
           {current && <button type="button" className="secondary" aria-expanded={page}
             onClick={() => showPage(!page)}>{page ? uiText("Hide goal page") : uiText("View goal page")}</button>}
           {askable && (
-            <button type="button" className="secondary" disabled={dirty || stale || !!asking}
-              onClick={() => void askLead(current, updateRequest(current), true)}>
-              {asking === 'update' ? <Spinner size={14} /> : <RefreshCw size={14} />} {uiText("Ask for an Update")}
-            </button>
+            <>
+              <button type="button" className="secondary" disabled={dirty || stale || !!asking}
+                onClick={() => void askLead(current, updateRequest(current), true)}>
+                {asking === 'update' ? <Spinner size={14} /> : <RefreshCw size={14} />} {uiText("Ask for an Update")}
+              </button>
+              <button type="button" className="secondary" disabled={dirty || stale || !!asking}
+                onClick={() => void askLead(current, researchPlanRequest(current, { depth: 'deep', allowWebResearch: true }), false)}>
+                {asking === 'step' ? <Spinner size={14} /> : <Search size={14} />} {uiText("Research & plan")}
+              </button>
+            </>
           )}
         </div>
         {current && <p className="task-owner-note">{goalBar(current, list, dates)}</p>}

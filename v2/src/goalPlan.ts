@@ -1,6 +1,7 @@
 import { errorWords } from './shared/errorWords'
 import { errorText } from './shared/identity'
 import { planTakenRequest, updateRequest } from './shared/goalChat'
+import { researchPlanRequest } from './shared/autonomousWork'
 import { planToTell } from './shared/goalCare'
 import { uiText } from './shared/localization'
 import type { ListedGoal, TaskList } from './shared/tasks'
@@ -65,4 +66,17 @@ export async function askUpdateFrom(id: string) {
   if (!goal || !lead) return toast(uiText('Refresh Tasks and check the assigned Bot.'))
   await sendGoalRequest(await goalChat(goal, link), updateRequest(goal), true)
   toast(uiText('Asked %@ for an update.').replace('%@', () => lead.name))
+}
+
+/** Start deep research and autonomous planning for a goal from its lead Bot. */
+export async function askResearchFrom(id: string, allowWebResearch = true) {
+  const goal = (await fresh()).goals?.find((g) => g.id === id)
+  const lead = goal && leadOf(goal)
+  if (!goal || !lead) return toast(uiText('Refresh Tasks and check the assigned Bot.'))
+  await sendGoalRequest(
+    await goalChat(goal, link),
+    researchPlanRequest(goal, { depth: 'deep', allowWebResearch }),
+    false,
+  )
+  toast(uiText('Asked %@ to research and plan.').replace('%@', () => lead.name))
 }
