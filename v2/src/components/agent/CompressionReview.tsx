@@ -1,7 +1,8 @@
 import { uiText } from '../../shared/localization'
 import { useEffect, useRef, useState } from 'react'
 import type { Thread, Ops } from '../../shared/types'
-import { get, loadChat, useHQ } from '../../store'
+import { get, loadChat, set, toast, useHQ } from '../../store'
+import { errorText } from '../../shared/identity'
 import { Spinner } from '../ui'
 import type { useAction } from './Workspace'
 
@@ -11,12 +12,14 @@ export function CompressionReview({
   action,
   done,
   autoPreview = false,
+  onStart,
 }: {
   t: Thread
   initial?: string
   action: ReturnType<typeof useAction>
   done: () => void
   autoPreview?: boolean
+  onStart?: () => void
 }) {
   const [key] = useState(() => get().key)
   const [preview, review] = useState<Ops['sessionChange'][1]>()
@@ -52,6 +55,42 @@ export function CompressionReview({
         })
         if (data.status !== 'preview') throw Error('Hermes could not prepare a compression preview.')
         review(data)
+        return
+      }
+      if (onStart) {
+        const currentPreview = preview
+        const targetFocus = focus
+        set((s) => {
+          const cur = s.threads[key]
+          return cur?.sid === sid ? { threads: { ...s.threads, [key]: { ...cur, compacting: true } } } : {}
+        })
+        review(undefined)
+        onStart()
+        void window.hq
+          .call('sessionChange', {
+            profile,
+            sid,
+            action: 'compress',
+            focus: targetFocus,
+            preview: false,
+            revision: currentPreview.revision,
+            generation: currentPreview.generation,
+          })
+          .then(async (result) => {
+            if (get().threads[key]?.sid === sid) {
+              await loadChat(key, true)
+              if (result.notice) toast(result.notice)
+            }
+          })
+          .catch((error) => {
+            toast(errorText(error))
+          })
+          .finally(() => {
+            set((s) => {
+              const cur = s.threads[key]
+              return cur?.sid === sid ? { threads: { ...s.threads, [key]: { ...cur, compacting: false } } } : {}
+            })
+          })
         return
       }
       try {

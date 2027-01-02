@@ -20,7 +20,7 @@ export function CompactDialog({
     <Dialog label={uiText('Compact conversation')} header onClose={close}>
       <div className="dialog-body">
         {action.feedback}
-        <CompressionReview t={t} initial={initial} action={action} done={done} autoPreview />
+        <CompressionReview t={t} initial={initial} action={action} done={done} autoPreview onStart={done} />
       </div>
     </Dialog>
   )

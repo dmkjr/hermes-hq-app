@@ -38,7 +38,7 @@ function useElapsed(since?: number) {
 type Props = { bot: Bot; t: Thread; calls: Message[]; onOpen?: () => void }
 
 export function TypingRow({ bot, t, calls, onOpen }: Props) {
-  if (!t.running || t.streamId || t.prompts.length) return null
+  if ((!t.running && !t.compacting) || t.streamId || t.prompts.length) return null
   return <Waiting key={t.turn?.id} bot={bot} t={t} calls={calls} onOpen={onOpen} />
 }
 
