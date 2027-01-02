@@ -573,7 +573,7 @@ final class GoalPageModel {
     func askForResearchAndPlan() {
         guard let goal, let chat, lead != nil else { return }
         PagesHaptics.selection()
-        chat.sendFromCard(GoalBots.researchPlanRequest(goal), display: "Research & plan")
+        sendHidden(GoalBots.researchPlanRequest(goal), display: "Research & plan", in: chat)
         show("Asked \(botName(goal.lead)) to research and plan.")
     }
 

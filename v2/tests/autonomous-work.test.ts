@@ -115,4 +115,21 @@ test('researchPlanRequest, midWorkResearchRequest, and autonomousResumeRequest i
   )
   assert.match(resume, new RegExp(autonomousPhaseLabel('executing')))
   assert.match(resume, /Add cooldown tests/)
+
+  const blocked = autonomousResumeRequest(
+    sampleGoal,
+    {
+      phase: 'executing',
+      hasBrief: true,
+      hasPlan: true,
+      openTasks: 1,
+      doneTasks: 1,
+      verified: false,
+      blocker: 'Missing API token',
+    },
+    { id: 'task-3', title: 'Deploy worker' },
+  )
+  assert.match(blocked, /Needs decision/)
+  assert.match(blocked, /Missing API token/)
+  assert.match(blocked, /Do not resume execution/)
 })
