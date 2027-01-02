@@ -98,6 +98,7 @@ import { saveCommand } from '../shared/transcript'
 import { canUseMicrophone, clawLook, isHQ, isRemote } from '../shared/availability'
 import { useMentions } from './ComposerReferences'
 import { referenceMime } from '../shared/composerReferences'
+import { CompactDialog } from './CompactDialog'
 import { useClawCommands } from './ClawCommands'
 import { useHermesCommands } from './HermesCommands'
 import { commandInput } from '../shared/hermesCommands'
@@ -323,6 +324,7 @@ export const Composer = memo(
   }
   const hasCamera = useCamera(!!menu)
   const [shooting, shoot] = useState<string>()
+  const [compacting, openCompact] = useState<{ key: string; command: string; focus: string }>()
   const attachments: Action[] = [files]
   if (hasCamera && (!bot.members || t.roomFiles))
     attachments.unshift({
@@ -820,6 +822,12 @@ export const Composer = memo(
       } catch (e) {
         toast(e)
       }
+      return
+    }
+    if (!blocked && slash && !bot.members && !chatKey && /^\/(?:compact|compress)(?:\s|$)/i.test(t.draft.trim())) {
+      const command = t.draft
+      const focus = command.trim().replace(/^\/(?:compact|compress)\s*/i, '').trim()
+      openCompact({ key, command, focus })
       return
     }
     if (!blocked && slash) return commands()
@@ -1398,6 +1406,21 @@ export const Composer = memo(
         />
       )}
       {voiceHelp && <VoiceHelp name={bot.name} close={() => showVoiceHelp(false)} />}
+      {compacting?.key === key && (
+        <CompactDialog
+          t={t}
+          initial={compacting.focus}
+          close={() => {
+            openCompact(undefined)
+            input.current?.focus()
+          }}
+          done={() => {
+            if (get().threads[key]?.draft === compacting.command) setDraft('', key)
+            openCompact(undefined)
+            input.current?.focus()
+          }}
+        />
+      )}
       {menu && <Menu at={menu} items={plus} close={() => openMenu(undefined)} />}
     </div>
   )

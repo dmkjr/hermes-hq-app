@@ -1,5 +1,5 @@
 import { uiText } from '../../shared/localization'
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { Thread, Ops } from '../../shared/types'
 import { get, loadChat, useHQ } from '../../store'
 import { Spinner } from '../ui'
@@ -10,15 +10,18 @@ export function CompressionReview({
   initial = '',
   action,
   done,
+  autoPreview = false,
 }: {
   t: Thread
   initial?: string
   action: ReturnType<typeof useAction>
   done: () => void
+  autoPreview?: boolean
 }) {
   const [key] = useState(() => get().key)
   const [preview, review] = useState<Ops['sessionChange'][1]>()
   const [focus, type] = useState(initial)
+  const startedPreview = useRef(false)
   const { profile, sid } = t
   const blocked = useHQ((s) => s.key !== key || s.status !== 'online' || s.host?.readOnly)
   const locked = !!(
@@ -70,6 +73,11 @@ export function CompressionReview({
         review(undefined)
       }
     })
+  useEffect(() => {
+    if (!autoPreview || startedPreview.current || locked || preview) return
+    startedPreview.current = true
+    void change()
+  }, [autoPreview, locked, preview])
   return (
     <div className="agent-form">
       <input
