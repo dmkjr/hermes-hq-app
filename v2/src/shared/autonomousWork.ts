@@ -50,8 +50,8 @@ const cleanLine = (value: string, max = 280) =>
 
 /** Deterministic phase transition for an autonomous project run. */
 export function nextAutonomousPhase(state: AutonomousState): AutonomousPhase {
-  if (state.doneTasks > 0 && state.openTasks === 0 && state.verified) return 'done'
   if (state.blocker?.trim() || state.needsApproval) return 'blocked'
+  if (state.doneTasks > 0 && state.openTasks === 0 && state.verified) return 'done'
   if (!state.hasBrief) return 'researching'
   if (!state.hasPlan) return 'planning'
   if (state.openTasks > 0) return 'executing'

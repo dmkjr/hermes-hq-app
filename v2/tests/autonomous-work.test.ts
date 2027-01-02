@@ -51,6 +51,30 @@ test('nextAutonomousPhase progresses deterministically through research, plan, e
     }),
     'blocked',
   )
+  assert.equal(
+    nextAutonomousPhase({
+      phase: 'verifying',
+      hasBrief: true,
+      hasPlan: true,
+      openTasks: 0,
+      doneTasks: 2,
+      verified: true,
+      needsApproval: true,
+    }),
+    'blocked',
+  )
+  assert.equal(
+    nextAutonomousPhase({
+      phase: 'verifying',
+      hasBrief: true,
+      hasPlan: true,
+      openTasks: 0,
+      doneTasks: 2,
+      verified: true,
+      blocker: 'Waiting on credentials',
+    }),
+    'blocked',
+  )
 })
 
 test('formatResearchBrief produces structured markdown with goal id and citations', () => {
