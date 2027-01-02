@@ -726,7 +726,7 @@ export function useProfileActivity(profiles: string[], signature: string, enable
     }
     const schedule = () => {
       if (windowHidden() || timer !== undefined || !pending.size) return
-      timer = window.setTimeout(flush, 500)
+      timer = window.setTimeout(flush, 1500)
     }
     const off = window.hq.listen(event => {
       const changed =

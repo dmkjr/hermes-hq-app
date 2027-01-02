@@ -21,6 +21,8 @@ export class WatchBrowser{
   private configuring=new Set<string>()
   private viewers=new Map<string,string>()
   private reviewKey=randomBytes(32)
+  private pluginBackoffUntil=0
+  private pluginBackoffError?:Error
   constructor(private request:GatewayHttp,private dial:ConnectPlugin,private emit:(event:WatchEvent)=>void,
     private readOnly:()=>boolean,private owner:(profile:string)=>string|undefined,private cloudHost:()=>boolean=()=>false){}
   changing(profile:string){return this.configuring.has(profile)||this.active?.profile===profile&&!!this.active.stream}
@@ -60,12 +62,22 @@ export class WatchBrowser{
   /** The add-on's route when this gateway has a version HQ can read. */
   async route(){const found=await this.plugin();return found?.health.setup==='ready'?found.base:undefined}
   private async plugin(){
+    if(Date.now()<this.pluginBackoffUntil&&this.pluginBackoffError)throw this.pluginBackoffError
     for(const base of [watchBase,oldWatchBase]){
       try{
         const health=await this.request({profile:'default',path:base+'/health',timeout:8000})
+        this.pluginBackoffUntil=0
+        this.pluginBackoffError=undefined
         const features=record(health.features)
         return {base,version:string(health.version).slice(0,40),features,health:browserHealth(health)}
-      }catch(e){if(!(e instanceof GatewayHttpError&&e.status===404))throw e}
+      }catch(e){
+        if(e instanceof GatewayHttpError&&e.status===404)continue
+        if(e instanceof GatewayHttpError&&(e.status===502||e.status===503||e.status===504)){
+          this.pluginBackoffUntil=Date.now()+30_000
+          this.pluginBackoffError=e
+        }
+        throw e
+      }
     }
   }
   async config(profile:string,change?:BrowserChange,sources=false,review?:string):Promise<BrowserConfig>{

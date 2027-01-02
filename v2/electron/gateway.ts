@@ -926,16 +926,17 @@ export class Hermes {
     const apply = () => this.emit({ kind: 'refresh', profile, rooms: false })
     const now = Date.now()
     const entry = this.sessionsChangedCooldown.get(profile)
+    const cooldownMs = 6000
     if (!entry || now >= entry.until) {
       if (entry?.timer) clearTimeout(entry.timer)
-      this.sessionsChangedCooldown.set(profile, { until: now + 4000 })
+      this.sessionsChangedCooldown.set(profile, { until: now + cooldownMs })
       apply()
       return
     }
     if (!entry.timer) {
       entry.timer = setTimeout(() => {
         entry.timer = undefined
-        entry.until = Date.now() + 4000
+        entry.until = Date.now() + cooldownMs
         apply()
       }, Math.max(50, entry.until - now))
       entry.timer.unref?.()

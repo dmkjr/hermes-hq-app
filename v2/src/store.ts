@@ -5493,10 +5493,10 @@ export async function exportChat(
 let refreshTimer = 0
 let roomsDirty = false
 let previewsDirtyAll = false
-const HIDDEN_PREVIEW_MS = 30_000
-const VISIBLE_PREVIEW_MS = 1000
-// The first change shows promptly while visible, and a hidden window still keeps
-// the Dock count current at a calm 30s cadence instead of polling every burst.
+const HIDDEN_PREVIEW_MS = 120_000
+const VISIBLE_PREVIEW_MS = 2500
+// The first change settles briefly while visible, and a hidden window keeps
+// the Dock count current at a calm 2-minute cadence instead of sweeping every 30s.
 function planPreviews() {
   if (refreshTimer) return
   const hidden = windowHidden()
